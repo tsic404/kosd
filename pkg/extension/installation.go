@@ -71,6 +71,10 @@ const (
 type Request struct {
 	// Name is the system component object's name.
 	Name string
+	// UID is the component object's identity. A reinstall creates a new object,
+	// so it is the install instance an application token is bound to
+	// (KOSD-C-75).
+	UID string
 	// Generation is the component's metadata generation.
 	Generation int64
 	// Created orders install requests; the earlier one keeps a contested
@@ -223,6 +227,7 @@ func EvaluateWith(requests []Request, frameworks []string) Assessment {
 		identifiers[loaded.Identifier] = request.Name
 		candidates = append(candidates, candidate{
 			name:          request.Name,
+			uid:           request.UID,
 			loaded:        loaded,
 			isDisabled:    request.IsDisabled,
 			wasDisabled:   request.WasDisabled,
@@ -445,6 +450,7 @@ func hasContribution(contributions Contributions) bool {
 // candidate is a request whose package and declaration are usable.
 type candidate struct {
 	name             string
+	uid              string
 	loaded           Loaded
 	isDisabled       bool
 	wasDisabled      bool
@@ -466,7 +472,7 @@ func activate(candidates []candidate) ([]activated, []candidate) {
 				remaining = append(remaining, component)
 				continue
 			}
-			active = append(active, activated{name: component.name, loaded: component.loaded, disableBlockedBy: component.disableBlockedBy})
+			active = append(active, activated{name: component.name, uid: component.uid, loaded: component.loaded, disableBlockedBy: component.disableBlockedBy})
 		}
 		if len(remaining) == len(pending) {
 			return active, remaining

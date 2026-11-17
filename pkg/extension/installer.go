@@ -202,6 +202,7 @@ func (i *Installer) readComponents(ctx context.Context, held map[string]bool) (c
 		}
 		request := Request{
 			Name:          object.GetName(),
+			UID:           string(object.GetUID()),
 			Generation:    object.GetGeneration(),
 			Created:       object.GetCreationTimestamp().Time,
 			IsAdopted:     attribution == markers.AttributionAdopted,

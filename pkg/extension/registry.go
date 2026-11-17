@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/tsic404/kosd/pkg/access"
+	"github.com/tsic404/kosd/pkg/apptoken"
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -32,6 +34,17 @@ type Registry struct {
 	identifiers map[string]bool
 	declaredBy  map[GroupKind]string
 	writers     map[GroupKind][]write.Role
+	// reads maps an extension identifier to the read permissions it declares
+	// (KOSD-C-85).
+	reads map[string][]access.DeclaredRead
+	// appOrigins maps an extension identifier and application to the entry
+	// origin the application declares (KOSD-C-87).
+	appOrigins map[string]map[string]string
+	// appInstances maps an extension identifier and application to the install
+	// instance that declared it: the component object's identity. A reinstall
+	// creates a new object, so a token bound to the old instance stops
+	// resolving (KOSD-C-75).
+	appInstances map[string]map[string]string
 }
 
 // InstalledApp is one window application an active component declares, with the
@@ -126,6 +139,64 @@ func (r *Registry) ObjectWriters(group, kind string) ([]write.Role, bool) {
 	declared := make([]write.Role, len(writers))
 	copy(declared, writers)
 	return declared, true
+}
+
+// ReadScopes returns the read permissions one extension currently declares
+// (KOSD-C-85). An identifier that declares none reads nothing.
+func (r *Registry) ReadScopes(identifier string) []access.DeclaredRead {
+	if r == nil {
+		return nil
+	}
+	reads := r.reads[identifier]
+	out := make([]access.DeclaredRead, 0, len(reads))
+	for _, read := range reads {
+		out = append(out, access.DeclaredRead{
+			Grants:       append([]apptoken.Grant(nil), read.Grants...),
+			RequiredRole: read.RequiredRole,
+		})
+	}
+	return out
+}
+
+// AppOrigin returns the entry origin one installed application declares
+// (KOSD-C-87). An uninstalled application has none.
+func (r *Registry) AppOrigin(identifier, appID string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	origin, ok := r.appOrigins[identifier][appID]
+	return origin, ok
+}
+
+// AppInstall returns one installed application's declaration from this
+// snapshot: the registry is immutable once built, so the entry origin, the read
+// permissions and the install instance all name the same install (KOSD-C-75,
+// KOSD-C-85, KOSD-C-87). An application without an install instance declares
+// none, because a token must not be bound to an unknown install.
+func (r *Registry) AppInstall(identifier, appID string) (access.AppInstall, bool) {
+	if r == nil {
+		return access.AppInstall{}, false
+	}
+	origin, ok := r.appOrigins[identifier][appID]
+	if !ok {
+		return access.AppInstall{}, false
+	}
+	instance, ok := r.appInstances[identifier][appID]
+	if !ok || instance == "" {
+		return access.AppInstall{}, false
+	}
+	return access.AppInstall{Origin: origin, Reads: r.ReadScopes(identifier), Instance: instance}, true
+}
+
+// AppInstance returns the install instance that declared one installed
+// application. A reinstall is a new instance, which is what keeps a token
+// issued before an uninstall from resolving again afterwards (KOSD-C-75).
+func (r *Registry) AppInstance(identifier, appID string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	instance, ok := r.appInstances[identifier][appID]
+	return instance, ok
 }
 
 // ObjectClass resolves one served extension class (C-19).
@@ -301,6 +372,7 @@ func (r *Registry) Preferences() []PreferenceSchema {
 type activated struct {
 	name             string
 	loaded           Loaded
+	uid              string
 	disableBlockedBy []string
 }
 
@@ -318,6 +390,9 @@ func buildRegistry(components []activated) (*Registry, map[string]Contributions,
 		identifiers:    map[string]bool{},
 		declaredBy:     map[GroupKind]string{},
 		writers:        map[GroupKind][]write.Role{},
+		reads:          map[string][]access.DeclaredRead{},
+		appOrigins:     map[string]map[string]string{},
+		appInstances:   map[string]map[string]string{},
 	}
 	conflicts := map[string][]ClassProblem{}
 	effective := make(map[string]Contributions, len(components))
@@ -442,8 +517,54 @@ func buildRegistry(components []activated) (*Registry, map[string]Contributions,
 		registry.preferences = append(registry.preferences, entry.Preferences...)
 		registry.discovery = append(registry.discovery, entry.DiscoveryAdapters...)
 		registry.diagnostics = append(registry.diagnostics, entry.DiagnosticAdapters...)
+		registry.reads[component.loaded.Identifier] = declaredReads(component.loaded.Permissions)
+		for _, app := range entry.Apps {
+			origin := entryOrigin(app.Entry)
+			if origin == "" {
+				continue
+			}
+			if registry.appOrigins[component.loaded.Identifier] == nil {
+				registry.appOrigins[component.loaded.Identifier] = map[string]string{}
+			}
+			registry.appOrigins[component.loaded.Identifier][app.ID] = origin
+			if registry.appInstances[component.loaded.Identifier] == nil {
+				registry.appInstances[component.loaded.Identifier] = map[string]string{}
+			}
+			registry.appInstances[component.loaded.Identifier][app.ID] = component.uid
+		}
 	}
 	return registry, effective, conflicts
+}
+
+// declaredReads renders the read permissions of one declaration as the scopes
+// the control plane enforces for application tokens (KOSD-C-85).
+func declaredReads(permissions []Permission) []access.DeclaredRead {
+	reads := make([]access.DeclaredRead, 0, len(permissions))
+	for _, permission := range permissions {
+		grants := make([]apptoken.Grant, 0, len(permission.ReadScope.Groups)+len(permission.ReadScope.Kinds))
+		for _, group := range permission.ReadScope.Groups {
+			grants = append(grants, apptoken.Grant{Group: group})
+		}
+		for _, kind := range permission.ReadScope.Kinds {
+			grants = append(grants, apptoken.Grant{Group: kind.Group, Kind: kind.Kind})
+		}
+		if len(grants) == 0 {
+			continue
+		}
+		reads = append(reads, access.DeclaredRead{
+			Grants:       grants,
+			RequiredRole: write.Role(permission.RequiredRole),
+		})
+	}
+	return reads
+}
+
+// entryOrigin reduces an application entry address to the origin a browser
+// request must carry (KOSD-C-87). It uses the browser's serialization, so an
+// explicitly written default port matches the Origin a browser sends. An
+// address without a usable origin declares none.
+func entryOrigin(entry string) string {
+	return apptoken.NormalizeOrigin(entry)
 }
 
 // recordConflict appends one item to a component's class problem.

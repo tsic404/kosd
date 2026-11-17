@@ -75,6 +75,10 @@ func (s *Server) handleApplicationPods(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := ObjectRef{Group: applicationType.Group, Kind: applicationType.Kind, Namespace: namespace, Name: name}
+	if failure := s.refuseBeforeRead(r.Context(), VerbRead, ref); failure != nil {
+		writeError(w, failure)
+		return
+	}
 	observed, err := s.source.Get(r.Context(), applicationType, namespace, name)
 	if err != nil {
 		writeError(w, s.clusterReadFailure(err, ref))

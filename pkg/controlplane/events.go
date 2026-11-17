@@ -81,16 +81,23 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			namespace = ""
 		}
 		ref := ObjectRef{Group: objectType.Group, Kind: objectType.Kind, Namespace: namespace, Name: name}
-		observed, err := s.source.Get(r.Context(), objectType, namespace, name)
-		if err != nil {
-			writeError(w, s.clusterReadFailure(err, ref))
-			return
-		}
 		// An application's events follow C-59; every other object's events carry
 		// C-64's own rule, which the seam decides under its verb.
 		verb := VerbEventRead
 		if objectType.Group == api.Group && objectType.Kind == "Application" {
 			verb = VerbRead
+		}
+		// The token's issue-time range is judged before the source runs, so an
+		// out-of-range subject is refused whether or not it exists
+		// (KOSD-C-85, KOSD-C-86).
+		if failure := s.refuseBeforeRead(r.Context(), verb, ref); failure != nil {
+			writeError(w, failure)
+			return
+		}
+		observed, err := s.source.Get(r.Context(), objectType, namespace, name)
+		if err != nil {
+			writeError(w, s.clusterReadFailure(err, ref))
+			return
 		}
 		if _, failure := s.authorize(r.Context(), verb, ref, observed.Object, nil); failure != nil {
 			writeError(w, failure)
@@ -98,6 +105,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		filter = &EventFilter{Ref: ref}
 		scope = ref.Namespace
+	} else if _, failure := s.admit(r.Context(), VerbRead, ObjectRef{Kind: "Event", Namespace: scope}); failure != nil {
+		// An unfiltered read names no subject, so the identity-level half of the
+		// rule is answered once before any event is walked. A refusal here fails
+		// the read instead of arriving as an empty window (KOSD-C-86).
+		writeError(w, failure)
+		return
 	}
 	read, failure := (EventReader{
 		Source: s.source, Authorizer: s.authorizer, Now: s.now, Log: s.log,
@@ -220,7 +233,7 @@ func (r EventReader) visible(ctx context.Context, subject ObjectRef, cache map[s
 	if known && objectType.Group == api.Group && objectType.Kind == "Application" {
 		verb = VerbRead
 	}
-	_, err := r.Authorizer.Decide(ctx, Request{Verb: verb, Ref: subject, Object: object})
+	_, err := r.Authorizer.Decide(ctx, Request{Verb: verb, Ref: subject, Object: object, Filter: true})
 	switch {
 	case err == nil:
 		cache[key] = true
@@ -228,6 +241,29 @@ func (r EventReader) visible(ctx context.Context, subject ObjectRef, cache map[s
 	case errors.Is(err, ErrHidden):
 		cache[key] = false
 		return false, nil
+	case errors.Is(err, ErrUnavailable):
+		// The rule cannot answer for this identity right now. Hiding the event
+		// would report "nothing to show" for a read that never decided
+		// (KOSD-C-86).
+		return false, (&Error{
+			Code:               CodeServiceUnavailable,
+			Message:            "无法确定该身份的有效性或授权",
+			Stage:              StageAuthorize,
+			Retryable:          true,
+			RequiresUserAction: false,
+			SideEffects:        SideEffectsNone,
+		}).about(subject)
+	case errors.Is(err, ErrUnadmitted):
+		// The identity is not admitted to the surface at all, so every event of
+		// it would be hidden for the same reason; that is a refusal, not a
+		// window with nothing in it (KOSD-C-86).
+		return false, (&Error{
+			Code:               CodePermissionDenied,
+			Message:            "当前身份不能读取事件",
+			Stage:              StageAuthorize,
+			RequiresUserAction: true,
+			SideEffects:        SideEffectsNone,
+		}).about(subject)
 	default:
 		if r.Log != nil {
 			r.Log.Info("event hidden from session", "object", key, "reason", err)

@@ -45,6 +45,7 @@ type Process struct {
 	Server *http.Server
 
 	store  *identity.Store
+	tokens *identity.AppTokens
 	domain *controlplane.Server
 	close  sync.Once
 }
@@ -95,6 +96,15 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}
 
 	projection := NewProjection()
+	// The window tokens live in the control-plane database and are written by
+	// the account layer, so the process that serves the accounts also serves
+	// the token table the window host takes a token from (KOSD-C-75,
+	// KOSD-C-86).
+	windowTokens, err := identity.NewAppTokens(store, projection)
+	if err != nil {
+		store.Close()
+		return nil, err
+	}
 	banner := processBanner{state: &degrade.Static{}}
 	protection := degrade.NewProtection(degrade.ProtectionConfig{ThresholdBytes: options.MemoryLimit})
 	trail := identity.AuditTrail{Store: store}
@@ -102,6 +112,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Owned:       identity.ClusterOwnedObjects{Dynamic: dynamicClient},
 		Preferences: projection,
 		Auditor:     trail,
+		AppTokens:   windowTokens,
 		Log:         logger,
 	})
 	// The upgrade preflight record shares the control-plane database with the
@@ -157,6 +168,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Logger:           logger,
 	})
 	if err != nil {
+		windowTokens.Close()
 		store.Close()
 		return nil, err
 	}
@@ -182,12 +194,13 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		}
 		return minutes, nil
 	}
+	authorizer := identity.Authorizer{Policy: &access.Policy{Objects: controlplane.NewClusterSource(dynamicClient), Extensions: projection}}
 	domain, err := controlplane.New(controlplane.Config{
 		Dynamic:     dynamicClient,
 		Extensions:  projection,
 		Controllers: controllers,
 		Catalogue:   catalogueService,
-		Authorizer:  identity.Authorizer{Policy: &access.Policy{Objects: controlplane.NewClusterSource(dynamicClient), Extensions: projection}},
+		Authorizer:  authorizer,
 		Auditor:     trail,
 		Actor:       identity.Operator,
 		Degradation: banner.state,
@@ -204,6 +217,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Log: logger,
 	})
 	if err != nil {
+		windowTokens.Close()
 		store.Close()
 		return nil, err
 	}
@@ -227,16 +241,14 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	shell.Handle("/api/v1/upgrade-preflights/", upgradesAPI)
 	shell.Handle("/api/v1/upgrade-requests", upgradesAPI)
 	shell.Handle("/", domain.Handler())
-	accountsAPI := identity.NewAPI(accounts).Handler(shell)
-	// The health endpoint is the probe surface: it answers before any session
-	// exists, so it is served ahead of the account gate (KOSD-C-56, KOSD-C-57).
-	root := http.NewServeMux()
-	root.Handle("GET /api/v1/system/health", domain.Handler())
-	// A terminal token is the only credential the attach and input routes
-	// accept, so they sit ahead of the console gate (KOSD-C-91).
-	root.Handle("POST /api/v1/terminal/sessions/{sessionId}/attach", domain.TerminalPublicHandler())
-	root.Handle("POST /api/v1/terminal/sessions/{sessionId}/input", domain.TerminalPublicHandler())
-	root.Handle("/", pagesAPI.RefuseWrites(accountsAPI))
+	root := Gate{
+		Accounts: accounts,
+		Tokens:   windowTokens,
+		Policy:   authorizer.Policy,
+		Domain:   domain,
+		Pages:    pagesAPI,
+		Next:     shell,
+	}.Handler()
 	server := &http.Server{Addr: options.Address, Handler: root, ReadHeaderTimeout: 10 * time.Second}
 
 	// One sample before serving keeps the probe answerable from the first
@@ -257,7 +269,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}()
 
 	logger.Info("kos-control-plane started", "address", options.Address, "database", options.DatabasePath, "packages", options.PackagesPath)
-	return &Process{Server: server, store: store, domain: domain}, nil
+	return &Process{Server: server, store: store, tokens: windowTokens, domain: domain}, nil
 }
 
 // Serve answers requests until the process is asked to stop.
@@ -272,6 +284,7 @@ func (p *Process) Serve() error {
 func (p *Process) Close() {
 	p.close.Do(func() {
 		p.domain.Close()
+		p.tokens.Close()
 		p.store.Close()
 	})
 }
