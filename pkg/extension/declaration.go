@@ -137,6 +137,10 @@ type Controller struct {
 	ID string `json:"id"`
 	// Manages lists the declared object classes this controller serves.
 	Manages []GroupKind `json:"manages,omitempty"`
+	// Observes lists the other object classes whose changes trigger a round.
+	// Observation decides when a controller reconciles and grants no write
+	// permission (KOSD-C-78).
+	Observes []GroupKind `json:"observes,omitempty"`
 	// Scope is the write scope declared for it.
 	Scope WriteScope `json:"scope,omitempty"`
 }
@@ -921,6 +925,24 @@ func checkController(entry Controller, declared, served map[GroupKind]bool) []st
 			problems = append(problems, "manages undeclared class "+managed.String())
 		case served[managed]:
 			problems = append(problems, "class "+managed.String()+" is already managed by another controller")
+		}
+	}
+	for _, observed := range entry.Observes {
+		switch {
+		case observed.Kind == "":
+			problems = append(problems, "observed class names no kind")
+		case observed.Group == api.Group:
+			if _, kernel := api.ScopeOf(observed.Kind); !kernel {
+				problems = append(problems, "observed kernel group has no kernel kind "+observed.String())
+			}
+		case observed.Group == "":
+			problems = append(problems, "observed class has no group "+observed.String())
+		case declared[observed]:
+			if _, kernel := api.ScopeOf(observed.Kind); kernel {
+				problems = append(problems, "observed kernel class must use the kernel group "+observed.String())
+			}
+		default:
+			problems = append(problems, "observed class "+observed.String()+" is not declared by this extension")
 		}
 	}
 	for _, group := range entry.Scope.Groups {

@@ -140,9 +140,79 @@ func (r *Reconciler) rebuild(ctx context.Context) error {
 		entries = append(entries, entry)
 	}
 	r.ledger.Replace(entries)
+	owners := make(map[string]string, len(endpoints))
+	for _, endpoint := range endpoints {
+		owners[endpoint.GetNamespace()+"/"+endpoint.GetName()] = string(endpoint.GetUID())
+	}
+	if err := r.removeUnownedRoutes(ctx, owners); err != nil {
+		return fmt.Errorf("remove unowned routes: %w", err)
+	}
 	r.rebuilt = true
 	r.generation++
 	return nil
+}
+
+// removeUnownedRoutes removes route objects the previous process wrote for
+// endpoints that no longer exist. Routes carry the creating endpoint's UID, so
+// a restarted reconciler can tell an orphan from the route of a surviving
+// managed endpoint and releases the C-44 key with it. A route from another
+// writer is never touched (KOSD-C-43, KOSD-C-44).
+func (r *Reconciler) removeUnownedRoutes(ctx context.Context, owners map[string]string) error {
+	if r.writer == nil || r.writer.Dynamic == nil {
+		return nil
+	}
+	for _, kind := range routeKinds {
+		ref := routeRef(kind, "", "")
+		resource, err := r.writer.ResourceName(ref)
+		if err != nil {
+			continue
+		}
+		list, err := r.writer.Dynamic.Resource(schema.GroupVersionResource{
+			Group: ref.Group, Version: ref.Version, Resource: resource,
+		}).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return err
+		}
+		for index := range list.Items {
+			route := &list.Items[index]
+			attribution, err := markers.AttributionOf(route.GetLabels())
+			if err != nil || attribution != markers.AttributionManaged || route.GetLabels()[markers.ManagedBy] != write.ManagedByValue {
+				continue
+			}
+			// managed-by is the attribution every KOS writer stamps, so it cannot
+			// distinguish an endpoint route from an application Service. The field
+			// manager is the writer identity the API server records; only a route
+			// this subject owns is this reconciler's to remove (C-04, C-43, C-44).
+			if !write.OwnsField(route, write.SubjectEndpointReconciler, write.Session{}, "spec") {
+				continue
+			}
+			owner := route.GetLabels()[markers.OwnerUID]
+			if owner == "" {
+				continue
+			}
+			if owners[route.GetNamespace()+"/"+route.GetName()] == owner {
+				continue
+			}
+			writer := r.routeWriter(route.GetNamespace())
+			ref := refOfRoute(route)
+			if err := writer.DeleteOwned(ctx, write.SubjectEndpointReconciler, write.Session{}, ref, route.GetUID(), "spec"); err != nil {
+				if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+					continue
+				}
+				var denied *write.Denied
+				if errors.As(err, &denied) {
+					continue
+				}
+				return fmt.Errorf("delete %s %s: %w", ref.Kind, ref.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func refOfRoute(route *unstructured.Unstructured) write.Ref {
+	ref := routeRef(route.GetKind(), route.GetNamespace(), route.GetName())
+	return ref
 }
 
 // ensureRebuilt rebuilds once before the first round, so a restarted process
