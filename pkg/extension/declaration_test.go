@@ -348,3 +348,46 @@ func TestDiagnosticSegmentsMatchChainLinks(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadKeepsKernelAndOwnObservationClasses pins KOSD-C-78: an extension
+// controller may observe a kernel class or its own served class, and the
+// declaration keeps both without granting a write scope.
+func TestLoadKeepsKernelAndOwnObservationClasses(t *testing.T) {
+	declaration := fullDeclaration("demo.widgets")
+	declaration.Contributions.Controllers[0].Observes = []GroupKind{
+		{Group: "kos.tsic.top", Kind: "Endpoint"},
+		{Group: "widgets.example.test", Kind: "Widget"},
+	}
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(loaded.Problems) != 0 {
+		t.Fatalf("valid observation set reported problems: %v", loaded.Problems)
+	}
+	observed := loaded.Contributions.Controllers[0].Observes
+	if len(observed) != 2 {
+		t.Fatalf("observation set = %v, want the kernel and own classes", observed)
+	}
+}
+
+// TestLoadRejectsAnotherExtensionsObservationClass pins the declaration rule of
+// KOSD-C-78: an observation item may not name a class contributed by another
+// extension.
+func TestLoadRejectsAnotherExtensionsObservationClass(t *testing.T) {
+	declaration := fullDeclaration("demo.widgets")
+	declaration.Contributions.Controllers[0].Observes = []GroupKind{{Group: "other.example.test", Kind: "Gadget"}}
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	found := false
+	for _, problem := range loaded.Problems {
+		if problem.Class == ClassControllers {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("an observation of another extension's class was accepted: %v", loaded.Problems)
+	}
+}
