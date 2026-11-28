@@ -126,6 +126,8 @@ github.com/tsic404/kos-diagnostics v0.0.0-20261119100421-a6dfef2c3a62 h1:dbu+Mq8
 github.com/tsic404/kos-diagnostics v0.0.0-20261119100421-a6dfef2c3a62/go.mod h1:+u3CG+kV/MhmS8KFBiMN8ryMBcLFXU4RYPT6ojeIJBE=
 github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97 h1:041VpWlok4VZPOFcAkScxUUfkhiDA/xLvFyNIC/3wYs=
 github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97/go.mod h1:8XFF1Ad9c8qk4V73jMF+b8Iln3CQKIsTACRnyBUhBE0=
+github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55 h1:S98BUNxuExyT2ujyH64uVrJNUvrLWTJIBeDnyngP1hI=
+github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55/go.mod h1:GkxpkqQ4UsRHQ/hERkBFRLV8/LzlHmQe0omkVWS+ZI4=
 github.com/tsic404/kos-taskmanager v0.0.0-20261123082841-27bc8004826d h1:xXAtbI4HEaYJw9WvKBMtYl05OhH3E4WP5O14KnJITmE=
 github.com/tsic404/kos-taskmanager v0.0.0-20261123082841-27bc8004826d/go.mod h1:+Obomp9ehy6Rso+Av2giG7mtXbDpnz0D6JeKyUdw6Fo=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
