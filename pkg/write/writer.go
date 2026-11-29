@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 
 	"github.com/tsic404/kosd/pkg/markers"
@@ -494,6 +495,58 @@ func keepsOwner(document *unstructured.Unstructured, session Session, current *u
 		return document
 	}
 	return kept
+}
+
+// OwnsField reports whether subject's field manager owns a field path on the
+// stored object. It is the writer identity a restart can verify, unlike an
+// attribution label any managed object carries.
+func OwnsField(object *unstructured.Unstructured, subject Subject, session Session, path ...string) bool {
+	if object == nil {
+		return false
+	}
+	return ownsField(object, manager(subject, session), path...)
+}
+
+// DeleteOwned removes ref only while it is still the version the caller
+// inspected: the UID is unchanged and the named field is still owned by subject.
+// Both facts are re-read before admission, and the UID plus resourceVersion are
+// sent as delete preconditions, so a replacement or an in-place ownership
+// change under the same name survives instead of being deleted on a stale
+// decision (C-04, C-43, C-44).
+func (w *Writer) DeleteOwned(ctx context.Context, subject Subject, session Session, ref Ref, uid types.UID, path ...string) error {
+	if uid == "" {
+		return apierrors.NewInvalid(schema.GroupKind{Group: ref.Group, Kind: ref.Kind}, ref.Name, nil)
+	}
+	current, err := w.current(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return apierrors.NewNotFound(schema.GroupResource{Group: ref.Group, Resource: ref.Kind}, ref.Name)
+	}
+	if current.GetUID() != uid || !OwnsField(current, subject, session, path...) {
+		return apierrors.NewConflict(schema.GroupResource{Group: ref.Group, Resource: ref.Kind}, ref.Name, fmt.Errorf("object no longer matches the inspected version"))
+	}
+	request := Request{
+		Subject: subject,
+		Session: session,
+		Object:  ref,
+		Verb:    VerbDelete,
+		Parts:   []Part{PartObject},
+		Current: current,
+		Scope:   w.Scope,
+	}
+	if err := Admit(request); err != nil {
+		return err
+	}
+	resource, err := w.resource(ref)
+	if err != nil {
+		return err
+	}
+	version := current.GetResourceVersion()
+	return w.mapError(ctx, ref, resource.Delete(ctx, ref.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version},
+	}))
 }
 
 // ownsField reports whether fieldManager owns a field path on the stored
