@@ -29,6 +29,9 @@ func declaration() extension.Declaration {
 				ID: settingID, Scope: extension.SettingScopeCluster,
 				Writer: extension.SettingWriterUser, Editable: true,
 			}},
+			Capabilities: extension.CapabilityContributions{Items: []extension.Capability{{
+				Name: "demo.settings/panel", Version: "v1",
+			}}},
 		},
 	}
 }
@@ -42,6 +45,9 @@ func TestTC8SettingDisappearsAndReturns(t *testing.T) {
 	artifacts := extension.MemoryArtifacts{}
 	installation := cluster.InstallPackageWith(t, "settings", declaration(), artifacts, shell.Retention())
 	shell.Use(installation)
+	if registered := cluster.ProviderSpecOf(t, "settings"); len(registered.Capabilities) != 1 {
+		t.Fatalf("registered capabilities = %v, want the declared capability", registered.Capabilities)
+	}
 
 	status, body := shell.Call(t, http.MethodPut, "/api/v1/settings/"+settingID, map[string]any{"value": "900"}, token)
 	if status != http.StatusOK {
@@ -52,6 +58,9 @@ func TestTC8SettingDisappearsAndReturns(t *testing.T) {
 	// and its API refuses the request instead of serving a stale item.
 	cluster.DeleteComponent(t, "settings")
 	shell.Use(cluster.ExtensionStateWith(t, artifacts, shell.Retention()))
+	if cleared := cluster.ProviderSpecOf(t, "settings"); len(cleared.Capabilities) != 0 {
+		t.Fatalf("registered capabilities after the withdrawal = %v, want none", cleared.Capabilities)
+	}
 
 	status, body = shell.Call(t, http.MethodGet, "/api/v1/settings", nil, token)
 	if status != http.StatusOK {
@@ -72,6 +81,9 @@ func TestTC8SettingDisappearsAndReturns(t *testing.T) {
 	// before the withdrawal.
 	installation = cluster.InstallPackageWith(t, "settings", declaration(), artifacts, shell.Retention())
 	shell.Use(installation)
+	if restored := cluster.ProviderSpecOf(t, "settings"); len(restored.Capabilities) != 1 {
+		t.Fatalf("registered capabilities after the return = %v, want the declared capability", restored.Capabilities)
+	}
 	status, body = shell.Call(t, http.MethodGet, "/api/v1/settings", nil, token)
 	if status != http.StatusOK {
 		t.Fatalf("list settings after the return = %d %v", status, body)
