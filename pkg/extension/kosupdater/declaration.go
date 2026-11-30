@@ -3,6 +3,17 @@
 // verified capabilities, capability gaps, the installable set, blocked
 // providers, extension enablement with missing dependencies, the version matrix
 // and the irreversible-upgrade warnings.
+//
+// Migration: tsic404/kos-updater takes over this product surface in stage 3.
+// kosd keeps the facts the two pages read: Provider registration and
+// verification state, system component conditions, ApplicationDefinition
+// objects, ABI and framework version facts, and node version facts. The
+// update-page version matrix and the platform/extension upgrade presentation
+// of UPDATER-C-1 and UPDATER-C-2 move with the product. Separately, kosd keeps
+// the Application.status.upgrade state an application instance carries and the
+// control-plane upgrade precheck records of KOSD-C-88; the application upgrade
+// projection is not part of the updater contract and belongs to kos-appstore.
+// Item sources follow KOSD-C-53.
 package kosupdater
 
 import "github.com/tsic404/kosd/pkg/extension"

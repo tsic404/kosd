@@ -3,6 +3,12 @@
 // (C-23), and the sources its settings and user pages read (C-50, C-53). Every
 // item below is this package's own declaration; the kernel hardcodes none of
 // them, so the items appear and disappear with the component (C-23, F16).
+//
+// Migration: tsic404/kos-settings takes over this product surface in stage 3.
+// kosd keeps the setting item schema and value store the pages read through
+// (pkg/settings, KOSD-C-23), the account store and audit records behind the
+// user page (pkg/identity), and the source judgement the items follow
+// (KOSD-C-53).
 package kossettings
 
 import (
