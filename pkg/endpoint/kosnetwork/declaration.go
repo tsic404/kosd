@@ -2,6 +2,12 @@
 // It declares the network page of C-50 and reads endpoints with their
 // certificates, the port ledger projection of C-44, a read-time DNS probe and
 // the certificate expiry alert of C-46.
+//
+// Migration: tsic404/kos-network takes over this product surface in stage 3.
+// kosd keeps the Endpoint contract and its write path: the five forms
+// (KOSD-C-43), the port ledger (KOSD-C-44), the application-to-endpoint lookup
+// (KOSD-C-45), and TLS and entry auth resolution (KOSD-C-46). The page's item
+// sources follow KOSD-C-53.
 package kosnetwork
 
 import "github.com/tsic404/kosd/pkg/extension"

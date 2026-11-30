@@ -3,6 +3,11 @@
 // volumes and their phases, usage samples, backup policies and their newest
 // drill, plus the migration entry C-40 carries. It never reads or writes the
 // data inside a volume.
+//
+// Migration: tsic404/kos-storage takes over this product surface in stage 3.
+// kosd keeps the Volume and PVC lifecycle (KOSD-C-38), the six-phase migration
+// the page's action starts (KOSD-C-40), and the device facts and backup policy
+// state the page reads. The item sources follow KOSD-C-53.
 package kosstorage
 
 import (
