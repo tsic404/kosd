@@ -106,6 +106,7 @@ func TestTC110DisableAndEnableRoundTrip(t *testing.T) {
 		t.Fatalf("create the virtual machine: %v", err)
 	}
 	assertEnabled(t, installed.Registry(), write.RoleMember)
+	assertRegistered(t, cluster, 1)
 	waitForWrites(t, &writes, 0)
 	if err := controllers.Enqueue(component, "virtual-machine", reconcile.Request{Kind: "VirtualMachine", Namespace: namespace, Name: "vm-one"}); err != nil {
 		t.Fatalf("enqueue the enabled controller: %v", err)
@@ -122,6 +123,7 @@ func TestTC110DisableAndEnableRoundTrip(t *testing.T) {
 		t.Fatalf("disabled component = %+v (found %v)", result, found)
 	}
 	assertDisabled(t, disabled.Registry())
+	assertRegistered(t, cluster, 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := cluster.ExtensionResource(vmGroup, "v1", "virtualmachines", namespace).Get(ctx, "vm-one", metav1.GetOptions{}); err != nil {
@@ -144,10 +146,21 @@ func TestTC110DisableAndEnableRoundTrip(t *testing.T) {
 		t.Fatalf("enabled component = %+v (found %v)", result, found)
 	}
 	assertEnabled(t, enabled.Registry(), write.RoleMember)
+	assertRegistered(t, cluster, 1)
 	if err := controllers.Enqueue(component, "virtual-machine", reconcile.Request{Kind: "VirtualMachine", Namespace: namespace, Name: "vm-one"}); err != nil {
 		t.Fatalf("enqueue the re-enabled controller: %v", err)
 	}
 	waitForWrites(t, &writes, before+1)
+}
+
+// assertRegistered reads the Provider object itself: the in-memory registry
+// cannot show a registration the pass failed to clear (C-29).
+func assertRegistered(t *testing.T, cluster *harness.Cluster, want int) {
+	t.Helper()
+	spec := cluster.ProviderSpecOf(t, component)
+	if len(spec.Capabilities) != want {
+		t.Fatalf("registered capabilities = %v, want %d", spec.Capabilities, want)
+	}
 }
 
 // assertEnabled checks the contributions of an active extension.

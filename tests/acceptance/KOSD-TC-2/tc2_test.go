@@ -57,6 +57,16 @@ func TestTC2CapabilityBaselineDoesNotChange(t *testing.T) {
 	if _, found := installed.Registry().Capability(contributed.Name, contributed.Version); !found {
 		t.Fatalf("the extension capability %s@%s is not registered while installed", contributed.Name, contributed.Version)
 	}
+	// The registration lives on the Provider object; the pass's registry is
+	// only a projection of it (C-47). A leftover registration can be seen
+	// only by reading the object (C-29).
+	registered := cluster.ProviderSpecOf(t, "widgets")
+	if registered.ComponentRef != "widgets" {
+		t.Fatalf("provider componentRef = %q, want widgets", registered.ComponentRef)
+	}
+	if len(registered.Capabilities) != 1 || registered.Capabilities[0].Name != contributed.Name {
+		t.Fatalf("registered capabilities = %v, want the declared capability", registered.Capabilities)
+	}
 
 	cluster.DeleteComponent(t, "widgets")
 	removed := cluster.ExtensionState(t, artifacts)
@@ -65,5 +75,17 @@ func TestTC2CapabilityBaselineDoesNotChange(t *testing.T) {
 	}
 	if _, found := removed.Registry().Capability(contributed.Name, contributed.Version); found {
 		t.Fatalf("the extension capability %s@%s is still registered", contributed.Name, contributed.Version)
+	}
+	// The Provider object stays (C-29 does not delete kernel objects), but its
+	// registration must be gone.
+	if !cluster.ProviderExists(t, "widgets") {
+		t.Fatal("the uninstall deleted the provider object")
+	}
+	cleared := cluster.ProviderSpecOf(t, "widgets")
+	if len(cleared.Capabilities) != 0 {
+		t.Fatalf("registered capabilities after the uninstall = %v, want none", cleared.Capabilities)
+	}
+	if cleared.ComponentRef != "" {
+		t.Fatalf("provider componentRef after the uninstall = %q, want empty", cleared.ComponentRef)
 	}
 }
