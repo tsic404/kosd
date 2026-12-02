@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -122,27 +123,45 @@ func TestTC87RestartRebuildCleansOrphanRoutesWithInstalledRBAC(t *testing.T) {
 	}
 
 	// The installed role grants the route read cluster-wide and keeps every
-	// cluster-scoped verb read-only (KOSD-C-04, KOSD-C-43, KOSD-C-44).
+	// other cluster-scoped verb read-only (KOSD-C-04, KOSD-C-43, KOSD-C-44),
+	// except the reference gate's one admission-configuration write.
 	assertInstalledRouteRead(t, world)
 }
 
 // assertInstalledRouteRead reads the cluster role the installation wrote and
 // requires the two route kinds to be readable cluster-wide, with no
-// cluster-scoped write verb.
+// cluster-scoped write verb beyond the reference gate's admission
+// configuration.
 func assertInstalledRouteRead(t *testing.T, world *harness.Cluster) {
 	t.Helper()
 	role, err := world.Kube.RbacV1().ClusterRoles().Get(context.Background(), install.ControlPlaneName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("read the installed cluster role: %v", err)
 	}
+	// The install pass publishes the admission configuration that orders
+	// reference introduction once the gate is ready, and removes it before the
+	// gate stops (KOSD-C-99, KOSD-C-100, ADR-045). That configuration is the one
+	// cluster-scoped write the control plane may hold; another group, another
+	// resource, a wildcard or any extra verb is still a cluster-scoped write the
+	// install path owns, not the control plane (KOSD-C-04).
+	referenceGateVerbs := slices.Sorted(slices.Values([]string{
+		"get", "list", "watch", "create", "update", "patch", "delete",
+	}))
+	isReferenceGateRule := func(policyRule rbacv1.PolicyRule) bool {
+		return slices.Equal(policyRule.APIGroups, []string{"admissionregistration.k8s.io"}) &&
+			slices.Equal(policyRule.Resources, []string{"validatingwebhookconfigurations"}) &&
+			slices.Equal(slices.Sorted(slices.Values(policyRule.Verbs)), referenceGateVerbs)
+	}
 	read := map[string]bool{"services": false, "ingresses": false}
 	for _, policyRule := range role.Rules {
 		if slices.Contains(policyRule.APIGroups, api.Group) {
 			continue
 		}
-		for _, verb := range policyRule.Verbs {
-			if verb == "*" || verb == "create" || verb == "update" || verb == "patch" || verb == "delete" {
-				t.Fatalf("the installed cluster role grants %q on %v; cluster-scoped writes belong to the install path", verb, policyRule.APIGroups)
+		if !isReferenceGateRule(policyRule) {
+			for _, verb := range policyRule.Verbs {
+				if verb != "get" && verb != "list" && verb != "watch" {
+					t.Fatalf("the installed cluster role grants %q on %v; only the reference gate's admission configuration may be written cluster-wide", verb, policyRule.APIGroups)
+				}
 			}
 		}
 		for resource := range read {
