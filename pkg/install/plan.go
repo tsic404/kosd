@@ -42,6 +42,24 @@ const (
 	// DefaultAddress is where an external-form control plane answers on its own
 	// host; the first-Owner claim is served from there (C-68).
 	DefaultAddress = "http://127.0.0.1:8080"
+	// StateDirectory is where the control plane keeps the database a pod
+	// rebuild must not lose (KOSD-C-56, KOSD-C-61). The workload mounts a
+	// claim there, so the namespace isolates one installation from another and
+	// the claim's volume keeps the data the installation wrote. It is separate
+	// from PackageDirectory so the package input never carries the database.
+	StateDirectory = "/var/lib/kosd/data"
+	// DatabasePath is the control-plane database inside StateDirectory.
+	DatabasePath = StateDirectory + "/kos.db"
+	// DataVolume is the workload volume that carries StateDirectory across a
+	// pod rebuild.
+	DataVolume = "data"
+	// DataClaimName is the claim backing DataVolume. It lives in the
+	// installation namespace, so two installations never share one database.
+	DataClaimName = "kos-control-plane-data"
+	// DataClaimSize is the claim's storage request. The database's bound is
+	// 32 MiB of data plus write-ahead log (KOSD-C-57), so one GiB leaves room
+	// without asking for a large volume.
+	DataClaimSize = "1Gi"
 	// PackageDirectory is where the control plane reads extension package files
 	// (C-17). An operator delivers a package by dropping the artifact in this
 	// directory; the component's spec.package.reference is its path below it.

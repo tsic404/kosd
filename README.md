@@ -550,3 +550,9 @@ curl -s localhost:8080/api/v1/system/health
 `pkg/install/deploy_test.go` 钉在一起：同一镜像、单副本与 `Recreate` 策略。节点没有出网时，
 镜像经 `docker save | ctr import` 旁路导入，`imagePullPolicy` 取默认的 `IfNotPresent`
 即可命中。
+
+控制面数据库放在命名空间的声明 `kos-control-plane-data` 上，由集群默认 StorageClass 供给，
+挂进 `/var/lib/kosd/data`，所以重建 Pod 后账号、会话、偏好与审计保留；集群因此需要一个默认
+StorageClass。节点本地后端会把 Pod 固定到数据所在节点：该节点不可调度时替代 Pod 保持
+Pending，不会在另一节点以空库就绪。声明按命名空间隔离，同一节点上的不同安装不共用数据库。
+扩展包目录是另一块只读卷，仍从控制面所在节点投递。

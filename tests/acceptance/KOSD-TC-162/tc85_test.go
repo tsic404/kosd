@@ -70,8 +70,12 @@ func TestTC85SingleNodeDegradation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build installer: %v", err)
 	}
-	if _, err := runner.Install(ctx); err != nil {
-		t.Fatalf("install: %v", err)
+	var installErr error
+	cluster.BindControlPlaneClaims(t, func() {
+		_, installErr = runner.Install(ctx)
+	})
+	if installErr != nil {
+		t.Fatalf("install: %v", installErr)
 	}
 
 	// One control-plane replica and no disruption budget: the single-node form

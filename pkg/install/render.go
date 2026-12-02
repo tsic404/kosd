@@ -12,6 +12,12 @@ import (
 	"github.com/tsic404/kosd/pkg/write"
 )
 
+// controlPlaneGroup is the group the control-plane image runs as. The Dockerfile
+// builds the process for user and group 65532; the pod asks the state claim's
+// provisioner for that group so the unprivileged process can write its database
+// (KOSD-C-61).
+const controlPlaneGroup int64 = 65532
+
 // Document is one rendered object and the resource the install writes it
 // through.
 type Document struct {
@@ -97,10 +103,16 @@ func RenderControlPlane(plan Plan) ([]Document, error) {
 	return sortedDocuments(documents), nil
 }
 
-// controlPlaneDocuments renders the workload and the service that serves the
-// API, wherever the plan puts them.
+// controlPlaneDocuments renders the state claim, the workload and the service
+// that serves the API, wherever the plan puts them. The claim is written with
+// the workload so a control plane always has somewhere to keep its database
+// (KOSD-C-61); it is namespaced, so two installations never share a database.
 func controlPlaneDocuments(plan Plan, labels map[string]any) []Document {
 	return []Document{
+		{
+			GVR:    schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumeclaims"},
+			Object: controlPlaneDataClaim(plan, labels),
+		},
 		{
 			GVR:    schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
 			Object: controlPlaneDeployment(plan, labels),
@@ -110,6 +122,23 @@ func controlPlaneDocuments(plan Plan, labels map[string]any) []Document {
 			Object: controlPlaneService(plan, labels),
 		},
 	}
+}
+
+// controlPlaneDataClaim is the storage the control-plane state directory keeps
+// its database on. It carries no storage class, so the cluster's default
+// decides the backend; a node-local backend pins the pod to the node holding
+// the data, and a replacement pod then never starts on another node with an
+// empty volume (KOSD-C-56, KOSD-C-61).
+func controlPlaneDataClaim(plan Plan, labels map[string]any) *unstructured.Unstructured {
+	return object("v1", "PersistentVolumeClaim", DataClaimName, plan.Namespace, map[string]any{
+		"metadata": map[string]any{"labels": labels},
+		"spec": map[string]any{
+			"accessModes": []any{"ReadWriteOnce"},
+			"resources": map[string]any{
+				"requests": map[string]any{"storage": DataClaimSize},
+			},
+		},
+	})
 }
 
 // grantNamespaces lists the namespaces the installation may write namespaced
@@ -153,10 +182,12 @@ func renderOrder(document Document) int {
 		return 4
 	case "rolebindings":
 		return 5
-	case "deployments":
+	case "persistentvolumeclaims":
 		return 6
-	default:
+	case "deployments":
 		return 7
+	default:
+		return 8
 	}
 }
 
@@ -288,41 +319,60 @@ func clusterRoleBinding(plan Plan, labels map[string]any) *unstructured.Unstruct
 // F13 permit no second replica, so the count is not a plan value. The external
 // form mounts the credential to the managed cluster: the secret is written by
 // the install run and never leaves the control-plane cluster (C-14). Every form
-// mounts the package directory, so an operator delivers an extension artifact
-// by dropping it on the host (C-17, KOSD-NG-7).
+// mounts the state claim the database lives on, so a pod rebuild keeps
+// accounts, sessions, preferences and the audit trail (KOSD-C-56, KOSD-C-61);
+// the package directory is a separate read-only host input (C-17, KOSD-NG-7).
 func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unstructured {
 	selector := map[string]any{"app": ControlPlaneName}
-	mounts := []any{map[string]any{
-		"name":      PackageVolume,
-		"mountPath": PackageDirectory,
-		"readOnly":  true,
-	}, map[string]any{
-		"name":      AuditVolume,
-		"mountPath": AuditDirectory,
-		"readOnly":  true,
-	}, map[string]any{
-		"name":      TokenTableVolume,
-		"mountPath": TokenTableDirectory,
-	}}
-	volumes := []any{map[string]any{
-		"name": PackageVolume,
-		"hostPath": map[string]any{
-			"path": PackageDirectory,
-			"type": "DirectoryOrCreate",
+	mounts := []any{
+		map[string]any{
+			"name":      DataVolume,
+			"mountPath": StateDirectory,
 		},
-	}, map[string]any{
-		"name": AuditVolume,
-		"hostPath": map[string]any{
-			"path": AuditDirectory,
-			"type": "DirectoryOrCreate",
+		map[string]any{
+			"name":      PackageVolume,
+			"mountPath": PackageDirectory,
+			"readOnly":  true,
 		},
-	}, map[string]any{
-		"name": TokenTableVolume,
-		"hostPath": map[string]any{
-			"path": TokenTableDirectory,
-			"type": "DirectoryOrCreate",
+		map[string]any{
+			"name":      AuditVolume,
+			"mountPath": AuditDirectory,
+			"readOnly":  true,
 		},
-	}}
+		map[string]any{
+			"name":      TokenTableVolume,
+			"mountPath": TokenTableDirectory,
+		},
+	}
+	volumes := []any{
+		map[string]any{
+			"name": DataVolume,
+			"persistentVolumeClaim": map[string]any{
+				"claimName": DataClaimName,
+			},
+		},
+		map[string]any{
+			"name": PackageVolume,
+			"hostPath": map[string]any{
+				"path": PackageDirectory,
+				"type": "DirectoryOrCreate",
+			},
+		},
+		map[string]any{
+			"name": AuditVolume,
+			"hostPath": map[string]any{
+				"path": AuditDirectory,
+				"type": "DirectoryOrCreate",
+			},
+		},
+		map[string]any{
+			"name": TokenTableVolume,
+			"hostPath": map[string]any{
+				"path": TokenTableDirectory,
+				"type": "DirectoryOrCreate",
+			},
+		},
+	}
 	container := map[string]any{
 		"name":  ControlPlaneName,
 		"image": plan.Image,
@@ -336,6 +386,7 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":9443",
 			"-audit-log", AuditLogPath,
 			"-token-table-dir", TokenTableDirectory,
+			"-database", DatabasePath,
 		},
 	}
 	if plan.Mode == ModeExternal {
@@ -356,8 +407,12 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 	container["volumeMounts"] = mounts
 	podSpec := map[string]any{
 		"serviceAccountName": ControlPlaneServiceAccount,
-		"containers":         []any{container},
-		"volumes":            volumes,
+		// The image runs as an unprivileged user, so the pod asks the claim's
+		// provisioner for that group on the state volume; without it the process
+		// cannot create the database (KOSD-C-61).
+		"securityContext": map[string]any{"fsGroup": controlPlaneGroup},
+		"containers":      []any{container},
+		"volumes":         volumes,
 	}
 	return object("apps/v1", "Deployment", ControlPlaneName, plan.Namespace, map[string]any{
 		"metadata": map[string]any{"labels": labels},
