@@ -42,7 +42,7 @@ func declaration() extension.Declaration {
 			ObjectClasses: []extension.ObjectClass{{
 				Group: vmGroup, Kind: "VirtualMachine", Resource: "virtualmachines",
 				Versions: []string{"v1"}, Namespaced: true,
-				References: []string{"spec.volumeRef"},
+				References: []extension.Reference{{Path: "spec.volumeRef", Group: api.Group, Kind: "Volume"}},
 			}},
 			Controllers: []extension.Controller{{
 				ID:      "virtual-machine",
@@ -88,9 +88,7 @@ func TestTC107ReferenceBlocksDeletion(t *testing.T) {
 			"name": "vm-one", "namespace": namespace,
 			"labels": map[string]any{"managed-by": "acceptance"},
 		},
-		"spec": map[string]any{"volumeRef": map[string]any{
-			"apiVersion": api.Group + "/v1beta1", "kind": "Volume", "name": name,
-		}},
+		"spec": map[string]any{"volumeRef": cluster.ReferenceBasis(t, api.Group+"/v1beta1", "Volume", namespace, name)},
 	}}
 	if _, err := cluster.ExtensionResource(vmGroup, "v1", "virtualmachines", namespace).Create(ctx, virtualMachine, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create the virtual machine: %v", err)

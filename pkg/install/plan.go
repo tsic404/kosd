@@ -46,6 +46,14 @@ const (
 	// (C-17). An operator delivers a package by dropping the artifact in this
 	// directory; the component's spec.package.reference is its path below it.
 	PackageDirectory = "/var/lib/kosd/packages"
+	// AuditDirectory is where the running kernel's audit log is mounted read
+	// only: the reference gate reads it for a request's terminal record
+	// (KOSD-C-101).
+	AuditDirectory = "/var/log/kubernetes/audit"
+	// AuditVolume names the audit log volume.
+	AuditVolume = "audit"
+	// AuditLogPath is the audit log the gate reads.
+	AuditLogPath = AuditDirectory + "/audit.log"
 	// PackageVolume is the workload volume that carries that directory.
 	PackageVolume = "packages"
 )

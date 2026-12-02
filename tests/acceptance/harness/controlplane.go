@@ -22,6 +22,17 @@ type ControlPlane struct {
 	Server *controlplane.Server
 	// URL is the base address of the running server.
 	URL string
+
+	server *httptest.Server
+}
+
+// Stop ends the API server, which is what a client sees when the whole process
+// is unreachable (C-100).
+func (p *ControlPlane) Stop() {
+	if p.server != nil {
+		p.server.Close()
+		p.server = nil
+	}
 }
 
 // StartControlPlane serves the API over the cluster. configure may replace the
@@ -41,7 +52,7 @@ func (c *Cluster) StartControlPlane(t *testing.T, configure func(*controlplane.C
 		httpServer.Close()
 		server.Close()
 	})
-	return &ControlPlane{Server: server, URL: httpServer.URL}
+	return &ControlPlane{Server: server, URL: httpServer.URL, server: httpServer}
 }
 
 // Call sends one JSON request and returns the status and decoded body.

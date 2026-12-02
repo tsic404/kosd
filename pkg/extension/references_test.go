@@ -17,7 +17,10 @@ func TestReferencesTargetFollowsDeclaredPaths(t *testing.T) {
 		Group: "kos.tsic.top", Version: "v1beta1", Kind: "Volume",
 		Namespace: "vms", Name: "data",
 	}
-	paths := []string{"spec.volumeRef", "spec.attachments"}
+	paths := []Reference{
+		{Path: "spec.volumeRef", Group: "kos.tsic.top", Kind: "Volume"},
+		{Path: "spec.attachments", Group: "kos.tsic.top", Kind: "Volume"},
+	}
 	object := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "vm-one", "namespace": "vms"},
 		"spec": map[string]any{
@@ -33,7 +36,7 @@ func TestReferencesTargetFollowsDeclaredPaths(t *testing.T) {
 	if !referencesTarget(object, paths, volume) {
 		t.Fatal("a reference at a declared path was not resolved")
 	}
-	if referencesTarget(object, []string{"spec.unrelated"}, volume) {
+	if referencesTarget(object, []Reference{{Path: "spec.unrelated", Group: "kos.tsic.top", Kind: "Volume"}}, volume) {
 		t.Fatal("an undeclared path produced a reference")
 	}
 	if referencesTarget(object, paths, write.Ref{
@@ -47,6 +50,11 @@ func TestReferencesTargetFollowsDeclaredPaths(t *testing.T) {
 		Group: "kos.tsic.top", Version: "v1beta1", Kind: "Volume", Namespace: "default", Name: "data",
 	}) {
 		t.Fatal("the default namespace matched a reference in another namespace")
+	}
+	// A value naming a class other than the declared one is not a reference
+	// (C-98).
+	if referencesTarget(object, []Reference{{Path: "spec.volumeRef", Group: "kos.tsic.top", Kind: "Image"}}, volume) {
+		t.Fatal("a value naming another class produced a reference")
 	}
 }
 

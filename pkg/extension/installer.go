@@ -14,10 +14,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -42,6 +44,13 @@ type Installer struct {
 	// Preferences applies the declared fate of preference data when a component
 	// is withdrawn (C-27, C-29); nil keeps the store untouched.
 	Preferences PreferenceRetention
+	// Admission writes the admission configuration a served class's reference
+	// declaration requires (C-97, C-98); nil leaves it untouched.
+	Admission kubernetes.Interface
+	// Webhook is where this process serves the admission review. Without it the
+	// reference gate has no endpoint and no configuration is written (C-99,
+	// C-100).
+	Webhook *reference.WebhookEndpoint
 	// Log records preference bookkeeping failures; nil discards them.
 	Log *slog.Logger
 }
@@ -148,6 +157,9 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 			i.Controllers.SetEnabled(result.Name, isContributing(result))
 		}
 	}
+	// The reference policies follow the served classes: a declaration that names
+	// references installs the configuration that orders them, and a class that stops
+	// being served drops it (C-97, C-98).
 	// Preference bookkeeping records what it can and never fails the pass: the
 	// control-plane database is not on the reconciliation path (C-27, C-61).
 	i.retainPreferences(ctx, assessment, read.live)

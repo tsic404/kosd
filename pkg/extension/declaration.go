@@ -19,6 +19,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -119,11 +120,12 @@ type ObjectClass struct {
 	Resource   string   `json:"resource"`
 	Versions   []string `json:"versions"`
 	Namespaced bool     `json:"namespaced,omitempty"`
-	// References are the dotted field paths inside an object of this class that
-	// carry declarative references to other objects (C-19). Only object fields
-	// are followed: bracket indexes (items[0]) and numeric segments (items.0)
-	// are rejected, and the kernel does not interpret the rest of the spec.
-	References []string `json:"references,omitempty"`
+	// References are the declarative references inside an object of this class
+	// (C-19, C-98). Each entry names the dotted field path and the referenced
+	// object class. Only object fields are followed: bracket indexes
+	// (items[0]) and numeric segments (items.0) are rejected, and the kernel
+	// does not interpret the rest of the spec.
+	References []Reference `json:"references,omitempty"`
 }
 
 // GroupKind returns the class identity.
@@ -834,18 +836,71 @@ func checkObjectClass(entry ObjectClass, apiGroup string) []string {
 		seen[version] = true
 	}
 	paths := map[string]bool{}
-	for _, path := range entry.References {
-		problem := checkReferencePath(path)
+	for _, declaration := range entry.References {
+		problem := checkReference(declaration)
 		if problem != "" {
 			problems = append(problems, problem)
 			continue
 		}
-		if paths[path] {
-			problems = append(problems, "reference path "+path+" is declared twice")
+		if paths[declaration.Path] {
+			problems = append(problems, "reference path "+declaration.Path+" is declared twice")
 		}
-		paths[path] = true
+		paths[declaration.Path] = true
 	}
 	return problems
+}
+
+// Reference is one declarative reference an object class carries (C-98): the
+// field path inside objects of the class and the referenced object class.
+type Reference struct {
+	// Path is the dotted spec path the reference value lives at.
+	Path string `json:"path"`
+	// Group and Kind name the referenced object class. An entry that names
+	// neither comes from the path-only form earlier packages shipped, and its
+	// referenced class is read from each value.
+	Group string `json:"group"`
+	Kind  string `json:"kind"`
+}
+
+// UnmarshalJSON reads both declaration forms: the object form this kernel
+// declares today, and the path-only string form already-published packages
+// carry. Decoding the older form keeps an installed desktop class served across
+// the kernel upgrade (C-18, C-19).
+func (r *Reference) UnmarshalJSON(data []byte) error {
+	var path string
+	if err := json.Unmarshal(data, &path); err == nil {
+		*r = Reference{Path: path}
+		return nil
+	}
+	type plain Reference
+	var parsed plain
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return err
+	}
+	*r = Reference(parsed)
+	return nil
+}
+
+// checkReference reports a reference declaration the kernel could not follow.
+func checkReference(entry Reference) string {
+	if problem := checkReferencePath(entry.Path); problem != "" {
+		return problem
+	}
+	if entry.Group == "" && entry.Kind == "" {
+		// The path-only form earlier packages ship: the referenced class is read
+		// from each value.
+		return ""
+	}
+	if entry.Group == "" || entry.Kind == "" {
+		return "reference " + entry.Path + " must name both the referenced object's group and kind, or neither"
+	}
+	if problems := validation.IsDNS1123Subdomain(entry.Group); len(problems) > 0 {
+		return "reference " + entry.Path + " names an invalid group: " + problems[0]
+	}
+	if !reference.IsKind(entry.Kind) {
+		return "reference " + entry.Path + " names an invalid kind " + entry.Kind
+	}
+	return ""
 }
 
 // checkReferencePath reports a reference path that is not a dotted spec path
@@ -861,6 +916,9 @@ func checkReferencePath(path string) string {
 	for _, segment := range segments {
 		if segment == "" {
 			return "reference path " + path + " has an empty segment"
+		}
+		if !reference.IsIdentifier(segment) {
+			return "reference path " + path + " must name plain object fields; segment " + segment + " cannot be read"
 		}
 		if strings.ContainsAny(segment, "[]") || isNumericSegment(segment) {
 			// The reader walks object fields only; an indexed path would pass

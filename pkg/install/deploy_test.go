@@ -80,7 +80,7 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 			t.Fatalf("%s: containers = %v (%v), want one", name, containers, err)
 		}
 		container, _ := containers[0].(map[string]any)
-		if args, _ := container["args"].([]any); len(args) != 2 ||
+		if args, _ := container["args"].([]any); len(args) < 2 ||
 			args[0] != "-packages" || args[1] != PackageDirectory {
 			t.Fatalf("%s: args = %v, want -packages %s", name, container["args"], PackageDirectory)
 		}

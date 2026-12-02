@@ -190,7 +190,7 @@ func TestTC111UninstallTraversesEveryDependencyEdge(t *testing.T) {
 			ObjectClasses: []extension.ObjectClass{{
 				Group: referrerGroup, Kind: "Gadget", Resource: "gadgets",
 				Versions: []string{"v1"}, Namespaced: true,
-				References: []string{"spec.widgetRef"},
+				References: []extension.Reference{{Path: "spec.widgetRef", Group: baseGroup, Kind: "Widget"}},
 			}},
 		},
 	}
@@ -208,9 +208,7 @@ func TestTC111UninstallTraversesEveryDependencyEdge(t *testing.T) {
 			"name": "gadget-one", "namespace": namespace,
 			"labels": map[string]any{"managed-by": "acceptance"},
 		},
-		"spec": map[string]any{"widgetRef": map[string]any{
-			"apiVersion": baseGroup + "/v1", "kind": "Widget", "name": "widget-one",
-		}},
+		"spec": map[string]any{"widgetRef": cluster.ReferenceBasis(t, baseGroup+"/v1", "Widget", namespace, "widget-one")},
 	}}
 	if _, err := cluster.ExtensionResource(referrerGroup, "v1", "gadgets", namespace).Create(ctx, gadget, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("create the referring object: %v", err)

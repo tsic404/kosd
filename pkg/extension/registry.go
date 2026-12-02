@@ -7,6 +7,7 @@ import (
 	"github.com/tsic404/kosd/pkg/access"
 	"github.com/tsic404/kosd/pkg/apptoken"
 	"github.com/tsic404/kosd/pkg/controlplane"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -212,7 +213,23 @@ func (r *Registry) ObjectClass(group, kind string) (controlplane.ExtensionObject
 		Versions:   append([]string(nil), class.Versions...),
 		Resource:   class.Resource,
 		Namespaced: class.Namespaced,
+		References: referenceDeclarations(class.References),
 	}, true
+}
+
+// referenceDeclarations maps one class's declaration entries into the reference
+// rule's view of them.
+func referenceDeclarations(declarations []Reference) []reference.Reference {
+	if len(declarations) == 0 {
+		return nil
+	}
+	converted := make([]reference.Reference, 0, len(declarations))
+	for _, declaration := range declarations {
+		converted = append(converted, reference.Reference{
+			Path: declaration.Path, Group: declaration.Group, Kind: declaration.Kind,
+		})
+	}
+	return converted
 }
 
 // IsServing reports whether an extension object class is served now.

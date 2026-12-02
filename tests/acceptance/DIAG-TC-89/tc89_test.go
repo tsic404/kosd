@@ -98,10 +98,24 @@ func TestTC89DiagnosticBundleContents(t *testing.T) {
 	for _, event := range bundle.RecentEvents.Events {
 		names = append(names, event.Name)
 	}
-	if len(names) != 3 || names[0] != harness.EventNewest || names[1] != harness.EventNode ||
-		names[2] != harness.EventWithinWindow {
-		t.Fatalf("events = %v, want [%s %s %s] newest first", names,
-			harness.EventNewest, harness.EventNode, harness.EventWithinWindow)
+	// Other events in the window are legitimate application state (a control
+	// plane action records its own event); the fixtures must appear newest
+	// first, and the out-of-window one must not appear at all.
+	wanted := []string{harness.EventNewest, harness.EventNode, harness.EventWithinWindow}
+	found := 0
+	for _, name := range names {
+		if name == harness.EventOutsideWindow {
+			t.Fatalf("an event outside the window was exported: %v", names)
+		}
+	}
+	for _, want := range wanted {
+		for found < len(names) && names[found] != want {
+			found++
+		}
+		if found == len(names) {
+			t.Fatalf("events = %v, want %v in order", names, wanted)
+		}
+		found++
 	}
 
 	if !bundle.RenderDiff.Available || len(bundle.RenderDiff.Entries) == 0 {

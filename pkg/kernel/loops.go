@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sort"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
@@ -26,6 +28,7 @@ import (
 	"github.com/tsic404/kosd/pkg/migration"
 	"github.com/tsic404/kosd/pkg/provider"
 	"github.com/tsic404/kosd/pkg/reconcile"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/volume"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -40,6 +43,15 @@ type loopConfig struct {
 	Writer *write.Writer
 	// Projection is the contribution projection the loops read (C-28).
 	Projection *Projection
+	// Kube writes the admission configuration an extension declaration's
+	// references require (C-97, C-98); nil leaves it untouched.
+	Kube kubernetes.Interface
+	// Ordering settles the pending reference writes for the uninstall gate
+	// (C-101); nil leaves only stored references to block.
+	Ordering *reference.Service
+	// Webhook is the admission endpoint the install pass writes into the
+	// configuration (C-99); nil writes none.
+	Webhook *reference.WebhookEndpoint
 	// Catalogue is the directory source sync of C-24.
 	Catalogue *catalogue.Service
 	// Artifacts resolves an extension package reference.
@@ -74,6 +86,9 @@ type kernelLoops struct {
 	config    loopConfig
 	loops     []*reconcile.Controller
 	observers []observer
+	// application is the application reconciler, kept so the process assembly
+	// can be checked without running a round (C-19).
+	application *app.Controller
 	// hosted records the controller contributions the set holds, keyed by
 	// component object name, with the signature of the set it was built from.
 	// The install pass compares a fresh signature so a changed declaration
@@ -111,19 +126,33 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 	// reconcilers compare requirements against (KOSD-C-09, KOSD-C-47). Without
 	// it every application that declares a requirement would stay Pending.
 	capabilities := provider.NewCatalogue(config.Writer)
-	applications, err := loops.register("Application", app.NewController(
+	gate := referenceGateWithOrdering{
+		stored: referenceGate{dynamic: config.Dynamic, projection: config.Projection},
+		order:  config.Ordering,
+	}
+	application := app.NewController(
 		app.NewWriterStore(config.Writer),
-		app.Options{Capabilities: capabilities},
-	))
-	if err != nil {
+		app.Options{
+			Capabilities: capabilities,
+			// The uninstall asks this gate before releasing its finalizer, so a
+			// served or pending reference keeps the application (C-19, C-98,
+			// C-101).
+			References: gate,
+		},
+	)
+	if !application.ReferencesInstalled() {
+		return nil, errors.New("application reconciler assembled without the C-19 reference gate")
+	}
+	loops.application = application
+	if _, err := loops.register("Application", application); err != nil {
 		return nil, err
 	}
-	_ = applications
 	if _, err := loops.register("Volume", volume.NewController(
 		volume.NewWriterStore(config.Writer),
 		volume.Options{
 			Capabilities: versionSource{catalogue: capabilities},
-			References:   referenceGate{dynamic: config.Dynamic, projection: config.Projection},
+			References:   gate,
+			Release:      gate,
 		},
 	)); err != nil {
 		return nil, err
@@ -230,6 +259,8 @@ func (l *kernelLoops) installLoop(ctx context.Context) {
 		Resources:   l.config.Resources,
 		Artifacts:   l.config.Artifacts,
 		Status:      l.config.Writer,
+		Admission:   l.config.Kube,
+		Webhook:     l.config.Webhook,
 		Controllers: l.config.Controllers,
 		Log:         l.config.Logger,
 	}
@@ -242,7 +273,13 @@ func (l *kernelLoops) installLoop(ctx context.Context) {
 		if err != nil {
 			l.config.Logger.Error("extension install pass failed", "error", err)
 		} else {
+			// The classes are projected before the configuration that names
+			// them is written, so every entry the running kernel calls can be
+			// resolved by this process (C-99).
 			l.config.Projection.Publish(installation.Registry())
+			if err := installer.PublishReferenceWebhook(passCtx, installation.Registry()); err != nil {
+				l.config.Logger.Error("reference admission configuration failed", "error", err)
+			}
 			l.syncControllers(installation.Components())
 			l.syncCatalogue(ctx)
 		}

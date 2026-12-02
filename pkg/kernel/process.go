@@ -2,13 +2,16 @@ package kernel
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
@@ -32,6 +35,7 @@ import (
 	"github.com/tsic404/kosd/pkg/maintenance"
 	"github.com/tsic404/kosd/pkg/pages"
 	"github.com/tsic404/kosd/pkg/panel"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/settings"
 	terminalpkg "github.com/tsic404/kosd/pkg/terminal"
 	"github.com/tsic404/kosd/pkg/upgrade"
@@ -119,6 +123,24 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// accounts, and its two writes are the Owner's (KOSD-C-59, KOSD-C-88).
 	resources := resourcesOf(discoveryClient)
 	kernelWriter := &write.Writer{Dynamic: dynamicClient, Resources: resources}
+	endpoint, certificate, err := webhookEndpoint(options.WebhookAddress, options.WebhookURL, options.WebhookService)
+	if err != nil {
+		store.Close()
+		return nil, err
+	}
+	var ordering *reference.Service
+	var webhookUp atomic.Bool
+	if endpoint.URL != "" || endpoint.Service != nil {
+		ordering = reference.NewService(&reference.Service{
+			Dynamic:  dynamicClient,
+			Resolver: referenceResolver{projection: projection},
+			Registry: &reference.ConfigMapRegistry{Dynamic: dynamicClient, Namespace: api.SystemNamespace},
+			Terminal: reference.AuditTerminal{Path: options.AuditLogPath},
+			Endpoint: endpoint,
+			Ready:    webhookUp.Load,
+			Log:      logger,
+		})
+	}
 	maintenanceFlow := &maintenance.Service{
 		Dynamic: dynamicClient,
 		Writer:  kernelWriter,
@@ -132,6 +154,8 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Resources: resources,
 		Artifacts: artifacts,
 		Status:    kernelWriter,
+		Admission: kubeClient,
+		Webhook:   webhookOf(endpoint),
 	}
 	upgrades := upgrade.New(upgrade.Config{
 		Store: store,
@@ -157,10 +181,13 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Resources:        resources,
 		Writer:           kernelWriter,
 		Projection:       projection,
+		Kube:             kubeClient,
 		Catalogue:        catalogueService,
 		Artifacts:        artifacts,
 		Controllers:      controllers,
 		ControllerSource: options.ControllerSource,
+		Ordering:         ordering,
+		Webhook:          webhookOf(endpoint),
 		BackupRoot:       options.BackupRoot,
 		BackupImage:      options.BackupImage,
 		MigrationImage:   options.MigrationImage,
@@ -205,6 +232,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Actor:       identity.Operator,
 		Degradation: banner.state,
 		Protection:  protection,
+		References:  ordering,
 		Definitions: clusterDefinitions{client: apiextensionsClient},
 		Terminal: controlplane.TerminalConfig{
 			Console:     identity.TerminalSessions{Service: accounts, Store: store},
@@ -251,6 +279,36 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}.Handler()
 	server := &http.Server{Addr: options.Address, Handler: root, ReadHeaderTimeout: 10 * time.Second}
 
+	// The reference admission endpoint is a second, TLS-only listener: the
+	// running kernel calls it over https, and its certificate is the CA bundle
+	// the install pass writes into the configuration (C-99, C-100).
+	var webhookServer *http.Server
+	if certificate != nil {
+		admission := http.NewServeMux()
+		admission.Handle(reference.WebhookPath+"/", ordering.AdmissionHandler())
+		webhookServer = &http.Server{
+			Handler:           admission,
+			TLSConfig:         &tls.Config{Certificates: []tls.Certificate{*certificate}, MinVersion: tls.VersionTLS12},
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		// The endpoint is ready only once its listener is bound: the install
+		// pass may publish the configuration as soon as the loop starts, and a
+		// published configuration must point at a socket that answers (C-99).
+		listener, err := net.Listen("tcp", options.WebhookAddress)
+		if err != nil {
+			windowTokens.Close()
+			store.Close()
+			return nil, fmt.Errorf("reference admission endpoint: %w", err)
+		}
+		webhookUp.Store(true)
+		go func() {
+			if err := webhookServer.ServeTLS(listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				webhookUp.Store(false)
+				logger.Error("reference admission endpoint stopped", "error", err)
+			}
+		}()
+	}
+
 	// One sample before serving keeps the probe answerable from the first
 	// request instead of reporting an unmeasured process (KOSD-C-57).
 	protection.Sample(ctx, memoryReader{})
@@ -265,6 +323,18 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {
 			logger.Error("graceful shutdown failed", "error", err)
+		}
+		if webhookServer != nil {
+			// Withdraw the configuration before the listener stops: a gate
+			// that keeps pointing at a stopped endpoint would deny every
+			// selected write until the next start (C-99).
+			webhookUp.Store(false)
+			if err := componentInstaller.WithdrawReferenceWebhook(shutdown); err != nil {
+				logger.Error("reference admission configuration withdrawal failed", "error", err)
+			}
+			if err := webhookServer.Shutdown(shutdown); err != nil {
+				logger.Error("reference admission shutdown failed", "error", err)
+			}
 		}
 	}()
 

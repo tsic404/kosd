@@ -42,7 +42,7 @@ func declaration() extension.Declaration {
 			ObjectClasses: []extension.ObjectClass{{
 				Group: vmGroup, Kind: "VirtualMachine", Resource: "virtualmachines",
 				Versions: []string{"v1"}, Namespaced: true,
-				References: []string{"spec.volumeRef"},
+				References: []extension.Reference{{Path: "spec.volumeRef", Group: api.Group, Kind: "Volume"}},
 			}},
 			Controllers: []extension.Controller{{
 				ID:      "virtual-machine",
@@ -102,7 +102,9 @@ func TestTC106ProductInstallsWithoutChangingTheKernel(t *testing.T) {
 		t.Fatalf("read the uninstalled class: status %d, body %v", status, body)
 	}
 
+	referenceGate := cluster.StartReferenceGate(t)
 	installed := cluster.InstallPackage(t, "kubevirt", declaration(), artifacts)
+	referenceGate.Use(installed.Registry())
 	result, found := installed.Component("kubevirt")
 	if !found || result.Phase != extension.PhaseReady {
 		t.Fatalf("component = %+v (found %v), want ready", result, found)
@@ -127,14 +129,13 @@ func TestTC106ProductInstallsWithoutChangingTheKernel(t *testing.T) {
 	// existing volume.
 	control := cluster.StartControlPlane(t, func(config *controlplane.Config) {
 		config.Extensions = installed.Registry()
+		config.References = referenceGate.Service
 	})
 	manifest := map[string]any{
 		"apiVersion": vmGroup + "/v1",
 		"kind":       "VirtualMachine",
 		"metadata":   map[string]any{"name": "vm-one", "namespace": namespace},
-		"spec": map[string]any{"volumeRef": map[string]any{
-			"apiVersion": api.Group + "/v1beta1", "kind": "Volume", "name": volume,
-		}},
+		"spec":       map[string]any{"volumeRef": cluster.ReferenceBasis(t, api.Group+"/v1beta1", "Volume", namespace, volume)},
 	}
 	if status, body := control.Call(t, http.MethodPost, "/api/v1/resources/VirtualMachine?namespace="+namespace, manifest, nil); status != http.StatusAccepted {
 		t.Fatalf("create the virtual machine: status %d, body %v", status, body)

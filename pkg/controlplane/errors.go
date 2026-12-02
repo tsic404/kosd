@@ -36,6 +36,9 @@ const (
 	// SideEffectsApplied means objects were written before the failure; Applied
 	// lists them so the caller knows what to inspect.
 	SideEffectsApplied SideEffects = "applied"
+	// SideEffectsUnknown means the failure cannot prove whether the write took
+	// effect; a caller must read before retrying.
+	SideEffectsUnknown SideEffects = "unknown"
 )
 
 // Error codes are the stable part of a failure: clients branch on the code,
@@ -59,6 +62,14 @@ const (
 	CodeObjectExists = "object_exists"
 	// CodeConflict marks a write whose precondition no longer holds.
 	CodeConflict = "conflict"
+	// CodeReferenceRefused marks a write that would add a declarative reference
+	// whose basis does not hold (KOSD-C-97).
+	CodeReferenceRefused = "reference_refused"
+	// CodeReferenceGateUnavailable marks a reference introduction the admission
+	// policy would not judge, so the control plane refused it instead of relying
+	// on a gate that is absent, disabled or open to failed evaluation
+	// (KOSD-C-97).
+	CodeReferenceGateUnavailable = "reference_gate_unavailable"
 	// CodeWriteFailed marks a write the cluster refused or failed.
 	CodeWriteFailed = "write_failed"
 	// CodeInternal marks a failure on this side of the API.
@@ -200,12 +211,12 @@ func (e *Error) status() int {
 		return http.StatusMethodNotAllowed
 	case CodeCapabilityMissing:
 		return http.StatusUnprocessableEntity
-	case CodeObjectExists, CodeConflict, CodeAccountExists, CodeLastOwner, CodeAccountHasObjects,
+	case CodeObjectExists, CodeConflict, CodeReferenceRefused, CodeAccountExists, CodeLastOwner, CodeAccountHasObjects,
 		CodeTerminalTargetEnded:
 		return http.StatusConflict
 	case CodeWriteFailed, CodeClusterUnavailable, CodeClusterCredentialsInvalid:
 		return http.StatusBadGateway
-	case CodeDatabaseUnavailable, CodeServiceUnavailable, CodeOwnershipCheckFailed, CodeReadOnly, CodeStorageFull,
+	case CodeDatabaseUnavailable, CodeServiceUnavailable, CodeReferenceGateUnavailable, CodeOwnershipCheckFailed, CodeReadOnly, CodeStorageFull,
 		CodeTerminalNodeUnreachable, CodeTerminalExecutorUnavailable,
 		CodeTerminalCredentialBoundaryUnavailable, CodeTerminalAuditUnavailable,
 		CodeTerminalTargetSourceUnavailable:

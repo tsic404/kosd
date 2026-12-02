@@ -29,6 +29,11 @@ type desiredObject struct {
 	Ref    ObjectRef
 	Type   ObjectType
 	Object *unstructured.Unstructured
+	// stored is the object as the decision read it; nil means the write creates
+	// it. The write judges the references it introduces against this state
+	// again, so a decision taken at acceptance cannot outlive the target it
+	// named (C-97).
+	stored *unstructured.Unstructured
 }
 
 // decodeObject validates one submitted manifest against the class it belongs to

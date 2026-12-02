@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -384,16 +383,10 @@ func objectDependents(ctx context.Context, client dynamic.Interface, targetName 
 
 // referencesAnyClass reports whether an object references any class of the
 // target set at a declared path.
-func referencesAnyClass(object *unstructured.Unstructured, paths []string, classes map[schema.GroupKind]bool) bool {
-	for _, path := range paths {
-		value, found, err := unstructured.NestedFieldNoCopy(object.Object, strings.Split(path, ".")...)
-		if err != nil || !found {
-			continue
-		}
-		for _, candidate := range decodeReferences(value) {
-			if classes[schema.GroupKind{Group: candidate.Group, Kind: candidate.Kind}] {
-				return true
-			}
+func referencesAnyClass(object *unstructured.Unstructured, declarations []Reference, classes map[schema.GroupKind]bool) bool {
+	for _, candidate := range references(object, declarations) {
+		if classes[schema.GroupKind{Group: candidate.Group, Kind: candidate.Kind}] {
+			return true
 		}
 	}
 	return false
