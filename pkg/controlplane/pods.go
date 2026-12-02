@@ -184,16 +184,17 @@ func (s *Server) handlePodDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 // applicationPods returns the Pods the application's own rendered workloads
-// own (C-76): it walks status.rendered, reads each workload's Pod selector and
-// lists the Pods that selector matches in the workload's namespace. A Pod of
-// another application in the same namespace carries other labels and is not
-// returned.
+// control (C-76): it walks status.rendered, reads each workload's Pod selector
+// and lists the Pods that selector matches in the workload's namespace, keeping
+// only those the workload controls. A Pod of another application in the same
+// namespace can match an overlapping selector and is still not returned.
 func (s *Server) applicationPods(ctx context.Context, application map[string]any) ([]selectedPod, error) {
 	namespace := applicationNamespace(application)
 	rendered := renderedRefs(application)
 	pods := make([]selectedPod, 0)
 	seen := make(map[string]bool)
 	listed := make(map[string][]ObservedObject)
+	owners := make(map[string]ObservedObject)
 	for _, ref := range app.WorkloadRefs(rendered) {
 		objectType, known := workloadClass[ref.Kind]
 		if !known {
@@ -214,7 +215,7 @@ func (s *Server) applicationPods(ctx context.Context, application map[string]any
 		if err != nil {
 			return nil, err
 		}
-		selected, err := s.workloadPods(ctx, objectType.Kind, observed, workloadNamespace, listed)
+		selected, err := s.workloadPods(ctx, objectType.Kind, observed, workloadNamespace, listed, owners)
 		if err != nil {
 			return nil, err
 		}

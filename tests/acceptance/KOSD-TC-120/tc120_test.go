@@ -100,7 +100,7 @@ func deployment(name string) map[string]any {
 	return map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": name, "namespace": harness.Namespace},
+		"metadata":   map[string]any{"name": name, "namespace": harness.Namespace, "uid": name + "-uid"},
 		"spec": map[string]any{
 			"selector": map[string]any{"matchLabels": map[string]any{"app": name}},
 			"template": map[string]any{
@@ -113,7 +113,8 @@ func deployment(name string) map[string]any {
 	}
 }
 
-// pod is the workload's instance.
+// pod is the workload's instance; the fixture cluster runs no workload
+// controllers, so the Deployment is its control edge (C-64).
 func pod(name string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1",
@@ -157,7 +158,7 @@ func TestTC120UnreachableClusterGivesAReasonThenTheWindow(t *testing.T) {
 	cluster := harness.Start(t)
 	cluster.CreateIn(t, harness.Namespace, &unstructured.Unstructured{Object: application("shop", "alice")})
 	cluster.CreateClusterObject(t, "apps", "v1", "deployments", harness.Namespace, deployment("shop"))
-	cluster.CreateClusterObject(t, "", "v1", "pods", harness.Namespace, pod("shop-0"))
+	cluster.CreateClusterObject(t, "", "v1", "pods", harness.Namespace, cluster.OwnedPod(t, pod("shop-0")))
 	cluster.CreateClusterObject(t, "", "v1", "events", harness.Namespace, event("shop-newest", readTime.Add(-5*time.Minute)))
 	cluster.CreateClusterObject(t, "", "v1", "events", harness.Namespace, event("shop-older", readTime.Add(-50*time.Minute)))
 	cluster.CreateClusterObject(t, "", "v1", "events", harness.Namespace, event("shop-before-window", readTime.Add(-2*time.Hour)))

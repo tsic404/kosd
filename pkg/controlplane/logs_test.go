@@ -128,9 +128,25 @@ func labelledDeployment(name, application string) map[string]any {
 	return map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": name, "namespace": "default"},
+		"metadata":   map[string]any{"name": name, "namespace": "default", "uid": name + "-uid"},
 		"spec": map[string]any{
 			"selector": map[string]any{"matchLabels": map[string]any{"app": application}},
+		},
+	}
+}
+
+// ownedReplicaSet is the object a Deployment's pods are controlled by; its own
+// controller reference names the Deployment by UID.
+func ownedReplicaSet(name, deployment string) map[string]any {
+	return map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "ReplicaSet",
+		"metadata": map[string]any{
+			"name": name, "namespace": "default", "uid": name + "-uid",
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": "apps/v1", "kind": "Deployment",
+				"name": deployment, "uid": deployment + "-uid", "controller": true,
+			}},
 		},
 	}
 }
@@ -141,15 +157,38 @@ func logPod(name, application string) map[string]any {
 		"apiVersion": "v1",
 		"kind":       "Pod",
 		"metadata": map[string]any{
-			"name": name, "namespace": "default",
+			"name": name, "namespace": "default", "uid": name + "-uid",
 			"labels": map[string]any{"app": application},
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": "apps/v1", "kind": "ReplicaSet",
+				"name": application + "-rs", "uid": application + "-rs-uid", "controller": true,
+			}},
+		},
+		"spec": map[string]any{"containers": []any{map[string]any{"name": "web"}}},
+	}
+}
+
+// stalePod is a Pod left over from a replaced ReplicaSet: its controller
+// reference names the ReplicaSet the Deployment renders today, but carries the
+// UID of the earlier object of that name (C-64, C-76).
+func stalePod(name, application string) map[string]any {
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name": name, "namespace": "default", "uid": name + "-uid",
+			"labels": map[string]any{"app": application},
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": "apps/v1", "kind": "ReplicaSet",
+				"name": application + "-rs", "uid": application + "-rs-old", "controller": true,
+			}},
 		},
 		"spec": map[string]any{"containers": []any{map[string]any{"name": "web"}}},
 	}
 }
 
 // logWorld is the two applications the cases read: "shop" and "blog" run in
-// the same namespace, and only their selectors tell their pods apart.
+// the same namespace, and each owns its Deployment's ReplicaSet and Pods.
 func logWorld() []map[string]any {
 	shop := logApplication("shop", renderedWorkload("Deployment", "shop"))
 	blog := logApplication("blog", renderedWorkload("Deployment", "blog"))
@@ -158,6 +197,8 @@ func logWorld() []map[string]any {
 		blog,
 		labelledDeployment("shop", "shop"),
 		labelledDeployment("blog", "blog"),
+		ownedReplicaSet("shop-rs", "shop"),
+		ownedReplicaSet("blog-rs", "blog"),
 		logPod("shop-0", "shop"),
 		logPod("blog-0", "blog"),
 	}
@@ -196,6 +237,46 @@ func TestApplicationLogsStayInsideTheApplication(t *testing.T) {
 	}
 	if body["truncated"] != false {
 		t.Fatalf("truncated = %v, want false", body["truncated"])
+	}
+}
+
+// TestApplicationLogsExcludePodsOfAReplacedReplicaSet pins the full control
+// chain: a Pod whose owner reference names the ReplicaSet the Deployment renders
+// today but carries an earlier UID is a stale object, so it reads no lines and
+// naming it returns an empty read rather than that Pod's lines (C-64, C-77).
+func TestApplicationLogsExcludePodsOfAReplacedReplicaSet(t *testing.T) {
+	objects := []map[string]any{
+		logApplication("shop", renderedWorkload("Deployment", "shop")),
+		labelledDeployment("shop", "shop"),
+		ownedReplicaSet("shop-rs", "shop"),
+		logPod("shop-0", "shop"),
+		stalePod("shop-stale", "shop"),
+	}
+	logs := fixtureLogs{lines: map[string][]LogLine{
+		"default/shop-0/web":     {{Timestamp: fixedReadTime.Add(-2 * time.Minute), Message: "fresh line"}},
+		"default/shop-stale/web": {{Timestamp: fixedReadTime.Add(-time.Minute), Message: "stale line"}},
+	}}
+	server := logsServer(t, sourceWorld(objects), logs, AllowAll{})
+
+	status, body := readLogs(t, server, "/api/v1/logs/default/shop")
+	if status != http.StatusOK {
+		t.Fatalf("read logs = %d %v", status, body)
+	}
+	lines, _ := body["lines"].([]any)
+	if len(lines) != 1 {
+		t.Fatalf("lines = %v, want only the live pod's line", lines)
+	}
+	line, _ := lines[0].(map[string]any)
+	if line["message"] != "fresh line" || line["pod"] != "shop-0" {
+		t.Fatalf("line = %v, want the live pod's line", line)
+	}
+
+	status, body = readLogs(t, server, "/api/v1/logs/default/shop?pod=shop-stale")
+	if status != http.StatusOK {
+		t.Fatalf("read of the stale Pod = %d %v, want 200", status, body)
+	}
+	if stale, _ := body["lines"].([]any); len(stale) != 0 {
+		t.Fatalf("read of the stale Pod returned %v, want none", stale)
 	}
 }
 

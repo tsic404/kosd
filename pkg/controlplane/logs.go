@@ -275,10 +275,14 @@ type selectedPod struct {
 	Object     map[string]any
 }
 
-// workloadPods lists the pods one workload owns, through the selector the
-// workload declares. A pod-kind workload is its own pod. The namespace lists
-// are shared across workloads of one read, so one namespace is read once.
-func (s *Server) workloadPods(ctx context.Context, kind string, workload ObservedObject, namespace string, cache map[string][]ObservedObject) ([]selectedPod, error) {
+// workloadPods lists the pods one workload controls: the selector the workload
+// declares narrows the candidate list, and each match must carry a controller
+// reference that leads back to the workload (C-64). A selector match alone is
+// not ownership, because two applications of one namespace can declare
+// overlapping selectors. A pod-kind workload is its own pod. The namespace
+// lists and the intermediate owners are shared across workloads of one read,
+// so one object is read once.
+func (s *Server) workloadPods(ctx context.Context, kind string, workload ObservedObject, namespace string, listed map[string][]ObservedObject, owners map[string]ObservedObject) ([]selectedPod, error) {
 	if kind == "Pod" {
 		name := nestedText(workload.Object, "metadata", "name")
 		if name == "" {
@@ -293,23 +297,115 @@ func (s *Server) workloadPods(ctx context.Context, kind string, workload Observe
 	if selector == nil || selector.Empty() {
 		return nil, nil
 	}
-	listed, cached := cache[namespace]
+	pods, cached := listed[namespace]
 	if !cached {
-		listed, err = s.source.List(ctx, workloadClass["Pod"], namespace)
+		pods, err = s.source.List(ctx, workloadClass["Pod"], namespace)
 		if err != nil {
 			return nil, err
 		}
-		cache[namespace] = listed
+		listed[namespace] = pods
 	}
-	matched := make([]selectedPod, 0, len(listed))
-	for _, pod := range listed {
+	matched := make([]selectedPod, 0, len(pods))
+	for _, pod := range pods {
 		metadata, _ := pod.Object["metadata"].(map[string]any)
 		if !selector.Matches(labels.Set(stringMap(metadata["labels"]))) {
+			continue
+		}
+		controlled, err := s.podControlledBy(ctx, kind, workload, namespace, pod.Object, owners)
+		if err != nil {
+			return nil, err
+		}
+		if !controlled {
 			continue
 		}
 		matched = append(matched, selectedPod{Namespace: namespace, Name: text(metadata["name"]), ObservedAt: pod.ObservedAt, Object: pod.Object})
 	}
 	return matched, nil
+}
+
+// podControlledBy reports whether the workload controls the pod (C-64, C-76).
+// A Deployment and a CronJob own their pods indirectly, so the intermediate
+// ReplicaSet or Job is read, its own UID is compared with the Pod's reference,
+// and its controller reference is checked by UID; every other workload kind
+// owns its pods directly.
+func (s *Server) podControlledBy(ctx context.Context, kind string, workload ObservedObject, namespace string, pod map[string]any, owners map[string]ObservedObject) (bool, error) {
+	uid := nestedText(workload.Object, "metadata", "uid")
+	if uid == "" {
+		return false, nil
+	}
+	reference, found := controllerReference(pod)
+	if !found {
+		return false, nil
+	}
+	if reference.Kind == kind && string(reference.UID) == uid {
+		return true, nil
+	}
+	var intermediate ObjectType
+	switch {
+	case kind == "Deployment" && reference.Kind == "ReplicaSet":
+		intermediate = ObjectType{Group: "apps", Version: "v1", Kind: "ReplicaSet", Resource: "replicasets", Namespaced: true}
+	case kind == "CronJob" && reference.Kind == "Job":
+		intermediate = ObjectType{Group: "batch", Version: "v1", Kind: "Job", Resource: "jobs", Namespaced: true}
+	default:
+		return false, nil
+	}
+	owner, found, err := s.intermediateObject(ctx, intermediate, namespace, reference.Name, owners)
+	if err != nil || !found {
+		return false, err
+	}
+	// The Pod's reference names the intermediate object as the Pod saw it. A
+	// replaced ReplicaSet or Job of the same name carries a new UID, so this Pod
+	// belongs to a previous object and is not the workload's Pod (C-64).
+	if nestedText(owner.Object, "metadata", "uid") != string(reference.UID) {
+		return false, nil
+	}
+	controller, found := controllerReference(owner.Object)
+	if !found {
+		return false, nil
+	}
+	return controller.Kind == kind && string(controller.UID) == uid, nil
+}
+
+// intermediateObject reads one intermediate owner once per read, so the pods of
+// one workload do not re-read the same ReplicaSet or Job.
+func (s *Server) intermediateObject(ctx context.Context, objectType ObjectType, namespace, name string, cache map[string]ObservedObject) (ObservedObject, bool, error) {
+	key := objectType.Key() + "/" + namespace + "/" + name
+	if cached, ok := cache[key]; ok {
+		return cached, true, nil
+	}
+	observed, err := s.source.Get(ctx, objectType, namespace, name)
+	if apierrors.IsNotFound(err) {
+		return ObservedObject{}, false, nil
+	}
+	if err != nil {
+		return ObservedObject{}, false, err
+	}
+	cache[key] = observed
+	return observed, true, nil
+}
+
+// controllerReference returns the owner reference that controls one object.
+// Only a reference marked controller is a control edge; the others name
+// related objects without owning them.
+func controllerReference(object map[string]any) (metav1.OwnerReference, bool) {
+	entries, found, err := unstructured.NestedSlice(object, "metadata", "ownerReferences")
+	if err != nil || !found {
+		return metav1.OwnerReference{}, false
+	}
+	encoded, err := json.Marshal(entries)
+	if err != nil {
+		return metav1.OwnerReference{}, false
+	}
+	references := make([]metav1.OwnerReference, 0, len(entries))
+	if err := json.Unmarshal(encoded, &references); err != nil {
+		return metav1.OwnerReference{}, false
+	}
+	for _, reference := range references {
+		if reference.Controller != nil && *reference.Controller {
+			return reference, true
+		}
+	}
+	return metav1.OwnerReference{}, false
 }
 
 // workloadSelector reads the pod selector one workload kind declares. A

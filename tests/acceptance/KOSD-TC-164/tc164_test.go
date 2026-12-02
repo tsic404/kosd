@@ -214,7 +214,7 @@ func renderedDeployment(namespace, name string) map[string]any {
 	return map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"metadata":   map[string]any{"name": name, "namespace": namespace, "uid": name + "-uid"},
 		"spec": map[string]any{
 			"selector": map[string]any{"matchLabels": map[string]any{"app": name}},
 			"template": map[string]any{
