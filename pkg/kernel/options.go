@@ -57,6 +57,10 @@ type Options struct {
 	DatabasePath string
 	// PackagesPath is the directory extension packages are read from.
 	PackagesPath string
+	// TokenTableDir is the directory the control plane publishes the
+	// application-token digest table into, for a data plane that runs in
+	// another process (KOSD-C-86). Empty disables publishing.
+	TokenTableDir string
 	// MemoryLimit is the degradation threshold in bytes; zero selects the
 	// default.
 	MemoryLimit int64
@@ -108,6 +112,7 @@ func ParseOptions(args []string) (Options, error) {
 	flags.StringVar(&options.Kubeconfig, "kubeconfig", "", "path to the kubeconfig; empty uses the in-cluster configuration")
 	flags.StringVar(&options.DatabasePath, "database", DefaultDatabasePath, "path to the control-plane database")
 	flags.StringVar(&options.PackagesPath, "packages", install.PackageDirectory, "directory extension packages are read from")
+	flags.StringVar(&options.TokenTableDir, "token-table-dir", install.TokenTableDirectory, "directory the published application-token digest table is written to; empty disables it")
 	flags.Int64Var(&options.MemoryLimit, "memory-limit", 0, "degradation threshold in bytes; zero selects the default")
 	flags.StringVar(&options.TerminalExecutor, "terminal-executor", "", "terminal executor: empty leaves sessions unavailable, kubernetes executes Pod sessions")
 	flags.BoolVar(&options.TerminalNodeIsolated, "terminal-node-isolated", false, "assert that root@node cannot read control-plane credentials; without it node sessions are refused")

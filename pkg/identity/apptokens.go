@@ -47,6 +47,10 @@ type AppTokens struct {
 	db        *sql.DB
 	now       func() time.Time
 	installed InstalledApps
+	// onChange runs after every change this table commits, so the control plane
+	// can republish the digest copy a data plane reads (KOSD-C-86). It is set
+	// once, before the table serves requests.
+	onChange func()
 }
 
 // NewAppTokens builds the token table over the control-plane database. A nil
@@ -122,6 +126,7 @@ func (a *AppTokens) Issue(ctx context.Context, binding apptoken.Binding) (string
 	if err := tx.Commit(); err != nil {
 		return "", time.Time{}, fmt.Errorf("identity: store the application token: %w", err)
 	}
+	a.changed()
 	return value, expiresAt, nil
 }
 
@@ -152,6 +157,7 @@ func (a *AppTokens) Verify(ctx context.Context, value string) (apptoken.Binding,
 		// Drop it on the way out so a token that expired while the table was
 		// unreadable does not stay resolvable.
 		_, _ = a.db.ExecContext(ctx, `DELETE FROM app_tokens WHERE digest = ?`, digest)
+		a.changed()
 		return apptoken.Binding{}, apptoken.ErrInvalid
 	}
 	var binding apptoken.Binding
@@ -169,6 +175,7 @@ func (a *AppTokens) Verify(ctx context.Context, value string) (apptoken.Binding,
 			// the token stays unauthenticated rather than resolving again. Drop the
 			// row, because no later install can make it current.
 			_, _ = a.db.ExecContext(ctx, `DELETE FROM app_tokens WHERE digest = ?`, digest)
+			a.changed()
 			return apptoken.Binding{}, apptoken.ErrInvalid
 		}
 	}
@@ -199,7 +206,22 @@ func (a *AppTokens) revoke(ctx context.Context, statement string, args ...any) e
 	if _, err := a.db.ExecContext(ctx, statement, args...); err != nil {
 		return fmt.Errorf("identity: revoke an application token: %w", err)
 	}
+	a.changed()
 	return nil
+}
+
+// OnChange installs the callback the table runs after every change it commits,
+// so a copy another process reads follows the same revocations (KOSD-C-86). Set
+// it before the table serves requests; nil disables the callback.
+func (a *AppTokens) OnChange(change func()) {
+	a.onChange = change
+}
+
+// changed runs the change callback after a committed write.
+func (a *AppTokens) changed() {
+	if a.onChange != nil {
+		a.onChange()
+	}
 }
 
 // appTokenDigest is the stored form of one token value: the token is never

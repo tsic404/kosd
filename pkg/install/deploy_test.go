@@ -80,17 +80,24 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 			t.Fatalf("%s: containers = %v (%v), want one", name, containers, err)
 		}
 		container, _ := containers[0].(map[string]any)
-		if args, _ := container["args"].([]any); len(args) < 2 ||
-			args[0] != "-packages" || args[1] != PackageDirectory {
-			t.Fatalf("%s: args = %v, want -packages %s", name, container["args"], PackageDirectory)
+		if args, _ := container["args"].([]any); !hasArgument(args, "-packages", PackageDirectory) ||
+			!hasArgument(args, "-token-table-dir", TokenTableDirectory) {
+			t.Fatalf("%s: args = %v, want -packages %s and -token-table-dir %s",
+				name, container["args"], PackageDirectory, TokenTableDirectory)
 		}
 		mounts, _ := container["volumeMounts"].([]any)
 		if !hasPackageMount(mounts) {
 			t.Fatalf("%s: volumeMounts = %v, want the package directory read-only", name, mounts)
 		}
+		if !hasTokenTableMount(mounts) {
+			t.Fatalf("%s: volumeMounts = %v, want the published token table mounted", name, mounts)
+		}
 		volumes, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "volumes")
 		if err != nil || !hasPackageVolume(volumes) {
 			t.Fatalf("%s: volumes = %v (%v), want the host package directory", name, volumes, err)
+		}
+		if !hasTokenTableVolume(volumes) {
+			t.Fatalf("%s: volumes = %v, want the host token-table directory", name, volumes)
 		}
 	}
 }
@@ -107,12 +114,47 @@ func hasPackageMount(mounts []any) bool {
 	return false
 }
 
+// hasArgument reports whether one flag and its value appear next to each other.
+func hasArgument(args []any, flag, value string) bool {
+	for index := 0; index+1 < len(args); index++ {
+		if args[index] == flag && args[index+1] == value {
+			return true
+		}
+	}
+	return false
+}
+
 // hasPackageVolume reports whether one volume is the host package directory.
 func hasPackageVolume(volumes []any) bool {
 	for _, raw := range volumes {
 		volume, _ := raw.(map[string]any)
 		hostPath, _ := volume["hostPath"].(map[string]any)
 		if volume["name"] == PackageVolume && hostPath["path"] == PackageDirectory && hostPath["type"] == "DirectoryOrCreate" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTokenTableMount reports whether one mount carries the published token
+// table directory.
+func hasTokenTableMount(mounts []any) bool {
+	for _, raw := range mounts {
+		mount, _ := raw.(map[string]any)
+		if mount["name"] == TokenTableVolume && mount["mountPath"] == TokenTableDirectory {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTokenTableVolume reports whether one volume is the host token-table
+// directory.
+func hasTokenTableVolume(volumes []any) bool {
+	for _, raw := range volumes {
+		volume, _ := raw.(map[string]any)
+		hostPath, _ := volume["hostPath"].(map[string]any)
+		if volume["name"] == TokenTableVolume && hostPath["path"] == TokenTableDirectory && hostPath["type"] == "DirectoryOrCreate" {
 			return true
 		}
 	}
