@@ -109,6 +109,14 @@ type ReferenceGate interface {
 	Referrers(ctx context.Context, target write.Ref) ([]v1beta1.ObjectRef, error)
 }
 
+// ReferenceRelease settles the admitted-but-unconfirmed writes of one
+// referenced object and releases it when none remains (C-101). The volume's
+// deletion path uses it, so a reference the running kernel admitted but has not
+// confirmed keeps a volume from being released.
+type ReferenceRelease interface {
+	Release(ctx context.Context, target write.Ref, stored func(context.Context) ([]v1beta1.ObjectRef, error), release func() error) ([]v1beta1.ObjectRef, error)
+}
+
 // Options configures a Controller.
 type Options struct {
 	// Capabilities supplies the registered capabilities; nil registers none,
@@ -122,6 +130,9 @@ type Options struct {
 	// References reports extension object references that hold a deletion
 	// (C-19); nil lets every deletion proceed.
 	References ReferenceGate
+	// Release settles pending reference writes before a deletion is released
+	// (C-101); nil falls back to the stored scan alone.
+	Release ReferenceRelease
 }
 
 // Controller reconciles volumes: it creates and expands the one claim a volume
@@ -132,11 +143,12 @@ type Controller struct {
 	clock        func() time.Time
 	nodeGrace    time.Duration
 	references   ReferenceGate
+	releaseGate  ReferenceRelease
 }
 
 // NewController builds a controller over one store.
 func NewController(store Store, options Options) *Controller {
-	controller := &Controller{store: store, capabilities: options.Capabilities, clock: options.Clock, nodeGrace: options.NodeGrace, references: options.References}
+	controller := &Controller{store: store, capabilities: options.Capabilities, clock: options.Clock, nodeGrace: options.NodeGrace, references: options.References, releaseGate: options.Release}
 	if controller.clock == nil {
 		controller.clock = time.Now
 	}
@@ -326,17 +338,28 @@ func (c *Controller) expand(ctx context.Context, volume *v1beta1.Volume, claim *
 // decision reads the object field, so the kubectl and panel paths agree. A
 // claim KOS does not own is neither marked nor deleted (C-02, C-04).
 func (c *Controller) release(ctx context.Context, volume *v1beta1.Volume) (reconcile.Result, error) {
-	if c.references != nil {
-		referrers, err := c.references.Referrers(ctx, write.Ref{
-			Group: api.Group, Version: "v1beta1", Kind: "Volume",
-			Namespace: volume.Namespace, Name: volume.Name,
-		})
+	target := write.Ref{Group: api.Group, Version: "v1beta1", Kind: "Volume", Namespace: volume.Namespace, Name: volume.Name}
+	var held []v1beta1.ObjectRef
+	if c.releaseGate != nil {
+		// The uninstall settles the admitted-but-unconfirmed writes under the
+		// same lock the judgment uses, so a write the running kernel allowed
+		// cannot land after the volume is released (C-101).
+		blocking, err := c.releaseGate.Release(ctx, target, func(storedCtx context.Context) ([]v1beta1.ObjectRef, error) {
+			return c.storedReferrers(storedCtx, target)
+		}, nil)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if len(referrers) > 0 {
-			return c.blockReferences(ctx, volume, referrers)
+		held = blocking
+	} else if c.references != nil {
+		referrers, err := c.references.Referrers(ctx, target)
+		if err != nil {
+			return reconcile.Result{}, err
 		}
+		held = referrers
+	}
+	if len(held) > 0 {
+		return c.blockReferences(ctx, volume, held)
 	}
 	claimName := volume.Name
 	if volume.Status.BoundClaim != "" {
@@ -372,6 +395,15 @@ func (c *Controller) release(ctx context.Context, volume *v1beta1.Volume) (recon
 		}
 	}
 	return reconcile.Result{}, c.clearFinalizer(ctx, volume)
+}
+
+// storedReferrers reads the references the cluster already holds for one
+// volume (C-19).
+func (c *Controller) storedReferrers(ctx context.Context, target write.Ref) ([]v1beta1.ObjectRef, error) {
+	if c.references == nil {
+		return nil, nil
+	}
+	return c.references.Referrers(ctx, target)
 }
 
 // blockReferences keeps a deleting volume in place while an extension object

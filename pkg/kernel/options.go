@@ -73,6 +73,21 @@ type Options struct {
 	BackupImage string
 	// MigrationImage is the image that runs one migration step (KOSD-C-40).
 	MigrationImage string
+	// WebhookAddress is the TLS listen address of the reference admission
+	// endpoint; empty serves no endpoint and writes no admission configuration
+	// (C-99).
+	WebhookAddress string
+	// WebhookURL is the address the running kernel calls; it must name this
+	// process and is used when WebhookService is empty.
+	WebhookURL string
+	// WebhookService names the in-cluster endpoint as namespace/name:port. A
+	// deployment uses it so the running kernel needs no cluster DNS resolution
+	// (C-100).
+	WebhookService string
+	// AuditLogPath is the running kernel's audit log the gate reads for a
+	// request's terminal record (C-101); empty leaves every pending write
+	// unknown, which keeps uninstalls blocked rather than releasing them.
+	AuditLogPath string
 	// ControllerSource resolves the implementation this process hosts for one
 	// declared extension controller (KOSD-C-20). This binary links none: a
 	// declared controller stays unavailable until a first-party backend that
@@ -99,6 +114,10 @@ func ParseOptions(args []string) (Options, error) {
 	flags.StringVar(&options.BackupRoot, "backup-root", DefaultBackupRoot, "directory the backup worker reaches volume data under")
 	flags.StringVar(&options.BackupImage, "backup-image", "", "digest-pinned backup component image a schedule job runs")
 	flags.StringVar(&options.MigrationImage, "migration-image", "", "image that runs one migration step")
+	flags.StringVar(&options.WebhookAddress, "webhook-address", "", "TLS listen address of the reference admission endpoint; empty serves none")
+	flags.StringVar(&options.WebhookURL, "webhook-url", "", "address the running kernel calls for reference admission")
+	flags.StringVar(&options.WebhookService, "webhook-service", "", "in-cluster reference admission service as namespace/name:port")
+	flags.StringVar(&options.AuditLogPath, "audit-log", "", "running kernel audit log the reference gate reads for request terminal records")
 	if err := flags.Parse(args); err != nil {
 		return Options{}, fmt.Errorf("parse arguments: %w", err)
 	}

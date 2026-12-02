@@ -293,6 +293,20 @@ func TestRenderKeepsTheSingleReplicaPromise(t *testing.T) {
 	}
 }
 
+// isReferenceGateRule reports the one cluster-scoped write the install pipeline
+// holds: the admission policy that orders reference introduction (C-97, C-98).
+func isReferenceGateRule(groups, resources []string) bool {
+	if len(groups) != 1 || groups[0] != "admissionregistration.k8s.io" {
+		return false
+	}
+	for _, resource := range resources {
+		if resource != "validatingwebhookconfigurations" {
+			return false
+		}
+	}
+	return len(resources) > 0
+}
+
 // TestRenderKeepsClusterScopedWritesWithTheInstallPath pins C-04: the rendered
 // cluster role grants the kernel objects and read-only cluster facts, while
 // namespaced writes are roles in the namespaces the plan declares.
@@ -308,6 +322,13 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 		groups := stringsOf(rule["apiGroups"])
 		verbs := stringsOf(rule["verbs"])
 		if containsString(groups, api.Group) {
+			continue
+		}
+		if isReferenceGateRule(groups, stringsOf(rule["resources"])) {
+			// The reference gate is the one cluster-scoped object the install
+			// pipeline writes: it orders reference introduction for every class
+			// an extension declares, so it is written where the declarations are
+			// read (C-97, C-98).
 			continue
 		}
 		for _, verb := range verbs {

@@ -19,10 +19,33 @@ import (
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/reconcile"
 	"github.com/tsic404/kosd/pkg/state"
+	"github.com/tsic404/kosd/pkg/write"
 )
 
 // endpointResource is the class the deletion test sweeps.
 var endpointResource = schema.GroupVersionResource{Group: api.Group, Version: "v1beta1", Resource: "endpoints"}
+
+// TestApplicationLoopGetsTheReferenceGate covers the production assembly: the
+// application reconciler must hold the reference gate the uninstall consults,
+// not only the tests that inject one. Without it the deployment runs but no
+// uninstall ever observes a declarative reference (C-19).
+func TestApplicationLoopGetsTheReferenceGate(t *testing.T) {
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{})
+	loops, err := newKernelLoops(loopConfig{
+		Dynamic:    client,
+		Writer:     &write.Writer{Dynamic: client},
+		Projection: NewProjection(),
+	})
+	if err != nil {
+		t.Fatalf("assemble the kernel loops: %v", err)
+	}
+	if loops.application == nil {
+		t.Fatal("the application reconciler is not part of the assembled loops")
+	}
+	if !loops.application.ReferencesInstalled() {
+		t.Fatal("the application reconciler was assembled without the C-19 reference gate")
+	}
+}
 
 // recordingReconciler records the requests it received.
 type recordingReconciler struct {

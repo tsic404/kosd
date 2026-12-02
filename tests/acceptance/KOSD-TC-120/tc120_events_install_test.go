@@ -151,6 +151,14 @@ func TestTC120InstalledClusterRoleReadsEvents(t *testing.T) {
 		if slices.Contains(policyRule.APIGroups, api.Group) {
 			continue
 		}
+		if len(policyRule.APIGroups) == 1 && policyRule.APIGroups[0] == "admissionregistration.k8s.io" &&
+			slices.Equal(policyRule.Resources, []string{"validatingwebhookconfigurations"}) {
+			// The reference gate is the install pipeline's own cluster-scoped
+			// write: the admission configuration that orders reference
+			// introduction for the classes an extension declares (KOSD-C-97,
+			// KOSD-C-98, KOSD-C-99).
+			continue
+		}
 		for _, verb := range policyRule.Verbs {
 			if verb == "*" || verb == "create" || verb == "update" || verb == "patch" || verb == "delete" {
 				t.Fatalf("the installed cluster role grants %q on %v; cluster-scoped writes belong to the install path", verb, policyRule.APIGroups)

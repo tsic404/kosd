@@ -142,6 +142,13 @@ func Pack(declaration Declaration, assets []Asset) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("encode declaration: %w", err)
 	}
+	return PackManifest(manifest, assets)
+}
+
+// PackManifest packs an already-serialized declaration. A packager that keeps
+// its own manifest, including one written before the current declaration shape,
+// uses this so the artifact is byte-identical to what it publishes (C-17).
+func PackManifest(manifest []byte, assets []Asset) ([]byte, string, error) {
 	for index, asset := range assets {
 		if !isAssetPath(asset.Path) {
 			return nil, "", fmt.Errorf("asset path %q must be a clean path under %q", asset.Path, AssetPrefix)

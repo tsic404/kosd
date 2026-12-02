@@ -140,6 +140,27 @@ type ProviderSource interface {
 	UnavailableCapabilities(ctx context.Context) ([]string, error)
 }
 
+// ReferenceGate reports the extension objects that declare a reference to one
+// kernel object (C-19). The uninstall asks it before releasing the gate; a nil
+// gate reports nothing.
+type ReferenceGate interface {
+	Referrers(ctx context.Context, target write.Ref) ([]v1beta1.ObjectRef, error)
+}
+
+// ReferencePending adds the pending reference writes a gate has not settled to
+// the stored references (C-101). A gate that does not implement it contributes
+// only stored references.
+type ReferencePending interface {
+	PendingBlockers(ctx context.Context, target write.Ref) ([]v1beta1.ObjectRef, error)
+}
+
+// ReferenceRelease settles a referenced object's pending writes and runs release
+// under the same lock, so an uninstall cannot open ahead of a write that was
+// allowed but has not landed (C-101).
+type ReferenceRelease interface {
+	Release(ctx context.Context, target write.Ref, stored func(context.Context) ([]v1beta1.ObjectRef, error), release func() error) ([]v1beta1.ObjectRef, error)
+}
+
 // storeProviders reads provider health from the Provider objects of the cluster
 // (C-47). A provider whose own health is Unavailable has crashed.
 type storeProviders struct {
@@ -209,6 +230,9 @@ type Options struct {
 	// Nodes reports whether the run kernel took a node out of scheduling; nil
 	// reads the Node objects through the store.
 	Nodes NodeSource
+	// References reports the served extension objects that declare a reference
+	// to the application (C-19); nil lets every uninstall proceed.
+	References ReferenceGate
 	// Clock supplies the round time; defaults to time.Now.
 	Clock func() time.Time
 }
@@ -222,6 +246,7 @@ type Controller struct {
 	providers    ProviderSource
 	nodeGrace    time.Duration
 	nodes        NodeSource
+	references   ReferenceGate
 	clock        func() time.Time
 }
 
@@ -234,6 +259,7 @@ func NewController(store Store, options Options) *Controller {
 		providers:    options.Providers,
 		nodeGrace:    options.NodeGrace,
 		nodes:        options.Nodes,
+		references:   options.References,
 		clock:        options.Clock,
 	}
 	if controller.capabilities == nil {
@@ -255,6 +281,13 @@ func NewController(store Store, options Options) *Controller {
 		controller.nodeGrace = nodehealth.DefaultGrace
 	}
 	return controller
+}
+
+// ReferencesInstalled reports whether the controller holds the gate an uninstall
+// needs (C-19). The process assembly checks it so a deployment cannot run the
+// application loop without the reference rule.
+func (c *Controller) ReferencesInstalled() bool {
+	return c.references != nil
 }
 
 // Reconcile runs one round of one application (C-06).
@@ -678,16 +711,39 @@ func (c *Controller) uninstall(ctx context.Context, application *v1beta1.Applica
 		record = nil
 	}
 	if action == ActionOrphan {
-		if err := c.writeAbandonment(ctx, application); err != nil {
+		// orphan gives up blocked downstream objects; it never gives up an
+		// object an extension still points at, so a served reference keeps the
+		// gate exactly as an ordinary uninstall does (C-19, C-33).
+		referrers, err := c.referenceBlockers(ctx, application)
+		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if err := c.clearFinalizer(ctx, application); err != nil {
+		if len(referrers) > 0 {
+			return c.blockUninstall(ctx, application, referrers, now)
+		}
+		// The manifest is written inside the release boundary, after the scan
+		// that decides the release, so a reference that appears meanwhile blocks
+		// the round instead of leaving a manifest for an application that stays.
+		manifest := func(ctx context.Context) error { return c.writeAbandonment(ctx, application) }
+		if result, err := c.releaseFinalizer(ctx, application, manifest); err != nil {
 			return reconcile.Result{}, err
+		} else if result.RequeueAfter > 0 {
+			return result, nil
 		}
 		if err := c.deleteRecord(ctx, record); err != nil {
 			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
+	}
+	// A served extension object that names the application holds the uninstall
+	// before any downstream object is touched: the gate stays and the object
+	// that names the application is listed (C-19).
+	referrers, err := c.referenceBlockers(ctx, application)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if len(referrers) > 0 {
+		return c.blockUninstall(ctx, application, referrers, now)
 	}
 	blocked := make([]v1beta1.ObjectRef, 0, len(application.Status.Rendered))
 	for _, rendered := range application.Status.Rendered {
@@ -709,8 +765,43 @@ func (c *Controller) uninstall(ctx context.Context, application *v1beta1.Applica
 		}
 	}
 	if len(blocked) == 0 {
-		return reconcile.Result{}, c.clearFinalizer(ctx, application)
+		return c.releaseFinalizer(ctx, application, nil)
 	}
+	return c.blockUninstall(ctx, application, blocked, now)
+}
+
+// referenceBlockers lists the served extension objects that declare a
+// reference to the application itself (C-19). A class that is not served
+// contributes no edge, so the references it keeps in storage never hold the
+// uninstall.
+func (c *Controller) referenceBlockers(ctx context.Context, application *v1beta1.Application) ([]v1beta1.ObjectRef, error) {
+	if c.references == nil {
+		return nil, nil
+	}
+	target := write.Ref{
+		Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: "Application",
+		Namespace: application.Namespace, Name: application.Name,
+	}
+	referrers, err := c.references.Referrers(ctx, target)
+	if err != nil {
+		return nil, fmt.Errorf("read the extension references of application %q: %w", application.Name, err)
+	}
+	if pending, ok := c.references.(ReferencePending); ok {
+		held, err := pending.PendingBlockers(ctx, target)
+		if err != nil {
+			return nil, fmt.Errorf("read the pending references of application %q: %w", application.Name, err)
+		}
+		for _, ref := range held {
+			referrers = appendUniqueRef(referrers, ref)
+		}
+	}
+	return referrers, nil
+}
+
+// blockUninstall reports an uninstall held by objects it cannot remove: the
+// phase stays Uninstalling, the gate stays, and the blockers are listed
+// (C-19, C-33).
+func (c *Controller) blockUninstall(ctx context.Context, application *v1beta1.Application, blocked []v1beta1.ObjectRef, now time.Time) (reconcile.Result, error) {
 	blockedSince := now
 	if current := application.Status.Uninstall; current != nil && current.BlockedSince != nil {
 		blockedSince = current.BlockedSince.Time
@@ -731,9 +822,13 @@ func (c *Controller) uninstall(ctx context.Context, application *v1beta1.Applica
 }
 
 // writeAbandonment writes the immutable abandonment manifest of one orphan: the
-// blocked objects it gives up and the volumes it keeps (C-33). The application
-// reconciler is the writer C-04 allocates; writing once leaves the manifest
-// readable after the application object is gone.
+// downstream objects still in the cluster, which KOS stops managing, and the
+// volumes it keeps (C-33). The entries come from the cluster as it stands, not
+// from an earlier blocked list: a round blocked by a reference lists only the
+// referrers, so that list would leave the downstream objects it never touched
+// out of the manifest. The application reconciler is the writer C-04 allocates;
+// writing once leaves the manifest readable after the application object is
+// gone.
 func (c *Controller) writeAbandonment(ctx context.Context, application *v1beta1.Application) error {
 	name := AbandonmentName(string(application.UID))
 	ref := write.Ref{Version: "v1", Kind: "ConfigMap", Namespace: api.SystemNamespace, Name: name}
@@ -742,11 +837,31 @@ func (c *Controller) writeAbandonment(ctx context.Context, application *v1beta1.
 	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	entries := make([]Abandonment, 0)
-	if application.Status.Uninstall != nil {
-		for _, blocked := range application.Status.Uninstall.Blocked {
-			entries = append(entries, Abandonment{Object: blocked, Disposition: DispositionAbandoned})
+	entries := make([]Abandonment, 0, len(application.Status.Rendered)+len(application.Spec.Volumes))
+	listed := make(map[string]bool, len(application.Status.Rendered))
+	for _, rendered := range application.Status.Rendered {
+		namespace := rendered.Namespace
+		if namespace == "" {
+			namespace = application.Spec.Namespace
 		}
+		_, err := c.store.Get(ctx, write.Ref{
+			Group: rendered.Group, Version: rendered.Version, Kind: rendered.Kind,
+			Namespace: namespace, Name: rendered.Name,
+		})
+		if apierrors.IsNotFound(err) {
+			// The object is already gone, so the orphan leaves nothing behind.
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if listed[identityOfRef(rendered)] {
+			continue
+		}
+		listed[identityOfRef(rendered)] = true
+		object := rendered
+		object.Namespace = namespace
+		entries = append(entries, Abandonment{Object: object, Disposition: DispositionAbandoned})
 	}
 	for _, volume := range application.Spec.Volumes {
 		entries = append(entries, Abandonment{
@@ -879,6 +994,52 @@ func (c *Controller) clearFinalizer(ctx context.Context, application *v1beta1.Ap
 	}
 	_, err := c.store.SetFinalizers(ctx, ref, remaining)
 	return err
+}
+
+// releaseFinalizer releases the uninstall gate only when no served reference
+// names the application (C-19). The scan reads the cluster as it stands now: a
+// reference introduction after this point is refused by the admission gate and
+// by the control plane's own judgement, which read the application's removal
+// state (C-97), so the gate cannot open ahead of a reference that would land.
+// prepare, when set, runs after the scan cleared and before the gate opens, so
+// an orphan records what it leaves behind only once the release is decided.
+func (c *Controller) releaseFinalizer(ctx context.Context, application *v1beta1.Application, prepare func(context.Context) error) (reconcile.Result, error) {
+	release := func() error {
+		if prepare != nil {
+			if err := prepare(ctx); err != nil {
+				return err
+			}
+		}
+		return c.clearFinalizer(ctx, application)
+	}
+	target := write.Ref{
+		Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: "Application",
+		Namespace: application.Namespace, Name: application.Name,
+	}
+	if settler, ok := c.references.(ReferenceRelease); ok {
+		stored := func(ctx context.Context) ([]v1beta1.ObjectRef, error) {
+			return c.references.Referrers(ctx, target)
+		}
+		blocking, err := settler.Release(ctx, target, stored, release)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if len(blocking) > 0 {
+			return c.blockUninstall(ctx, application, blocking, c.clock())
+		}
+		return reconcile.Result{}, nil
+	}
+	referrers, err := c.referenceBlockers(ctx, application)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if len(referrers) > 0 {
+		return c.blockUninstall(ctx, application, referrers, c.clock())
+	}
+	if err := release(); err != nil {
+		return reconcile.Result{}, err
+	}
+	return reconcile.Result{}, nil
 }
 
 // writeStatus writes the status only when it changed, so a repeat observation

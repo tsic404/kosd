@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/tsic404/kosd/pkg/budget"
 	"github.com/tsic404/kosd/pkg/degrade"
 	"github.com/tsic404/kosd/pkg/endpoint"
+	"github.com/tsic404/kosd/pkg/reference"
 )
 
 // Verb names what a request does, so one decision covers reads, writes and
@@ -168,6 +170,10 @@ type Config struct {
 	// VolumeExpansion answers C-38's expansion preflight a capacity plan
 	// reports; nil leaves such plans without a preflight warning.
 	VolumeExpansion VolumeExpansion
+	// References is the process's reference gate (C-97, C-101). A nil value
+	// leaves reference introductions unjudged and unserved, which the process
+	// assembly refuses.
+	References *reference.Service
 	// Diagnostics answers the evidence chain and the diagnostic bundle (C-26);
 	// nil leaves both routes unserved.
 	Diagnostics Diagnostics
@@ -227,6 +233,7 @@ type Server struct {
 	actor             Actor
 	endpointFacts     endpoint.Facts
 	volumeExpansion   VolumeExpansion
+	references        *reference.Service
 	diagnostics       Diagnostics
 	catalogue         CatalogueInstall
 	logs              LogSource
@@ -260,6 +267,7 @@ func New(config Config) (*Server, error) {
 		actor:             config.Actor,
 		endpointFacts:     config.EndpointFacts,
 		volumeExpansion:   config.VolumeExpansion,
+		references:        config.References,
 		diagnostics:       config.Diagnostics,
 		catalogue:         config.Catalogue,
 		logs:              config.Logs,
@@ -334,6 +342,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/node-maintenance/preflight", s.handleMaintenancePreflight)
 	s.mux.HandleFunc("POST /api/v1/node-maintenance", s.handleMaintenanceStart)
 	s.mux.HandleFunc("POST /api/v1/node-maintenance/drain", s.handleMaintenanceDrain)
+	if s.references != nil {
+		// The admission review is called by the running kernel, not by a console
+		// session: it sits on its own path and carries no session identity.
+		s.mux.Handle("POST "+reference.WebhookPath, s.references.AdmissionHandler())
+	}
 	s.mux.HandleFunc("DELETE /api/v1/node-maintenance/{name}", s.handleMaintenanceRestore)
 	if s.terminal != nil {
 		s.mux.HandleFunc("POST /api/v1/terminal/sessions", s.handleTerminalCreate)
@@ -446,6 +459,11 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		if targetApp != "" && !endpoint.TargetsApp(&unstructured.Unstructured{Object: item.Object}, targetApp) {
 			continue
 		}
+		if placeholderOf(item.Object) {
+			// A placeholder is the accepted request's staging state, not a domain
+			// object; the projections show only formal objects (C-13).
+			continue
+		}
 		object := s.projectedObject(objectType, item.Object)
 		masked, failure := s.maskSensitive(r.Context(), objectType.Kind, object)
 		if failure != nil {
@@ -512,6 +530,12 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	observed, err := s.readSource.Get(r.Context(), objectType, namespace, name)
 	if err != nil {
 		writeError(w, s.readFailure(err, ref))
+		return
+	}
+	if placeholderOf(observed.Object) {
+		// A placeholder has no formal state to read; the caller sees the object
+		// only through the raw collection until it materializes (C-13).
+		writeError(w, notFound("对象 "+ref.String()+" 尚在受理后的执行中，没有可读的正式状态").about(ref))
 		return
 	}
 	object := s.projectedObject(objectType, observed.Object)
@@ -593,7 +617,9 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		// A repeat of the same create is not a conflict, and this path never
 		// rewrites the object, so the comparison keeps the markers the stored
-		// object already carries (C-02, C-12).
+		// object already carries (C-02, C-12). It introduces no reference: the
+		// references it names are the ones already stored, so C-19's rule does
+		// not apply and the retry answers as the first request did.
 		existing, failure := withStoredAttribution(object, current.Object)
 		if failure != nil {
 			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
@@ -630,6 +656,13 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	// The control plane is the creator here, so this is the one place the
 	// attribution marker is written; an existing object keeps its own (C-02).
 	object = withCreationAttribution(object)
+	// A create introduces every reference it names. The judgement reads the
+	// referenced objects once, and a refused create leaves nothing behind
+	// (C-97).
+	if failure := s.judgeReferences(ctx, object.Object, nil); failure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+		return
+	}
 	if failure := s.create(ctx, object); failure != nil {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
 		return
@@ -735,6 +768,13 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Only the references this update introduces are judged; a retained one keeps
+	// blocking the removal as before (C-19). A refused update keeps the stored
+	// object and its references untouched (C-97).
+	if failure := s.judgeReferences(ctx, object.Object, &unstructured.Unstructured{Object: current.Object}); failure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
+		return
+	}
 	if failure := s.update(ctx, object, precondition); failure != nil {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
 		return
@@ -895,14 +935,26 @@ func (s *Server) update(ctx context.Context, object desiredObject, expected stri
 	if err != nil {
 		return s.writeFailure(ctx, object.Type, err, object.Ref)
 	}
+	_, failure := s.updateAt(ctx, object, current, expected)
+	return failure
+}
+
+// updateAt rewrites the client-owned fields of one stored object version. A
+// conflict on that version asks the caller to re-read and re-judge instead of
+// writing a stale reference decision to a newer object (C-05, C-97).
+func (s *Server) updateAt(ctx context.Context, object desiredObject, current *unstructured.Unstructured, expected string) (bool, *Error) {
+	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
 	updated := applyDesired(current, object.Object)
 	if expected != "" {
 		updated.SetResourceVersion(expected)
 	}
 	if _, err := resource.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		return s.writeFailure(ctx, object.Type, err, object.Ref)
+		if apierrors.IsConflict(err) {
+			return true, s.writeFailure(ctx, object.Type, err, object.Ref)
+		}
+		return false, s.writeFailure(ctx, object.Type, err, object.Ref)
 	}
-	return nil
+	return false, nil
 }
 
 // delete removes one object. The version precondition makes the API server the
@@ -1143,6 +1195,28 @@ func (s *Server) writeFailure(ctx context.Context, object ObjectType, err error,
 			Retryable:   false,
 			SideEffects: SideEffectsNone,
 		}).about(ref)
+	case referenceWebhookFailure(err):
+		// The running kernel reached the admission gate and it refused the
+		// call: the write did not land, and the apiserver's own status is the
+		// answer. It is the gate's unavailable answer, not an unknown write
+		// (C-100).
+		s.log.Warn("reference admission refused the write", "object", ref.String(), "error", err)
+		return (&Error{
+			Code:        CodeReferenceGateUnavailable,
+			Message:     "运行内核的引用准入拒绝了对象 " + ref.String() + " 的写入：" + err.Error(),
+			Stage:       StageApply,
+			Retryable:   true,
+			SideEffects: SideEffectsNone,
+		}).about(ref)
+	case indeterminate(err):
+		s.log.Error("write outcome unknown", "object", ref.String(), "error", err)
+		return (&Error{
+			Code:        CodeWriteFailed,
+			Message:     "写入对象 " + ref.String() + " 的结果未确定，请稍后重试",
+			Stage:       StageApply,
+			Retryable:   true,
+			SideEffects: SideEffectsUnknown,
+		}).about(ref)
 	default:
 		s.log.Error("write failed", "object", ref.String(), "error", err)
 		return (&Error{
@@ -1153,6 +1227,32 @@ func (s *Server) writeFailure(ctx context.Context, object ObjectType, err error,
 			SideEffects: SideEffectsNone,
 		}).about(ref)
 	}
+}
+
+// referenceWebhookFailure reports whether the running kernel's answer names the
+// reference admission entry: the apiserver reached the webhook and it did not
+// allow the call (C-99, C-100).
+func referenceWebhookFailure(err error) bool {
+	message := err.Error()
+	return strings.Contains(message, "admission webhook") && strings.Contains(message, "kosd.tsic.top")
+}
+
+// indeterminate reports whether a write failure leaves the storage outcome
+// unknown: the request may have reached the server even though the client saw
+// an error, so no later reader can assume it did not land.
+func indeterminate(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) {
+		return true
+	}
+	var status apierrors.APIStatus
+	return !errors.As(err, &status)
 }
 
 // currentObject reads the object as the cluster holds it now; the conflict

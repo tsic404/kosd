@@ -2,13 +2,19 @@ package controlplane
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"log/slog"
 	"sort"
 	"strconv"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
@@ -183,6 +189,16 @@ func (s *Server) buildPlan(ctx context.Context, judge context.Context, verb Verb
 			if failure := s.validateApplicationInstall(object.Object); failure != nil {
 				return nil, nil, nil, failure
 			}
+			// The set path is not a way around C-97: a create whose reference
+			// basis does not hold is refused here, before the request is accepted
+			// (C-12). The accepted write judges the same basis again when it
+			// executes, so a target that moved in between is not landed on.
+			if verb == VerbApply {
+				if failure := s.judgeReferences(ctx, object.Object, nil); failure != nil {
+					return nil, nil, nil, failure
+				}
+			}
+			object.stored = nil
 			grants[object.Ref.String()] = item
 			if failure := applyOwner(object.Object, item); failure != nil {
 				return nil, nil, nil, s.auditFailure(ctx, s.actorOfGrant(judge, item), item.Extension, object.Ref, setVerb(verb), failure)
@@ -219,6 +235,14 @@ func (s *Server) buildPlan(ctx context.Context, judge context.Context, verb Verb
 		object, failure = withStoredAttribution(object, current.Object)
 		if failure != nil {
 			return nil, nil, nil, s.auditFailure(ctx, s.actorOfGrant(judge, item), item.Extension, object.Ref, setVerb(verb), failure)
+		}
+		// An update in a set introduces a reference exactly as a single-object
+		// update does, so it meets the same judgement (C-97).
+		object.stored = &unstructured.Unstructured{Object: current.Object}
+		if verb == VerbApply {
+			if failure := s.judgeReferences(ctx, object.Object, object.stored); failure != nil {
+				return nil, nil, nil, failure
+			}
 		}
 		desired[index] = object
 		if differences := changes(current.Object, object.Object.Object); len(differences) > 0 {
@@ -526,39 +550,119 @@ func (p *Plan) render(retained int) {
 	}
 }
 
+// planIdentity names one accepted set: the same request retried keeps its
+// staging state, and a concurrent plan aiming at the same names cannot adopt it
+// (C-05, C-13).
+func planIdentity(desired []desiredObject) string {
+	parts := make([]string, 0, len(desired))
+	for _, object := range desired {
+		encoded, err := json.Marshal(object.Object)
+		if err != nil {
+			continue
+		}
+		parts = append(parts, object.Ref.String()+"="+string(encoded))
+	}
+	sort.Strings(parts)
+	digest := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	return hex.EncodeToString(digest[:8])
+}
+
 // execute carries out a plan under the operation context: a client that
-// disconnected cannot stop it (C-12). The first failure ends the run; the
-// objects written before it are the accepted side effects.
+// disconnected cannot stop it (C-12). Each object reaches its own terminal state,
+// read from the object, so one refused object does not strand the others (C-13).
+//
+// A create is staged first: the accepted set writes a placeholder that carries no
+// reference, then materializes it once the reference basis still holds. A refused
+// object keeps its placeholder with the failure condition and reason, and never
+// carries the reference (C-13, C-97).
 func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObject, grants map[string]Grant) {
 	byRef := make(map[string]desiredObject, len(desired))
 	for _, object := range desired {
 		byRef[object.Ref.String()] = object
 	}
+	// The placeholder each accepted create took, so only that object's own
+	// staging state is turned into the desired object (C-05, C-13).
+	identity := planIdentity(desired)
+	staged := make(map[string]types.UID, len(plan.Create))
+	for _, planned := range plan.Create {
+		object := byRef[planned.Ref.String()]
+		if object.Type.IsKernel() {
+			continue
+		}
+		uid, failure := s.stagePlaceholder(ctx, object, identity)
+		if failure != nil {
+			s.log.Error("stage the accepted object", "object", object.Ref.String(), "error", failure.Message)
+			continue
+		}
+		staged[object.Ref.String()] = uid
+	}
 	for _, planned := range plan.Create {
 		object := byRef[planned.Ref.String()]
 		grant := grants[planned.Ref.String()]
-		if failure := s.create(ctx, object); failure != nil {
-			s.audit(ctx, s.actorOfGrant(ctx, grant), grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
-			return
+		actor := s.actorOfGrant(ctx, grant)
+		if object.Type.IsKernel() {
+			if failure := s.judgeReferences(ctx, object.Object, nil); failure != nil {
+				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
+				continue
+			}
+			if failure := s.create(ctx, object); failure != nil {
+				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
+				continue
+			}
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultAccepted)
+			continue
 		}
-		s.audit(ctx, s.actorOfGrant(ctx, grant), grant.Extension, object.Ref, string(VerbCreate), ResultAccepted)
+		uid, ok := staged[object.Ref.String()]
+		if !ok {
+			// The name was taken by a formal object, so this request has no
+			// staging state to turn into its own; the object is left untouched.
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
+			continue
+		}
+		// The request was accepted before the target moved, so the basis is judged
+		// again at the write: an accepted write does not land on a stale basis
+		// (C-97).
+		if failure := s.judgeReferences(ctx, object.Object, nil); failure != nil {
+			s.recordFailure(ctx, object, uid, failure)
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
+			continue
+		}
+		if failure := s.materializePlaceholder(ctx, object, uid); failure != nil {
+			s.recordFailure(ctx, object, uid, failure)
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
+			continue
+		}
+		s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultAccepted)
 	}
 	for _, planned := range plan.Update {
 		object := byRef[planned.Ref.String()]
 		grant := grants[planned.Ref.String()]
-		if failure := s.update(ctx, object, ""); failure != nil {
-			s.audit(ctx, s.actorOfGrant(ctx, grant), grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
-			return
+		actor := s.actorOfGrant(ctx, grant)
+		current, err := resourceOf(s.dynamic, object.Type, object.Ref.Namespace).Get(ctx, object.Ref.Name, metav1.GetOptions{})
+		if err != nil {
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+			continue
 		}
-		s.audit(ctx, s.actorOfGrant(ctx, grant), grant.Extension, object.Ref, string(VerbUpdate), ResultAccepted)
+		if failure := s.judgeReferences(ctx, object.Object, current); failure != nil {
+			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+			continue
+		}
+		if _, failure := s.updateAt(ctx, object, current, ""); failure != nil {
+			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+			continue
+		}
+		s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultAccepted)
 	}
 	for _, planned := range plan.Delete {
 		grant := grants[planned.Ref.String()]
+		actor := s.actorOfGrant(ctx, grant)
 		if failure := s.delete(ctx, planned.objectType, planned.Ref, ""); failure != nil {
-			s.audit(ctx, s.actorOfGrant(ctx, grant), grant.Extension, planned.Ref, string(VerbDelete), ResultFailed)
-			return
+			s.audit(ctx, actor, grant.Extension, planned.Ref, string(VerbDelete), ResultFailed)
+			continue
 		}
-		s.audit(ctx, s.actorOfGrant(ctx, grant), grant.Extension, planned.Ref, string(VerbDelete), ResultAccepted)
+		s.audit(ctx, actor, grant.Extension, planned.Ref, string(VerbDelete), ResultAccepted)
 	}
 }
 

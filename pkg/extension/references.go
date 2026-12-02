@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,6 +12,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -60,80 +60,28 @@ func Referrers(ctx context.Context, client dynamic.Interface, registry *Registry
 	return referrers, nil
 }
 
-// reference is one parsed declarative reference.
-type reference struct {
-	Group     string
-	Kind      string
-	Namespace string
-	Name      string
-}
-
 // referencesTarget reports whether one object names target at any declared
-// path.
-func referencesTarget(object *unstructured.Unstructured, paths []string, target write.Ref) bool {
-	for _, path := range paths {
-		value, found, err := unstructured.NestedFieldNoCopy(object.Object, strings.Split(path, ".")...)
-		if err != nil || !found {
+// path. Only values at declared paths, naming the declared class, count (C-98).
+func referencesTarget(object *unstructured.Unstructured, declarations []Reference, target write.Ref) bool {
+	for _, candidate := range references(object, declarations) {
+		if candidate.Group != target.Group || candidate.Kind != target.Kind || candidate.Name != target.Name {
 			continue
 		}
-		for _, candidate := range decodeReferences(value) {
-			if referenceMatches(candidate, object.GetNamespace(), target) {
-				return true
-			}
+		if candidate.Namespace == target.Namespace {
+			return true
 		}
 	}
 	return false
 }
 
-// decodeReferences reads a reference value: one reference object or a list of
-// them. Anything else is not a reference and contributes no edge.
-func decodeReferences(value any) []reference {
-	switch typed := value.(type) {
-	case map[string]any:
-		if parsed, ok := decodeReference(typed); ok {
-			return []reference{parsed}
-		}
-	case []any:
-		references := make([]reference, 0, len(typed))
-		for _, item := range typed {
-			references = append(references, decodeReferences(item)...)
-		}
-		return references
+// references reads the reference values one object carries at its declared
+// paths, with the referring object's namespace applied to a value that omits it.
+func references(object *unstructured.Unstructured, declarations []Reference) []reference.Target {
+	declared := make([]reference.Reference, 0, len(declarations))
+	for _, declaration := range declarations {
+		declared = append(declared, reference.Reference{Path: declaration.Path, Group: declaration.Group, Kind: declaration.Kind})
 	}
-	return nil
-}
-
-// decodeReference reads the object reference shape extension objects carry:
-// apiVersion (or group), kind, namespace and name.
-func decodeReference(value map[string]any) (reference, bool) {
-	kind, _ := value["kind"].(string)
-	name, _ := value["name"].(string)
-	if kind == "" || name == "" {
-		return reference{}, false
-	}
-	group, _ := value["group"].(string)
-	if group == "" {
-		if apiVersion, ok := value["apiVersion"].(string); ok {
-			if prefix, _, found := strings.Cut(apiVersion, "/"); found {
-				group = prefix
-			}
-		}
-	}
-	namespace, _ := value["namespace"].(string)
-	return reference{Group: group, Kind: kind, Namespace: namespace, Name: name}, true
-}
-
-// referenceMatches compares one reference with the target object. A reference
-// that omits the namespace names the referring object's namespace.
-func referenceMatches(candidate reference, objectNamespace string, target write.Ref) bool {
-	if candidate.Group != target.Group || candidate.Kind != target.Kind || candidate.Name != target.Name {
-		return false
-	}
-	namespace := candidate.Namespace
-	if namespace == "" {
-		namespace = objectNamespace
-	}
-	return namespace == target.Namespace
+	return reference.At(object, declared)
 }
 
 // objectRefOf renders one extension object as a status reference.

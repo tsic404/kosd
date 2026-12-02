@@ -29,6 +29,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -53,6 +54,10 @@ type Cluster struct {
 	// AuditLogPath is where the API server writes its audit log; empty when
 	// the cluster was started without audit.
 	AuditLogPath string
+
+	// webhook is the reference admission endpoint the install pass writes into
+	// the configuration; nil writes none (C-99).
+	webhook *reference.WebhookEndpoint
 }
 
 // auditPolicy records object references and requesters: the install invariant
@@ -581,24 +586,35 @@ func (c *Cluster) EnsureNamespace(t *testing.T, name string) {
 // installs them when the component is provisioned.
 func (c *Cluster) InstallCRD(t *testing.T, group, version, kind, plural string, namespaced bool) {
 	t.Helper()
-	c.installCRD(t, c.APIExtensions, group, version, kind, plural, namespaced)
+	c.installCRD(t, c.APIExtensions, group, version, kind, plural, namespaced, false)
+}
+
+// InstallCRDWithStatus installs one class definition that serves the status
+// subresource, which is the shape a controller-owned class uses (C-03).
+func (c *Cluster) InstallCRDWithStatus(t *testing.T, group, version, kind, plural string, namespaced bool) {
+	t.Helper()
+	c.installCRD(t, c.APIExtensions, group, version, kind, plural, namespaced, true)
 }
 
 // InstallCRDAs installs one extension object class definition as username, so
 // the install window sees the definition written by a KOS subject (C-15).
 func (c *Cluster) InstallCRDAs(t *testing.T, username, group, version, kind, plural string, namespaced bool) {
 	t.Helper()
-	c.installCRD(t, c.ExtensionsAs(t, username), group, version, kind, plural, namespaced)
+	c.installCRD(t, c.ExtensionsAs(t, username), group, version, kind, plural, namespaced, false)
 }
 
 // installCRD writes one definition and waits until it is served.
-func (c *Cluster) installCRD(t *testing.T, client apiextensionsclientset.Interface, group, version, kind, plural string, namespaced bool) {
+func (c *Cluster) installCRD(t *testing.T, client apiextensionsclientset.Interface, group, version, kind, plural string, namespaced, withStatus bool) {
 	t.Helper()
 	scope := apiextensionsv1.ClusterScoped
 	if namespaced {
 		scope = apiextensionsv1.NamespaceScoped
 	}
 	preserve := true
+	subresources := &apiextensionsv1.CustomResourceSubresources{}
+	if withStatus {
+		subresources.Status = &apiextensionsv1.CustomResourceSubresourceStatus{}
+	}
 	crd := &apiextensionsv1.CustomResourceDefinition{
 		ObjectMeta: metav1.ObjectMeta{Name: plural + "." + group},
 		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
@@ -620,6 +636,7 @@ func (c *Cluster) installCRD(t *testing.T, client apiextensionsclientset.Interfa
 						XPreserveUnknownFields: &preserve,
 					},
 				},
+				Subresources: subresources,
 			}},
 		},
 	}
@@ -735,4 +752,52 @@ func ShapeOf(object *unstructured.Unstructured) map[string]string {
 		shape[path] = value
 	}
 	return shape
+}
+
+// discoverPlural resolves the resource name of a class the case installed itself.
+func (c *Cluster) discoverPlural(t *testing.T, group, kind string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	list, err := c.APIExtensions.ApiextensionsV1().CustomResourceDefinitions().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list CRDs to resolve %s/%s: %v", group, kind, err)
+	}
+	for _, definition := range list.Items {
+		if definition.Spec.Group == group && definition.Spec.Names.Kind == kind {
+			return definition.Spec.Names.Plural
+		}
+	}
+	t.Fatalf("no CRD serves %s/%s", group, kind)
+	return ""
+}
+
+// ReferenceBasis renders a declarative reference to one object together with
+// the basis C-97 requires: the referenced object's identity and the version it
+// was read at.
+func (c *Cluster) ReferenceBasis(t *testing.T, apiVersion, kind, namespace, name string) map[string]any {
+	t.Helper()
+	group, version, found := strings.Cut(apiVersion, "/")
+	if !found {
+		t.Fatalf("apiVersion %q must be group/version", apiVersion)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	plural := c.Resources()[schema.GroupKind{Group: group, Kind: kind}]
+	if plural == "" {
+		plural = c.discoverPlural(t, group, kind)
+	}
+	object, err := c.Dynamic.Resource(schema.GroupVersionResource{Group: group, Version: version, Resource: plural}).
+		Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read %s %s/%s for its reference basis: %v", kind, namespace, name, err)
+	}
+	return map[string]any{
+		"apiVersion":      apiVersion,
+		"kind":            kind,
+		"namespace":       namespace,
+		"name":            name,
+		"uid":             string(object.GetUID()),
+		"resourceVersion": object.GetResourceVersion(),
+	}
 }

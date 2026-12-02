@@ -1,5 +1,7 @@
 package controlplane
 
+import "github.com/tsic404/kosd/pkg/reference"
+
 import "github.com/tsic404/kosd/api/v1beta1"
 
 // ExtensionKinds reports the object classes active extension components serve
@@ -18,6 +20,8 @@ type ExtensionObjectClass struct {
 	Resource string
 	// Namespaced marks a class whose objects live in a namespace.
 	Namespaced bool
+	// References are the declared references inside one object (C-19, C-98).
+	References []reference.Reference
 }
 
 // ControllerAvailability reports what a reader observes of an extension object

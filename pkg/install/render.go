@@ -204,6 +204,11 @@ func clusterRole(labels map[string]any) *unstructured.Unstructured {
 			rule([]string{"storage.k8s.io"}, []string{"storageclasses"}, []string{"get", "list", "watch"}),
 			rule([]string{"networking.k8s.io"}, []string{"ingressclasses", "ingresses"}, []string{"get", "list", "watch"}),
 			rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles", "clusterrolebindings"}, []string{"get", "list", "watch"}),
+			// The reference gate: the control plane reads the admission
+			// configuration that orders reference introduction, and the install
+			// pass writes it for every served declaration (C-97, C-98, C-99).
+			rule([]string{"admissionregistration.k8s.io"}, []string{"validatingwebhookconfigurations"},
+				[]string{"get", "list", "watch", "create", "update", "patch", "delete"}),
 		},
 	})
 }
@@ -291,6 +296,10 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		"name":      PackageVolume,
 		"mountPath": PackageDirectory,
 		"readOnly":  true,
+	}, map[string]any{
+		"name":      AuditVolume,
+		"mountPath": AuditDirectory,
+		"readOnly":  true,
 	}}
 	volumes := []any{map[string]any{
 		"name": PackageVolume,
@@ -298,12 +307,26 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"path": PackageDirectory,
 			"type": "DirectoryOrCreate",
 		},
+	}, map[string]any{
+		"name": AuditVolume,
+		"hostPath": map[string]any{
+			"path": AuditDirectory,
+			"type": "DirectoryOrCreate",
+		},
 	}}
 	container := map[string]any{
 		"name":  ControlPlaneName,
 		"image": plan.Image,
-		"ports": []any{map[string]any{"containerPort": int64(8080)}},
-		"args":  []any{"-packages", PackageDirectory},
+		"ports": []any{
+			map[string]any{"containerPort": int64(8080)},
+			map[string]any{"containerPort": int64(9443)},
+		},
+		"args": []any{
+			"-packages", PackageDirectory,
+			"-webhook-address", ":9443",
+			"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":9443",
+			"-audit-log", AuditLogPath,
+		},
 	}
 	if plan.Mode == ModeExternal {
 		mounts = append(mounts, map[string]any{
@@ -346,11 +369,10 @@ func controlPlaneService(plan Plan, labels map[string]any) *unstructured.Unstruc
 		"metadata": map[string]any{"labels": labels},
 		"spec": map[string]any{
 			"selector": map[string]any{"app": ControlPlaneName},
-			"ports": []any{map[string]any{
-				"name":       "http",
-				"port":       int64(8080),
-				"targetPort": int64(8080),
-			}},
+			"ports": []any{
+				map[string]any{"name": "http", "port": int64(8080), "targetPort": int64(8080)},
+				map[string]any{"name": "reference-admission", "port": int64(9443), "targetPort": int64(9443)},
+			},
 		},
 	})
 }

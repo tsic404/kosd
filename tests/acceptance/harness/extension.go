@@ -37,6 +37,11 @@ func (c *Cluster) ExtensionStateWith(t *testing.T, artifacts extension.ArtifactS
 	if err != nil {
 		t.Fatalf("install pass: %v", err)
 	}
+	// The classes are projected before the configuration that names them is
+	// written, exactly as the kernel loop orders it (C-99).
+	if err := installer.PublishReferenceWebhook(ctx, installation.Registry()); err != nil {
+		t.Fatalf("publish the reference admission configuration: %v", err)
+	}
 	return installation
 }
 
@@ -47,6 +52,8 @@ func (c *Cluster) ExtensionInstaller(artifacts extension.ArtifactSource) *extens
 		Resources: c.Resources(),
 		Artifacts: artifacts,
 		Status:    c.Writer(),
+		Admission: c.Kube,
+		Webhook:   c.webhook,
 	}
 }
 
@@ -92,6 +99,25 @@ func (c *Cluster) InstallPackageAssetsWith(t *testing.T, name string, declaratio
 	artifacts[reference] = content
 	c.Create(t, &unstructured.Unstructured{Object: Component(name, reference, digest)})
 	return c.ExtensionStateWith(t, artifacts, sink)
+}
+
+// InstallPackageManifest installs a component whose artifact carries the given
+// declaration manifest verbatim, so a case can exercise an artifact written
+// before the current declaration shape (C-17).
+func (c *Cluster) InstallPackageManifest(t *testing.T, name string, manifest map[string]any, artifacts extension.MemoryArtifacts) *extension.Installation {
+	t.Helper()
+	encoded, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("encode declaration manifest %s: %v", name, err)
+	}
+	content, digest, err := extension.PackManifest(encoded, nil)
+	if err != nil {
+		t.Fatalf("pack declaration manifest %s: %v", name, err)
+	}
+	reference := "test://" + name
+	artifacts[reference] = content
+	c.Create(t, &unstructured.Unstructured{Object: Component(name, reference, digest)})
+	return c.ExtensionState(t, artifacts)
 }
 
 // PackageDigest returns the digest an existing package artifact carries, which
@@ -187,6 +213,11 @@ func (c *Cluster) ExtensionStateUsing(t *testing.T, artifacts extension.Artifact
 	installation, err := installer.Install(ctx)
 	if err != nil {
 		t.Fatalf("install pass: %v", err)
+	}
+	// The classes are projected before the configuration that names them is
+	// written, exactly as the kernel loop orders it (C-99).
+	if err := installer.PublishReferenceWebhook(ctx, installation.Registry()); err != nil {
+		t.Fatalf("publish the reference admission configuration: %v", err)
 	}
 	return installation
 }
