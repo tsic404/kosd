@@ -682,9 +682,12 @@ func (i *Installer) createCredential(ctx context.Context) error {
 	return nil
 }
 
-// createControlPlane writes the control-plane workload and service (C-04). The
-// external form writes them into the control-plane cluster, where the
-// credential to the managed cluster already sits.
+// createControlPlane writes the control-plane state claim, workload and
+// service (C-04). The external form writes them into the control-plane cluster,
+// where the credential to the managed cluster already sits. The claim goes
+// first: the workload mounts it, and the install window waits for the cluster's
+// provisioner to bind it like any other KOS-created claim (KOSD-C-15,
+// KOSD-C-61).
 func (i *Installer) createControlPlane(ctx context.Context) error {
 	cluster := i.managed()
 	render := Render
@@ -698,7 +701,7 @@ func (i *Installer) createControlPlane(ctx context.Context) error {
 	}
 	for _, document := range documents {
 		switch document.GVR.Resource {
-		case "deployments", "services":
+		case "persistentvolumeclaims", "deployments", "services":
 			if err := i.ensureDocument(ctx, cluster, document); err != nil {
 				return err
 			}

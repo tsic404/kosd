@@ -240,7 +240,11 @@ func measureInstall(t *testing.T, cluster *harness.Cluster) budget.Usage {
 		"KOS_BUDGET_DB="+filepath.Join(t.TempDir(), "helper.db"),
 		"KOS_BUDGET_REPO="+harness.RepoRoot(t),
 	)
-	output, err := command.CombinedOutput()
+	var output []byte
+	var err error
+	cluster.BindControlPlaneClaims(t, func() {
+		output, err = command.CombinedOutput()
+	})
 	if err != nil {
 		t.Fatalf("run the install helper: %v\n%s", err, output)
 	}

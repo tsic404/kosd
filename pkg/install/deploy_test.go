@@ -81,9 +81,10 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 		}
 		container, _ := containers[0].(map[string]any)
 		if args, _ := container["args"].([]any); !hasArgument(args, "-packages", PackageDirectory) ||
-			!hasArgument(args, "-token-table-dir", TokenTableDirectory) {
-			t.Fatalf("%s: args = %v, want -packages %s and -token-table-dir %s",
-				name, container["args"], PackageDirectory, TokenTableDirectory)
+			!hasArgument(args, "-token-table-dir", TokenTableDirectory) ||
+			!hasArgument(args, "-database", DatabasePath) {
+			t.Fatalf("%s: args = %v, want -packages %s, -token-table-dir %s and -database %s",
+				name, container["args"], PackageDirectory, TokenTableDirectory, DatabasePath)
 		}
 		mounts, _ := container["volumeMounts"].([]any)
 		if !hasPackageMount(mounts) {
@@ -100,6 +101,123 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 			t.Fatalf("%s: volumes = %v, want the host token-table directory", name, volumes)
 		}
 	}
+}
+
+// TestControlPlaneDeploymentPersistsTheDatabase pins KOSD-C-56/C-61/C-63: every
+// form mounts a claim at the state directory, so a rebuilt pod opens the same
+// database and keeps accounts, sessions, preferences and the audit trail. The
+// claim is namespaced, so two installations never share a database, and it is a
+// separate volume from the read-only package input.
+func TestControlPlaneDeploymentPersistsTheDatabase(t *testing.T) {
+	plans := map[string]Plan{
+		"existing-cluster": {Mode: ModeExisting, Owner: "owner"},
+		"external-control-plane": {
+			Mode: ModeExternal, Owner: "owner",
+			Managed: ManagedEndpoint{Server: "https://managed.example"},
+		},
+	}
+	for name, plan := range plans {
+		normalized, err := plan.Normalize()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		deployment := controlPlaneDeployment(normalized, map[string]any{})
+		containers, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
+		if err != nil || len(containers) != 1 {
+			t.Fatalf("%s: containers = %v (%v), want one", name, containers, err)
+		}
+		container, _ := containers[0].(map[string]any)
+		mounts, _ := container["volumeMounts"].([]any)
+		if !hasDataMount(mounts) {
+			t.Fatalf("%s: volumeMounts = %v, want the state directory on a writable volume", name, mounts)
+		}
+		volumes, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "volumes")
+		if err != nil || !hasDataVolume(volumes) {
+			t.Fatalf("%s: volumes = %v (%v), want the state claim", name, volumes, err)
+		}
+		if !hasPackageMount(mounts) || !hasPackageVolume(volumes) {
+			t.Fatalf("%s: the package input is not a separate read-only volume", name)
+		}
+		if value := argValue(container, "-database"); value != DatabasePath {
+			t.Fatalf("%s: -database = %q, want %q", name, value, DatabasePath)
+		}
+		// The volume backup/restore root stays where deployments already keep
+		// their volume data; the database does not move it (C-42).
+		if value := argValue(container, "-backup-root"); value != "" {
+			t.Fatalf("%s: the database change repointed -backup-root to %q", name, value)
+		}
+		podSpec, _, err := unstructured.NestedMap(deployment.Object, "spec", "template", "spec")
+		if err != nil {
+			t.Fatalf("%s: pod spec: %v", name, err)
+		}
+		securityContext, _ := podSpec["securityContext"].(map[string]any)
+		// The image runs as group 65532 (Dockerfile); the claim needs that group
+		// or the unprivileged process cannot create the database.
+		if group, _ := securityContext["fsGroup"].(int64); group != 65532 {
+			t.Fatalf("%s: pod fsGroup = %v, want 65532", name, securityContext["fsGroup"])
+		}
+	}
+}
+
+// TestTwoInstallationsRenderTheirOwnStateClaim pins the isolation C-61 needs
+// when one node runs more than one installation: the claim is namespaced, so
+// each control plane opens only the database of its own installation.
+func TestTwoInstallationsRenderTheirOwnStateClaim(t *testing.T) {
+	for _, namespace := range []string{"install-a", "install-b"} {
+		documents, err := Render(Plan{Mode: ModeExisting, Owner: "owner", Namespace: namespace})
+		if err != nil {
+			t.Fatalf("%s: render: %v", namespace, err)
+		}
+		claim := documentByKind(t, documents, "PersistentVolumeClaim")
+		if claim.GetName() != DataClaimName || claim.GetNamespace() != namespace {
+			t.Fatalf("claim = %s/%s, want %s/%s", claim.GetNamespace(), claim.GetName(), namespace, DataClaimName)
+		}
+		deployment := documentByKind(t, documents, "Deployment")
+		volumes, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "volumes")
+		if err != nil {
+			t.Fatalf("%s: volumes: %v", namespace, err)
+		}
+		if !hasDataVolume(volumes) {
+			t.Fatalf("%s: the deployment does not mount its own namespace's claim", namespace)
+		}
+	}
+}
+
+// hasDataMount reports whether one mount carries the state directory writable.
+func hasDataMount(mounts []any) bool {
+	for _, raw := range mounts {
+		mount, _ := raw.(map[string]any)
+		if mount["name"] != DataVolume || mount["mountPath"] != StateDirectory {
+			continue
+		}
+		readOnly, _ := mount["readOnly"].(bool)
+		return !readOnly
+	}
+	return false
+}
+
+// hasDataVolume reports whether one volume is the state claim.
+func hasDataVolume(volumes []any) bool {
+	for _, raw := range volumes {
+		volume, _ := raw.(map[string]any)
+		claim, _ := volume["persistentVolumeClaim"].(map[string]any)
+		if volume["name"] == DataVolume && claim["claimName"] == DataClaimName {
+			return true
+		}
+	}
+	return false
+}
+
+// argValue reads one flag's value from the container arguments.
+func argValue(container map[string]any, flag string) string {
+	args, _ := container["args"].([]any)
+	for index := 0; index+1 < len(args); index += 2 {
+		if name, _ := args[index].(string); name == flag {
+			value, _ := args[index+1].(string)
+			return value
+		}
+	}
+	return ""
 }
 
 // hasPackageMount reports whether one mount carries the package directory

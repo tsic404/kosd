@@ -51,8 +51,12 @@ func TestTC87RestartRebuildCleansOrphanRoutesWithInstalledRBAC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build the installer: %v", err)
 	}
-	if _, err := runner.Install(context.Background()); err != nil {
-		t.Fatalf("install: %v", err)
+	var installErr error
+	world.BindControlPlaneClaims(t, func() {
+		_, installErr = runner.Install(context.Background())
+	})
+	if installErr != nil {
+		t.Fatalf("install: %v", installErr)
 	}
 
 	ctx := context.Background()

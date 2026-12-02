@@ -16,11 +16,14 @@ import (
 // Defaults a deployment may override by flag.
 const (
 	defaultAddress = ":8080"
-	// DefaultDatabasePath is where the control-plane database lives. It is the
-	// identity store the process owns, not a kernel object.
-	DefaultDatabasePath = "/var/lib/kosd/kos.db"
+	// DefaultDatabasePath is where the control-plane database lives. It sits in
+	// the installation's state directory, which the deployment mounts from a
+	// claim, so a rebuilt pod opens the same accounts and sessions
+	// (KOSD-C-56, KOSD-C-61).
+	DefaultDatabasePath = install.DatabasePath
 	// DefaultBackupRoot is where the backup worker reaches the volume data it
-	// copies (C-42).
+	// copies (C-42). It is unchanged by the database's move: deployments that
+	// keep volume data here must keep resolving it from the same root.
 	DefaultBackupRoot = "/var/lib/kosd/backup"
 
 	// memorySampleInterval keeps the degradation protection measurable
