@@ -3,12 +3,16 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -72,14 +76,15 @@ func runtimeDeployment(name string) map[string]any {
 	return map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": name, "namespace": "default"},
+		"metadata":   map[string]any{"name": name, "namespace": "default", "uid": name + "-uid"},
 		"spec": map[string]any{
 			"selector": map[string]any{"matchLabels": map[string]any{"app": name}},
 		},
 	}
 }
 
-// runtimePod is one Pod with the status the projection reads.
+// runtimePod is one Pod with the status the projection reads; the Deployment's
+// ReplicaSet controls it, as the cluster's own controllers arrange.
 func runtimePod(name, label string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1",
@@ -87,6 +92,10 @@ func runtimePod(name, label string) map[string]any {
 		"metadata": map[string]any{
 			"name": name, "namespace": "default", "uid": name + "-uid",
 			"labels": map[string]any{"app": label},
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": "apps/v1", "kind": "ReplicaSet",
+				"name": label + "-rs", "uid": label + "-rs-uid", "controller": true,
+			}},
 		},
 		"spec": map[string]any{
 			"nodeName": "node-a",
@@ -151,6 +160,7 @@ func TestPodProjectionCarriesTheListedFactsAndTheStaleMarker(t *testing.T) {
 	source := podObjectSource{objects: []ObservedObject{
 		{Object: runtimeApplication("shop", false), ObservedAt: podReadTime},
 		{Object: runtimeDeployment("shop"), ObservedAt: podReadTime},
+		{Object: ownedReplicaSet("shop-rs", "shop"), ObservedAt: podReadTime},
 		{Object: fresh, ObservedAt: podReadTime.Add(-30 * time.Second)},
 		{Object: boundary, ObservedAt: podReadTime.Add(-StaleThreshold)},
 		{Object: stale, ObservedAt: podReadTime.Add(-StaleThreshold - time.Nanosecond)},
@@ -230,5 +240,69 @@ func TestStoppedApplicationProjectsNoPods(t *testing.T) {
 	}
 	if len(raw) != 0 {
 		t.Fatalf("a stopped application projected %v, want an empty list", raw)
+	}
+}
+
+// TestPodProjectionAndDeleteExcludePodsOfAReplacedReplicaSet pins the other two
+// reads of the same control chain: a Pod whose owner reference names the
+// ReplicaSet of that name but carries an earlier UID is neither projected nor a
+// delete target of the application (C-76, C-77).
+func TestPodProjectionAndDeleteExcludePodsOfAReplacedReplicaSet(t *testing.T) {
+	objects := []map[string]any{
+		logApplication("shop", renderedWorkload("Deployment", "shop")),
+		labelledDeployment("shop", "shop"),
+		ownedReplicaSet("shop-rs", "shop"),
+		logPod("shop-0", "shop"),
+		stalePod("shop-stale", "shop"),
+	}
+	source := sourceWorld(objects)
+
+	projection := podProjectionServer(t, source)
+	status, body := readPodProjection(t, projection, "/api/v1/pods/default/shop")
+	if status != http.StatusOK {
+		t.Fatalf("read = %d %v", status, body)
+	}
+	raw, _ := body["items"].([]any)
+	names := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		item, _ := entry.(map[string]any)
+		names = append(names, text(item["name"]))
+	}
+	if !reflect.DeepEqual(names, []string{"shop-0"}) {
+		t.Fatalf("projection names = %v, want only the live Pod", names)
+	}
+
+	// The stale Pod still exists in the runtime: the delete is refused as a Pod
+	// of another object, not accepted as a repeat of a gone target (C-77).
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(),
+		&unstructured.Unstructured{Object: logPod("shop-0", "shop")},
+		&unstructured.Unstructured{Object: stalePod("shop-stale", "shop")},
+	)
+	server, err := New(Config{Dynamic: dynamicClient, Source: source, Now: func() time.Time { return podReadTime }})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	t.Cleanup(server.Close)
+	surface := httptest.NewServer(server.Handler())
+	t.Cleanup(surface.Close)
+
+	request, err := http.NewRequest(http.MethodDelete, surface.URL+"/api/v1/pods/default/shop/shop-stale", nil)
+	if err != nil {
+		t.Fatalf("build the delete: %v", err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("delete the stale Pod: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNotFound {
+		refusal, _ := io.ReadAll(response.Body)
+		t.Fatalf("delete of the stale Pod = %d %s, want 404", response.StatusCode, refusal)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := dynamicClient.Resource(workloadClass["Pod"].GVR()).Namespace("default").
+		Get(ctx, "shop-stale", metav1.GetOptions{}); err != nil {
+		t.Fatalf("the refused delete removed the stale Pod: %v", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -99,14 +100,24 @@ func (c *Cluster) CreatePod(t *testing.T, fixture PodFixture) *unstructured.Unst
 	if !fixture.StartedAt.IsZero() {
 		status["startTime"] = fixture.StartedAt.UTC().Format(time.RFC3339Nano)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	metadata := map[string]any{"name": fixture.Name, "namespace": namespace, "labels": labels}
+	// envtest assigns the workload's UID, so the Pod's control edge is read back
+	// from the stored Deployment instead of composed. The fixture cluster runs
+	// no workload controllers: a real cluster inserts a ReplicaSet between the
+	// two, and the read follows either chain (C-64, C-76).
+	if app, owned := fixture.Labels["app"]; owned && app != "" {
+		if reference, found := c.ownerReference(t, ctx, app, namespace); found {
+			metadata["ownerReferences"] = []any{reference}
+		}
+	}
 	object := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
-		"metadata":   map[string]any{"name": fixture.Name, "namespace": namespace, "labels": labels},
+		"metadata":   metadata,
 		"spec":       spec,
 	}}
-	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
-	defer cancel()
 	resource := c.Dynamic.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}).Namespace(namespace)
 	created, err := resource.Create(ctx, object, metav1.CreateOptions{})
 	if err != nil {
@@ -118,6 +129,45 @@ func (c *Cluster) CreatePod(t *testing.T, fixture PodFixture) *unstructured.Unst
 		t.Fatalf("write status of pod %s/%s: %v", namespace, fixture.Name, err)
 	}
 	return updated
+}
+
+// ownerReference reads the Deployment a Pod fixture belongs to and returns the
+// control reference naming it. A Deployment the case did not write leaves the
+// Pod without a control edge.
+func (c *Cluster) ownerReference(t *testing.T, ctx context.Context, name, namespace string) (map[string]any, bool) {
+	t.Helper()
+	deployment, err := c.Dynamic.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}).
+		Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, false
+	}
+	if err != nil {
+		t.Fatalf("read deployment %s/%s: %v", namespace, name, err)
+	}
+	return map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"name": deployment.GetName(), "uid": string(deployment.GetUID()), "controller": true,
+	}, true
+}
+
+// OwnedPod stamps a Pod fixture written through CreateClusterObject with the
+// control edge of the Deployment the cluster stored, so a case that shapes its
+// own Pod map still models a workload's Pod (C-64, C-76).
+func (c *Cluster) OwnedPod(t *testing.T, object map[string]any) map[string]any {
+	t.Helper()
+	metadata, _ := object["metadata"].(map[string]any)
+	labels, _ := metadata["labels"].(map[string]any)
+	app, _ := labels["app"].(string)
+	if app == "" {
+		return object
+	}
+	namespace, _ := metadata["namespace"].(string)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	if reference, found := c.ownerReference(t, ctx, app, namespace); found {
+		metadata["ownerReferences"] = []any{reference}
+	}
+	return object
 }
 
 // readyStatus renders the Ready condition value for one expected readiness.
@@ -178,7 +228,7 @@ func RuntimeDeployment(name string, replicas int64) map[string]any {
 	return map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": name, "namespace": Namespace},
+		"metadata":   map[string]any{"name": name, "namespace": Namespace, "uid": name + "-uid"},
 		"spec": map[string]any{
 			"replicas": replicas,
 			"selector": map[string]any{"matchLabels": map[string]any{"app": name}},

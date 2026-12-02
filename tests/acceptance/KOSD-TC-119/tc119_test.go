@@ -54,7 +54,7 @@ func deployment(name, label string) map[string]any {
 	return map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": name, "namespace": harness.Namespace},
+		"metadata":   map[string]any{"name": name, "namespace": harness.Namespace, "uid": name + "-uid"},
 		"spec": map[string]any{
 			"selector": map[string]any{"matchLabels": map[string]any{"app": label}},
 			"template": map[string]any{
@@ -67,7 +67,8 @@ func deployment(name, label string) map[string]any {
 	}
 }
 
-// pod is one instance of one application's workload.
+// pod is one instance of one application's workload; the fixture cluster runs
+// no workload controllers, so the Deployment is its control edge (C-64).
 func pod(name, label string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1",
@@ -90,8 +91,8 @@ func startWorld(t *testing.T, cluster *harness.Cluster) *harness.FixtureLogs {
 	cluster.CreateIn(t, harness.Namespace, &unstructured.Unstructured{Object: application("blog", "carol", nil, false, "blog")})
 	cluster.CreateClusterObject(t, "apps", "v1", "deployments", harness.Namespace, deployment("shop", "shop"))
 	cluster.CreateClusterObject(t, "apps", "v1", "deployments", harness.Namespace, deployment("blog", "blog"))
-	cluster.CreateClusterObject(t, "", "v1", "pods", harness.Namespace, pod("shop-0", "shop"))
-	cluster.CreateClusterObject(t, "", "v1", "pods", harness.Namespace, pod("blog-0", "blog"))
+	cluster.CreateClusterObject(t, "", "v1", "pods", harness.Namespace, cluster.OwnedPod(t, pod("shop-0", "shop")))
+	cluster.CreateClusterObject(t, "", "v1", "pods", harness.Namespace, cluster.OwnedPod(t, pod("blog-0", "blog")))
 
 	logs := harness.NewFixtureLogs()
 	for index := 1; index <= 6; index++ {

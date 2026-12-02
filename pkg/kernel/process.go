@@ -193,6 +193,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Degradation: banner.state,
 		Protection:  protection,
 		Definitions: clusterDefinitions{client: apiextensionsClient},
+		Logs:        controlplane.NewClusterLogs(kubeClient),
 		Terminal: controlplane.TerminalConfig{
 			Console:     identity.TerminalSessions{Service: accounts, Store: store},
 			Audit:       identity.TerminalAuditTrail{Store: store},
