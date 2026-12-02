@@ -56,6 +56,12 @@ const (
 	AuditLogPath = AuditDirectory + "/audit.log"
 	// PackageVolume is the workload volume that carries that directory.
 	PackageVolume = "packages"
+	// TokenTableDirectory is where the control plane publishes the application
+	// token digest table a data plane mounts read-only (KOSD-C-86). The data
+	// plane's own manifest names the same host directory.
+	TokenTableDirectory = "/var/lib/kos/app-tokens"
+	// TokenTableVolume is the workload volume that carries that directory.
+	TokenTableVolume = "app-tokens"
 )
 
 // Mode is an installation form (C-54).

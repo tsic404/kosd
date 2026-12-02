@@ -48,10 +48,11 @@ type Process struct {
 	// Server is the HTTP surface the process serves.
 	Server *http.Server
 
-	store  *identity.Store
-	tokens *identity.AppTokens
-	domain *controlplane.Server
-	close  sync.Once
+	store     *identity.Store
+	tokens    *identity.AppTokens
+	published *identity.TokenTable
+	domain    *controlplane.Server
+	close     sync.Once
 }
 
 // Start builds the process and starts its background work. The caller serves
@@ -108,6 +109,17 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		store.Close()
 		return nil, err
+	}
+	// A data plane runs in another process and verifies the same tokens from a
+	// digest file; the control plane rewrites that copy after every change to
+	// its table and after every install pass, so a close, sign-out, uninstall or
+	// expiry reaches it too (KOSD-C-75, KOSD-C-86).
+	var published *identity.TokenTable
+	if options.TokenTableDir != "" {
+		published = identity.NewTokenTable(windowTokens, options.TokenTableDir, logger)
+		windowTokens.OnChange(published.Refresh)
+		projection.ObservePublish(published.Refresh)
+		published.Refresh()
 	}
 	banner := processBanner{state: &degrade.Static{}}
 	protection := degrade.NewProtection(degrade.ProtectionConfig{ThresholdBytes: options.MemoryLimit})
@@ -340,7 +352,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}()
 
 	logger.Info("kos-control-plane started", "address", options.Address, "database", options.DatabasePath, "packages", options.PackagesPath)
-	return &Process{Server: server, store: store, tokens: windowTokens, domain: domain}, nil
+	return &Process{Server: server, store: store, tokens: windowTokens, published: published, domain: domain}, nil
 }
 
 // Serve answers requests until the process is asked to stop.
@@ -354,6 +366,9 @@ func (p *Process) Serve() error {
 // Close releases the process resources. It is safe to call more than once.
 func (p *Process) Close() {
 	p.close.Do(func() {
+		if p.published != nil {
+			p.published.Stop()
+		}
 		p.domain.Close()
 		p.tokens.Close()
 		p.store.Close()

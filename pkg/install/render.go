@@ -300,6 +300,9 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		"name":      AuditVolume,
 		"mountPath": AuditDirectory,
 		"readOnly":  true,
+	}, map[string]any{
+		"name":      TokenTableVolume,
+		"mountPath": TokenTableDirectory,
 	}}
 	volumes := []any{map[string]any{
 		"name": PackageVolume,
@@ -311,6 +314,12 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		"name": AuditVolume,
 		"hostPath": map[string]any{
 			"path": AuditDirectory,
+			"type": "DirectoryOrCreate",
+		},
+	}, map[string]any{
+		"name": TokenTableVolume,
+		"hostPath": map[string]any{
+			"path": TokenTableDirectory,
 			"type": "DirectoryOrCreate",
 		},
 	}}
@@ -326,6 +335,7 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"-webhook-address", ":9443",
 			"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":9443",
 			"-audit-log", AuditLogPath,
+			"-token-table-dir", TokenTableDirectory,
 		},
 	}
 	if plan.Mode == ModeExternal {

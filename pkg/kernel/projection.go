@@ -15,6 +15,10 @@ import (
 type Projection struct {
 	mu       sync.RWMutex
 	registry *extension.Registry
+	// onPublish runs after a pass replaces the projection, so an artifact
+	// derived from the installed set (the data-plane token table) follows an
+	// uninstall or reinstall (KOSD-C-86). It is set once, before the loops run.
+	onPublish func()
 }
 
 // NewProjection builds an empty projection: no component is active yet.
@@ -24,8 +28,22 @@ func NewProjection() *Projection { return &Projection{} }
 // is the projection of no active component.
 func (p *Projection) Publish(registry *extension.Registry) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.registry = registry
+	onPublish := p.onPublish
+	p.mu.Unlock()
+	// The callback reads the projection it was told about, so it runs after the
+	// swap and outside the lock.
+	if onPublish != nil {
+		onPublish()
+	}
+}
+
+// ObservePublish installs the callback a finished pass runs after it replaces
+// the projection; nil disables it.
+func (p *Projection) ObservePublish(callback func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onPublish = callback
 }
 
 // Registry is the active projection, or nil before the first install pass.
