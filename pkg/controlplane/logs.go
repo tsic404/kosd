@@ -154,6 +154,13 @@ func (s *Server) handleApplicationLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := ObjectRef{Group: objectType.Group, Kind: objectType.Kind, Namespace: namespace, Name: name}
+	// An application token's issue-time range is judged before the source runs,
+	// so an out-of-range application is refused whether or not it exists
+	// (KOSD-C-85, KOSD-C-86).
+	if failure := s.refuseBeforeRead(r.Context(), VerbRead, ref); failure != nil {
+		writeError(w, failure)
+		return
+	}
 	observed, err := s.source.Get(r.Context(), objectType, namespace, name)
 	if err != nil {
 		writeError(w, s.clusterReadFailure(err, ref))

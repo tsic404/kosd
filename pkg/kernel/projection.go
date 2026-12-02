@@ -3,6 +3,7 @@ package kernel
 import (
 	"sync"
 
+	"github.com/tsic404/kosd/pkg/access"
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/write"
@@ -87,4 +88,30 @@ func (p *Projection) DeclaredBy(group, kind string) (string, bool) {
 // ObjectWriters implements access.ExtensionRoles.
 func (p *Projection) ObjectWriters(group, kind string) ([]write.Role, bool) {
 	return p.Registry().ObjectWriters(group, kind)
+}
+
+// ReadScopes implements access.ExtensionRoles: the read permissions an
+// extension currently declares (KOSD-C-85).
+func (p *Projection) ReadScopes(identifier string) []access.DeclaredRead {
+	return p.Registry().ReadScopes(identifier)
+}
+
+// AppInstall implements access.ExtensionRoles: one installed application's
+// declaration read from one projection snapshot, so the origin, the read
+// permissions and the install instance cannot straddle a reinstall
+// (KOSD-C-75).
+func (p *Projection) AppInstall(identifier, appID string) (access.AppInstall, bool) {
+	return p.Registry().AppInstall(identifier, appID)
+}
+
+// AppOrigin implements access.ExtensionRoles: the entry origin an installed
+// application declares (KOSD-C-87).
+func (p *Projection) AppOrigin(identifier, appID string) (string, bool) {
+	return p.Registry().AppOrigin(identifier, appID)
+}
+
+// AppInstance implements identity.InstalledApps: the install instance that
+// declared an installed application (KOSD-C-75).
+func (p *Projection) AppInstance(identifier, appID string) (string, bool) {
+	return p.Registry().AppInstance(identifier, appID)
 }

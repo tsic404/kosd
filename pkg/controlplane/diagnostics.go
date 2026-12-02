@@ -122,6 +122,12 @@ func (s *Server) authorizeDiagnostics(r *http.Request, namespace, name string) *
 		return failure
 	}
 	ref := ObjectRef{Group: api.Group, Kind: "Application", Namespace: namespace, Name: name}
+	// An application token's issue-time range is judged before the source runs,
+	// so an out-of-range application is refused whether or not it exists
+	// (KOSD-C-85, KOSD-C-86).
+	if failure := s.refuseBeforeRead(r.Context(), VerbRead, ref); failure != nil {
+		return failure
+	}
 	observed, err := s.source.Get(r.Context(), objectType, namespace, name)
 	if err != nil {
 		return s.readFailure(err, ref)
