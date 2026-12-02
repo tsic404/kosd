@@ -186,20 +186,23 @@ func object(apiVersion, kind, name, namespace string, fields map[string]any) *un
 // clusterRole grants the control plane its cluster-scoped reach: the kernel
 // objects it reconciles and read access to the cluster facts a projection
 // shows. Cluster-scoped writes belong to the install path, never to the
-// control plane (C-04), so namespaces, nodes, volumes and events stay
-// read-only here. Events are cluster-wide because the overview and the detail
-// page read them across namespaces (C-64).
+// control plane (C-04), so namespaces, nodes, volumes, services, events and
+// routes stay read-only here. Events are cluster-wide because the overview and
+// the detail page read them across namespaces (C-64). Services and ingresses
+// are cluster-wide because the endpoint reconciler's startup rebuild lists
+// every route object to release the ones a removed endpoint left behind
+// (KOSD-C-43, KOSD-C-44).
 func clusterRole(labels map[string]any) *unstructured.Unstructured {
 	return object("rbac.authorization.k8s.io/v1", "ClusterRole", ControlPlaneName, "", map[string]any{
 		"metadata": map[string]any{"labels": labels},
 		"rules": []any{
 			rule([]string{api.Group}, []string{"*"}, []string{"*"}),
 			rule([]string{""}, []string{
-				"events", "namespaces", "nodes", "persistentvolumes", "serviceaccounts",
+				"events", "namespaces", "nodes", "persistentvolumes", "serviceaccounts", "services",
 			}, []string{"get", "list", "watch"}),
 			rule([]string{"apiextensions.k8s.io"}, []string{"customresourcedefinitions"}, []string{"get", "list", "watch"}),
 			rule([]string{"storage.k8s.io"}, []string{"storageclasses"}, []string{"get", "list", "watch"}),
-			rule([]string{"networking.k8s.io"}, []string{"ingressclasses"}, []string{"get", "list", "watch"}),
+			rule([]string{"networking.k8s.io"}, []string{"ingressclasses", "ingresses"}, []string{"get", "list", "watch"}),
 			rule([]string{"rbac.authorization.k8s.io"}, []string{"clusterroles", "clusterrolebindings"}, []string{"get", "list", "watch"}),
 		},
 	})
