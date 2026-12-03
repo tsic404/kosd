@@ -124,12 +124,16 @@ github.com/tsic404/kos-devicemanager v0.0.0-20261123022335-c1bd2da390fa h1:IhY3r
 github.com/tsic404/kos-devicemanager v0.0.0-20261123022335-c1bd2da390fa/go.mod h1:+faZOCUMT07zPtdzvqRSB/h9bezWcBkzKFCe1+cormY=
 github.com/tsic404/kos-diagnostics v0.0.0-20261119100421-a6dfef2c3a62 h1:dbu+Mq8Vhwl1U69Qm4VmQ5seBfVfeBeErVQZf4SBJbo=
 github.com/tsic404/kos-diagnostics v0.0.0-20261119100421-a6dfef2c3a62/go.mod h1:+u3CG+kV/MhmS8KFBiMN8ryMBcLFXU4RYPT6ojeIJBE=
+github.com/tsic404/kos-network v0.0.0-20261114004313-d957d2817f67 h1:eWGr3CRYj2ZZChz75bommGfGWWzbczn0wiyctGMp41g=
+github.com/tsic404/kos-network v0.0.0-20261114004313-d957d2817f67/go.mod h1:ojpufueP4V9l9/TyHrjieKEw/1pnskot8D1d5QArVJk=
 github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97 h1:041VpWlok4VZPOFcAkScxUUfkhiDA/xLvFyNIC/3wYs=
 github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97/go.mod h1:8XFF1Ad9c8qk4V73jMF+b8Iln3CQKIsTACRnyBUhBE0=
 github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55 h1:S98BUNxuExyT2ujyH64uVrJNUvrLWTJIBeDnyngP1hI=
 github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55/go.mod h1:GkxpkqQ4UsRHQ/hERkBFRLV8/LzlHmQe0omkVWS+ZI4=
 github.com/tsic404/kos-taskmanager v0.0.0-20261123082841-27bc8004826d h1:xXAtbI4HEaYJw9WvKBMtYl05OhH3E4WP5O14KnJITmE=
 github.com/tsic404/kos-taskmanager v0.0.0-20261123082841-27bc8004826d/go.mod h1:+Obomp9ehy6Rso+Av2giG7mtXbDpnz0D6JeKyUdw6Fo=
+github.com/tsic404/kos-updater v0.0.0-20261120205717-76256e6435d6 h1:qkpCsn3xWzqe9trN+fdT3mSlffuejrxovFCLbL3Kt0c=
+github.com/tsic404/kos-updater v0.0.0-20261120205717-76256e6435d6/go.mod h1:pgdrluEDajDZEmV0GbyBQL64Mum5IeDHPk8UdrueedA=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

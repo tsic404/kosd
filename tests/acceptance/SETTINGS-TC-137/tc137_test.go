@@ -15,12 +15,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	kossettings "github.com/tsic404/kos-settings/pkg/kossettings"
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/maintenance"
 	"github.com/tsic404/kosd/pkg/settings"
-	"github.com/tsic404/kosd/pkg/settings/kossettings"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 )
 

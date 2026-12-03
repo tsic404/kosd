@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	kossettings "github.com/tsic404/kos-settings/pkg/kossettings"
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
@@ -24,7 +25,6 @@ import (
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/maintenance"
 	"github.com/tsic404/kosd/pkg/panel"
-	"github.com/tsic404/kosd/pkg/settings/kossettings"
 	"github.com/tsic404/kosd/pkg/write"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 )
@@ -104,7 +104,7 @@ func TestTC122OutOfBandCordonIsVisible(t *testing.T) {
 		config.Products = []panel.Product{{Identifier: kossettings.Identifier, Readings: readings}}
 	})
 	readings.Settings = shell.Settings
-	readings.Accounts = shell.Accounts.Store
+	readings.Members = accountRows{store: shell.Accounts.Store}
 	readings.Audit = shell.Accounts.Store
 	installation := cluster.InstallPackageWith(t, "settings", kossettings.Declaration(), extension.MemoryArtifacts{}, shell.Retention())
 	shell.Use(installation)
@@ -561,4 +561,27 @@ func quiescedCondition(t *testing.T, cluster *harness.Cluster) (metav1.Condition
 		}
 	}
 	return metav1.Condition{}, false
+}
+
+// accountRows adapts the identity store to the product's member source: the
+// user page lists every account the database holds.
+type accountRows struct {
+	store *identity.Store
+}
+
+// ListAccounts implements the product's MemberSource.
+func (rows accountRows) ListAccounts(ctx context.Context) ([]identity.Account, error) {
+	users, err := rows.store.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	accounts := make([]identity.Account, 0, len(users))
+	for _, user := range users {
+		accounts = append(accounts, identity.Account{
+			Username: user.Username,
+			Role:     user.Role,
+			Disabled: user.Disabled,
+		})
+	}
+	return accounts, nil
 }
