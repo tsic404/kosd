@@ -19,7 +19,7 @@ import (
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/panel"
-	"github.com/tsic404/kosd/pkg/volume/kosstorage"
+	kosstorage "github.com/tsic404/kosd/tests/acceptance/fixtures/storage"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 )
 
@@ -150,8 +150,12 @@ func TestTC103ProjectionsOverAnAppliedApplication(t *testing.T) {
 		kosstorage.ItemUsage:              extension.PageSourceMetric,
 		kosstorage.ItemBackups:            extension.PageSourceObject,
 		kosstorage.ItemMigration:          extension.PageSourceObject,
+		kosstorage.ItemDeletion:           extension.PageSourceObject,
 	})
-	assertEntries(t, storage, map[string]string{kosstorage.ItemMigration: kosstorage.ActionMigration})
+	assertEntries(t, storage, map[string]string{
+		kosstorage.ItemMigration: kosstorage.ActionMigration,
+		kosstorage.ItemDeletion:  kosstorage.ActionDeleteVolume,
+	})
 	volumes := itemValue(t, storage, kosstorage.ItemVolumes)
 	if !containsName(t, volumes, "volumes", volumeName) {
 		t.Fatalf("volumes = %v, want %s", volumes, volumeName)

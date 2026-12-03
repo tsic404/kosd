@@ -1,13 +1,12 @@
-// Package kosstorage is the kos-storage product: the storage view of the panel.
-// It declares the storage page of C-49 and reads device facts, storage classes,
-// volumes and their phases, usage samples, backup policies and their newest
-// drill, plus the migration entry C-40 carries. It never reads or writes the
-// data inside a volume.
+// Package kosstorage is the minimal acceptance double of the kos-storage page:
+// it declares the storage page items C-49 names and reads the cluster objects
+// KOSD-TC-100 and KOSD-TC-103 assert.
 //
-// Migration: tsic404/kos-storage takes over this product surface in stage 3.
-// kosd keeps the Volume and PVC lifecycle (KOSD-C-38), the six-phase migration
-// the page's action starts (KOSD-C-40), and the device facts and backup policy
-// state the page reads. The item sources follow KOSD-C-53.
+// The product lives in tsic404/kos-storage. It cannot be imported here while
+// its module pins an older kosd pkg/extension/manifest API; until that repo
+// upgrades its kos-sdk dependency, this package is the test double that keeps
+// the two kernel cases on the same page item set. It is not a second
+// implementation and is never compiled into the control plane.
 package kosstorage
 
 import (
@@ -29,11 +28,19 @@ const (
 	ItemUsage              = "volume-usage"
 	ItemBackups            = "backup-status"
 	ItemMigration          = "migrate-volume"
+	ItemDeletion           = "volume-deletion"
 )
 
 // ActionMigration starts a VolumeMigration; the browser names the source volume
 // and target storage class in the request body (C-40).
 const ActionMigration = "start-volume-migration"
+
+// ActionDeleteVolume deletes one volume through the control plane; the entry
+// appears only for a session that may write the volume (C-39).
+const ActionDeleteVolume = "delete-volume"
+
+// pathVolumes is the control-plane class a volume is deleted under (C-12).
+const pathVolumes = "/api/v1/resources/Volume"
 
 // pathMigrations is the control-plane class a migration is created under (C-12).
 const pathMigrations = "/api/v1/resources/VolumeMigration"
@@ -71,9 +78,11 @@ func storagePage() extension.Page {
 			{ID: ItemUsage, Label: "使用率", Source: extension.PageSourceMetric, Reference: reference(ItemUsage), Reason: ReasonUsage},
 			{ID: ItemBackups, Label: "备份状态与最近演练", Source: extension.PageSourceObject, Reference: reference(ItemBackups), Reason: ReasonBackups},
 			{ID: ItemMigration, Label: "迁移卷", Source: extension.PageSourceObject, Reference: reference(ItemMigration), Action: ActionMigration},
+			{ID: ItemDeletion, Label: "删除卷", Source: extension.PageSourceObject, Reference: reference(ItemDeletion), Action: ActionDeleteVolume},
 		},
 		Actions: []extension.Action{
-			{ID: ActionMigration, Method: http.MethodPost, Path: pathMigrations},
+			{ID: ActionMigration, Method: http.MethodPost, Path: pathMigrations + "?namespace={namespace}&volume={name}"},
+			{ID: ActionDeleteVolume, Method: http.MethodDelete, Path: pathVolumes + "/{name}?namespace={namespace}"},
 		},
 	}
 }

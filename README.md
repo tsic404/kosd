@@ -51,12 +51,9 @@ KOS 是运行在 Kubernetes 上的 homelab 操作系统。「kosd」有两种用
 | `pkg/catalogue/` | C-24 目录来源：条目结构、摘要校验、定义同步与来源缺失的升级路径 |
 | `pkg/access/` | C-59/C-60 判定：可见性谓词、角色写权限、所有权与跨所有者引用，扩展对象按声明授权 |
 | `pkg/backup/` | C-41/C-42 数据保护：策略调和与计划触发、失败域拒绝、四类基线项的全量计算、恢复到新实例与演练比对；复制与摘要交给工作进程，调和轮只观测结果 |
-| `pkg/install/` | C-15/C-54/C-55/C-58：在已有集群安装、引导安装与外置控制面安装、清单渲染、跨集群凭据、KOS 自身升级（先升级对象定义再替换控制面，外置形态分两个集群写入）、安装窗口的写入者归属判定与审计读取、注入失败与回滚、卸载遗留清单、救援只读读取 |
+| `pkg/install/` | C-15/C-54/C-58：控制面工作负载、对象定义与权限的渲染与应用；安装窗口的写入者归属判定与审计读取、注入失败与回滚。安装、卸载、救援与自身升级流程由 `tsic404/kosadm` 交付（ADM-C-54、ADM-C-55） |
 | `pkg/maintenance/` | C-65 节点维护四步：预检（受影响的 node-local 应用与卷、预计停机时长、不可判定项）、摘除、停止与驱逐、恢复；摘除按集群维护窗口策略判窗（SETTINGS-C-72），窗口外拒绝并给出下次开窗时点；不可调度字段由 API 进程按 C-04 写入，审计记 `maintain`/`restore` 一对，驱逐只走运行内核的驱逐接口 |
 | `pkg/upgrade/` | C-55 平台升级：预检（受影响应用、停机时长、健康异常应用数、不可判定项）、摘除与驱逐的编排、以节点报告的目标版本为界恢复；无强制驱逐路径 |
-| `tests/acceptance/STORAGE-TC-66/` | 卷迁移六阶段完成，绑定换到新声明、应用不变 |
-| `tests/acceptance/STORAGE-TC-67/` | 五个阶段各注入一次失败后回滚到源卷 |
-| `tests/acceptance/STORAGE-TC-68/` | 清理只打释放标记，不删除源卷 |
 | `tests/acceptance/KOSD-TC-27/` | 读投影带观测时间，超阈值标记陈旧 |
 | `tests/acceptance/KOSD-TC-28/` | 同一写请求重复提交只产生一个对象 |
 | `tests/acceptance/KOSD-TC-29/` | 四类失败的错误包络，断线后操作仍到终态 |
@@ -102,8 +99,6 @@ KOS 是运行在 Kubernetes 上的 homelab 操作系统。「kosd」有两种用
 | `tests/acceptance/KOSD-TC-37/` | 敏感值不出投影、日志与自身数据库 |
 | `tests/acceptance/KOSD-TC-119/` | 日志按应用隔离、超限截断标位、不可见应用读不到 |
 | `tests/acceptance/KOSD-TC-120/` | 集群不可达与凭据失效给出原因；事件窗口倒序、更早不可读 |
-| `tests/acceptance/NET-TC-79/` | 删除被入口依赖边引用的组件被阻塞并逐个列出依赖者 |
-| `tests/acceptance/NET-TC-80/` | 入口证书状态一等项与到期前 14 天告警 |
 | `tests/acceptance/KOSD-TC-1/` | 安装与卸载产品不改变内核 kind 集合；对象类只在其 API 组 |
 | `tests/acceptance/KOSD-TC-2/` | 能力基线不变；扩展能力只在安装期间可读 |
 | `tests/acceptance/KOSD-TC-3/` | 第一方与第三方同类贡献装载、权限判定与卸载一致 |

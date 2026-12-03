@@ -19,18 +19,18 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/controlplane"
-	"github.com/tsic404/kosd/pkg/device/kosdevicemanager"
-	"github.com/tsic404/kosd/pkg/endpoint/kosnetwork"
 	"github.com/tsic404/kosd/pkg/extension"
-	"github.com/tsic404/kosd/pkg/extension/kosupdater"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/panel"
-	"github.com/tsic404/kosd/pkg/volume/kosstorage"
 	"github.com/tsic404/kosd/pkg/write"
 	"github.com/tsic404/kosd/tests/acceptance/harness"
 
+	kosdevicemanager "github.com/tsic404/kos-devicemanager/pkg/devicemanager"
 	kosdiagnostics "github.com/tsic404/kos-diagnostics"
+	kosnetwork "github.com/tsic404/kos-network/pkg/network"
 	kossettings "github.com/tsic404/kos-settings/pkg/kossettings"
+	kosupdater "github.com/tsic404/kos-updater/pkg/updater"
+	kosstorage "github.com/tsic404/kosd/tests/acceptance/fixtures/storage"
 )
 
 const (
@@ -114,9 +114,8 @@ func TestTC100EveryPageRendersItsDeclaredItems(t *testing.T) {
 	writeEndpointStatus(t, cluster, now)
 	cluster.Create(t, &unstructured.Unstructured{Object: backupOf(now)})
 	cluster.Create(t, &unstructured.Unstructured{Object: restoreJobOf(now)})
-	cluster.Create(t, &unstructured.Unstructured{Object: deviceOf(readyNode, readyNode, now)})
-	cluster.Create(t, &unstructured.Unstructured{Object: deviceOf("ghost", "elsewhere", now)})
-	cluster.Create(t, &unstructured.Unstructured{Object: deviceOf("old", "old", now.Add(-25*time.Hour))})
+	cluster.Create(t, &unstructured.Unstructured{Object: deviceOf("ghost", readyNode, now)})
+	cluster.Create(t, &unstructured.Unstructured{Object: deviceOf("old", maintained, now.Add(-25*time.Hour))})
 	createEvent(t, cluster, "shop-degraded", now.Add(-5*time.Minute))
 	createEvent(t, cluster, "shop-old", now.Add(-2*time.Hour))
 
@@ -125,6 +124,7 @@ func TestTC100EveryPageRendersItsDeclaredItems(t *testing.T) {
 	deviceReadings := &kosdevicemanager.Readings{Dynamic: cluster.Dynamic}
 	updaterReadings := &kosupdater.Readings{Dynamic: cluster.Dynamic}
 	settingsReadings := &kossettings.Readings{Dynamic: cluster.Dynamic}
+	artifacts := extension.MemoryArtifacts{}
 	// The diagnostics reader is not supplied here: the panel registers the
 	// product's own reader under its identifier, so the page values come from
 	// the same wiring the production process uses.
@@ -144,8 +144,8 @@ func TestTC100EveryPageRendersItsDeclaredItems(t *testing.T) {
 	updaterReadings.Now = clock
 	settingsReadings.Now = clock
 	settingsReadings.Members = accountRows{store: shell.Accounts.Store}
+	updaterReadings.Artifacts = artifacts
 
-	artifacts := extension.MemoryArtifacts{}
 	cluster.InstallPackageWith(t, "taskmanager", harness.TaskmanagerDeclaration(t), artifacts, shell.Retention())
 	cluster.InstallPackageWith(t, "storage", kosstorage.Declaration(), artifacts, shell.Retention())
 	cluster.InstallPackageWith(t, "network", kosnetwork.Declaration(), artifacts, shell.Retention())
@@ -301,30 +301,42 @@ func assertStorage(t *testing.T, shell *harness.Shell, token string) {
 		kosstorage.ItemUsage:              extension.PageSourceMetric,
 		kosstorage.ItemBackups:            extension.PageSourceObject,
 		kosstorage.ItemMigration:          extension.PageSourceObject,
+		kosstorage.ItemDeletion:           extension.PageSourceObject,
 	})
 	assertEntry(t, page, kosstorage.ItemMigration, kosstorage.ActionMigration)
+	assertEntry(t, page, kosstorage.ItemDeletion, kosstorage.ActionDeleteVolume)
 	if count(t, valueOf(t, page, kosstorage.ItemVolumes), "volumes") != 1 {
 		t.Fatalf("volumes = %v, want the one stored volume", valueOf(t, page, kosstorage.ItemVolumes))
 	}
-	if count(t, valueOf(t, page, kosstorage.ItemDevicesAndPolicies), "devices") != 3 {
-		t.Fatalf("devices = %v, want the three stored facts", valueOf(t, page, kosstorage.ItemDevicesAndPolicies))
+	if count(t, valueOf(t, page, kosstorage.ItemDevicesAndPolicies), "devices") != 2 {
+		t.Fatalf("devices = %v, want the two stored facts", valueOf(t, page, kosstorage.ItemDevicesAndPolicies))
 	}
 	if count(t, valueOf(t, page, kosstorage.ItemBackups), "policies") != 1 {
 		t.Fatalf("backups = %v, want the one policy", valueOf(t, page, kosstorage.ItemBackups))
 	}
 }
 
-// assertNetwork checks C-50's network page.
+// assertNetwork checks NET-C-1's network page over the current product items.
 func assertNetwork(t *testing.T, shell *harness.Shell, token string) {
 	t.Helper()
 	page := readPage(t, shell, token, kosnetwork.PageNetwork)
 	assertItems(t, page, map[string]string{
-		kosnetwork.ItemEndpoints:    extension.PageSourceObject,
-		kosnetwork.ItemLedger:       extension.PageSourceObject,
-		kosnetwork.ItemResolution:   extension.PageSourceProbe,
-		kosnetwork.ItemCertificates: extension.PageSourceComputed,
+		kosnetwork.ItemEndpoints:         extension.PageSourceObject,
+		kosnetwork.ItemCertificates:      extension.PageSourceObject,
+		kosnetwork.ItemCertificateAlerts: extension.PageSourceComputed,
+		kosnetwork.ItemLedger:            extension.PageSourceObject,
+		kosnetwork.ItemResolution:        extension.PageSourceProbe,
+		kosnetwork.ItemProviders:         extension.PageSourceObject,
+		kosnetwork.ItemAcknowledgements:  extension.PageSourceLocal,
 	})
-	assertReadOnly(t, page)
+	if page["readOnly"] == true {
+		t.Fatalf("network page is read-only; the endpoint row must offer its update entry")
+	}
+	assertEntry(t, page, kosnetwork.ItemEndpoints, kosnetwork.ActionUpdateEndpoint)
+	endpoints := valueOf(t, page, kosnetwork.ItemEndpoints)
+	if count(t, endpoints, "endpoints") != 2 {
+		t.Fatalf("endpoints = %v, want the two stored endpoints", endpoints)
+	}
 	ledger := valueOf(t, page, kosnetwork.ItemLedger)
 	projection, ok := ledger["projection"].([]any)
 	if !ok || len(projection) != 2 {
@@ -337,36 +349,42 @@ func assertNetwork(t *testing.T, shell *harness.Shell, token string) {
 	if !resolutionHasAddress(t, resolution, host, "10.0.0.1") {
 		t.Fatalf("resolution = %v, want the probed address of %s", resolution, host)
 	}
-	alerts := valueOf(t, page, kosnetwork.ItemCertificates)
+	alerts := valueOf(t, page, kosnetwork.ItemCertificateAlerts)
 	if !listHas(t, alerts, "alerts", "shop-web") {
 		t.Fatalf("certificate alerts = %v, want the expiring endpoint", alerts)
 	}
+	providers := valueOf(t, page, kosnetwork.ItemProviders)
+	if _, ok := providers["providers"].([]any); !ok {
+		t.Fatalf("providers = %v, want the registered provider list", providers)
+	}
 }
 
-// assertDevices checks C-50's read-only device page.
+// assertDevices checks DEVICE-C-1's read-only device page.
 func assertDevices(t *testing.T, shell *harness.Shell, token string) {
 	t.Helper()
 	page := readPage(t, shell, token, kosdevicemanager.PageDevices)
 	assertItems(t, page, map[string]string{
-		kosdevicemanager.ItemHardware: extension.PageSourceObject,
-		kosdevicemanager.ItemHealth:   extension.PageSourceComputed,
-		kosdevicemanager.ItemMarkers:  extension.PageSourceObject,
+		kosdevicemanager.ItemNodeSummary:   extension.PageSourceObject,
+		kosdevicemanager.ItemDeviceList:    extension.PageSourceObject,
+		kosdevicemanager.ItemLayerAlerts:   extension.PageSourceComputed,
+		kosdevicemanager.ItemFactStaleness: extension.PageSourceComputed,
 	})
 	assertReadOnly(t, page)
-	hardware := valueOf(t, page, kosdevicemanager.ItemHardware)
-	if count(t, hardware, "devices") != 3 {
-		t.Fatalf("hardware = %v, want the three device facts", hardware)
+	summary := valueOf(t, page, kosdevicemanager.ItemNodeSummary)
+	if count(t, summary, "nodes") != 2 {
+		t.Fatalf("node summary = %v, want the two cluster nodes", summary)
 	}
-	health := valueOf(t, page, kosdevicemanager.ItemHealth)
-	if !alertFor(t, health, "ghost", "驱动未就绪") {
-		t.Fatalf("health = %v, want the ghost device's driver layer listed as missing", health)
+	devices := valueOf(t, page, kosdevicemanager.ItemDeviceList)
+	if count(t, devices, "nodes") != 2 {
+		t.Fatalf("device list = %v, want the two cluster nodes", devices)
 	}
-	markers := valueOf(t, page, kosdevicemanager.ItemMarkers)
-	if count(t, markers, "facts") != 3 {
-		t.Fatalf("markers = %v, want one row per device fact", markers)
+	alerts := valueOf(t, page, kosdevicemanager.ItemLayerAlerts)
+	if !deviceEntry(t, alerts, "alerts", "ghost") {
+		t.Fatalf("layer alerts = %v, want the ghost device's missing layers", alerts)
 	}
-	if !markerInflated(t, markers, "ghost") || !markerStale(t, markers, "old") {
-		t.Fatalf("markers = %v, want ghost invalid and old stale", markers)
+	stale := valueOf(t, page, kosdevicemanager.ItemFactStaleness)
+	if !deviceEntry(t, stale, "devices", "old") {
+		t.Fatalf("fact staleness = %v, want the old device", stale)
 	}
 }
 
@@ -400,17 +418,22 @@ func assertComponents(t *testing.T, shell *harness.Shell, token string) {
 	}
 }
 
-// assertUpdates checks C-51's update page.
+// assertUpdates checks C-51's update page over the current product items.
 func assertUpdates(t *testing.T, shell *harness.Shell, token string) {
 	t.Helper()
 	page := readPage(t, shell, token, kosupdater.PageUpdates)
 	assertItems(t, page, map[string]string{
-		kosupdater.ItemVersions:            extension.PageSourceComputed,
-		kosupdater.ItemApplicationUpgrades: extension.PageSourceObject,
-		kosupdater.ItemIrreversible:        extension.PageSourceComputed,
-		kosupdater.ItemCompatibility:       extension.PageSourceComputed,
+		kosupdater.ItemVersions:        extension.PageSourceComputed,
+		kosupdater.ItemPreflight:       extension.PageSourceDatabase,
+		kosupdater.ItemBlockedUpgrades: extension.PageSourceComputed,
+		kosupdater.ItemCompatibility:   extension.PageSourceComputed,
 	})
-	assertReadOnly(t, page)
+	if page["readOnly"] == true {
+		t.Fatalf("update page is read-only; the Owner must have the preflight and upgrade writes")
+	}
+	if len(actionsOf(t, page)) == 0 {
+		t.Fatalf("update page carries no action entry")
+	}
 	versions := valueOf(t, page, kosupdater.ItemVersions)
 	if harness.String(versions, "kos", "storageVersion") != "v1beta1" {
 		t.Fatalf("versions = %v, want the storage version", versions)
@@ -418,18 +441,41 @@ func assertUpdates(t *testing.T, shell *harness.Shell, token string) {
 	if !nodeVersioned(t, versions, readyNode) {
 		t.Fatalf("versions = %v, want the node's kubelet version", versions)
 	}
-	upgrades := valueOf(t, page, kosupdater.ItemApplicationUpgrades)
-	if !listHas(t, upgrades, "applications", application) {
-		t.Fatalf("application upgrades = %v, want %s", upgrades, application)
-	}
-	irreversible := valueOf(t, page, kosupdater.ItemIrreversible)
-	if !listHas(t, irreversible, "warnings", application) {
-		t.Fatalf("irreversible = %v, want %s's refused change", irreversible, application)
+	preflight := valueOf(t, page, kosupdater.ItemPreflight)
+	if preflight == nil {
+		t.Fatalf("preflight item value is missing")
 	}
 	compatibility := valueOf(t, page, kosupdater.ItemCompatibility)
-	if !componentCompatible(t, compatibility, "kos-network") {
-		t.Fatalf("compatibility = %v, want kos-network's framework condition", compatibility)
+	extensions, ok := compatibility["extensions"].([]any)
+	if !ok || len(extensions) == 0 {
+		t.Fatalf("compatibility = %v, want the installed extensions", compatibility)
 	}
+	listed := false
+	for _, entry := range extensions {
+		if row, ok := entry.(map[string]any); ok && harness.String(row, "component") == "kos-network" {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatalf("compatibility = %v, want kos-network listed", compatibility)
+	}
+}
+
+// deviceEntry reports whether one item's list carries a row for the named
+// device.
+func deviceEntry(t *testing.T, value map[string]any, field, device string) bool {
+	t.Helper()
+	raw, ok := value[field].([]any)
+	if !ok {
+		t.Fatalf("value has no %s list: %v", field, value)
+	}
+	for _, entry := range raw {
+		row, ok := entry.(map[string]any)
+		if ok && harness.String(row, "device") == device {
+			return true
+		}
+	}
+	return false
 }
 
 // assertDiagnostics checks C-51's diagnostics page and its export entry.
@@ -579,7 +625,7 @@ func assertItems(t *testing.T, page map[string]any, want map[string]string) {
 		if harness.String(item, "source") != source {
 			t.Errorf("item %q source = %q, want %q", id, harness.String(item, "source"), source)
 		}
-		if harness.String(item, "observedAt") == "" {
+		if source != extension.PageSourceLocal && harness.String(item, "observedAt") == "" {
 			t.Errorf("item %q carries no observation time (C-13)", id)
 		}
 	}
@@ -1287,7 +1333,7 @@ func deviceOf(name, node string, observedAt time.Time) map[string]any {
 		"apiVersion": v1beta1.GroupVersion.String(),
 		"kind":       "NodeDevice",
 		"metadata": map[string]any{
-			"name":   name,
+			"name":   node,
 			"labels": map[string]any{"managed-by": "discovery"},
 		},
 		"spec": map[string]any{
@@ -1295,7 +1341,7 @@ func deviceOf(name, node string, observedAt time.Time) map[string]any {
 			"collector":  name,
 			"observedAt": observedAt.UTC().Format(time.RFC3339),
 			"devices": []any{map[string]any{
-				"name": "gpu0", "serial": "S-" + name, "model": "Acceptance", "kind": "gpu",
+				"name": name, "serial": "S-" + name, "model": "Acceptance", "kind": "gpu",
 				"present": true, "recognized": true,
 				"driverReady": node == name,
 				"published":   node == name,

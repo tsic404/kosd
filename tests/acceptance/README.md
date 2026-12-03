@@ -68,25 +68,11 @@
 | `TC-54/` | `KOSD-TC-54/` | `kosd/03-acceptance.md` | KOSD-TC-54 阶段推进与 Pending |
 | `TC-55/` | `KOSD-TC-55/` | `kosd/03-acceptance.md` | KOSD-TC-55 重试预算与 Failed 终止 |
 | `TC-56/` | `KOSD-TC-56/` | `kosd/03-acceptance.md` | KOSD-TC-56 卸载卡死与 orphan |
-| `TC-62/` | `SETTINGS-TC-62/` | `kos-settings/03-acceptance.md` | SETTINGS-TC-62 集群与节点设置的项与入口 |
 | `TC-63/` | `KOSD-TC-63/` | `kosd/03-acceptance.md` | KOSD-TC-63 设置写者唯一 |
-| `TC-64/` | `STORAGE-TC-64/` | `kos-storage/03-acceptance.md` | STORAGE-TC-64 purge 令牌 |
-| `TC-65/` | `STORAGE-TC-65/` | `kos-storage/03-acceptance.md` | STORAGE-TC-65 删除应用保留数据 |
-| `TC-66/` | `STORAGE-TC-66/` | `kos-storage/03-acceptance.md` | STORAGE-TC-66 成功迁移 |
-| `TC-67/` | `STORAGE-TC-67/` | `kos-storage/03-acceptance.md` | STORAGE-TC-67 阶段失败回滚 |
-| `TC-68/` | `STORAGE-TC-68/` | `kos-storage/03-acceptance.md` | STORAGE-TC-68 清理不删除源卷 |
 | `TC-69/` | `BACKUP-TC-69/` | `kos-backup/03-acceptance.md` | BACKUP-TC-69 恢复到新实例 |
 | `TC-70/` | `BACKUP-TC-70/` | `kos-backup/03-acceptance.md` | BACKUP-TC-70 失败域检查 |
 | `TC-71/` | `BACKUP-TC-71/` | `kos-backup/03-acceptance.md` | BACKUP-TC-71 演练失败 |
 | `TC-72/` | `KOSD-TC-72/` | `kosd/03-acceptance.md` | KOSD-TC-72 数据库恢复 |
-| `TC-73/` | `NET-TC-73/` | `kos-network/03-acceptance.md` | NET-TC-73 键互斥与释放 |
-| `TC-74/` | `NET-TC-74/` | `kos-network/03-acceptance.md` | NET-TC-74 目标应用不可变 |
-| `TC-75/` | `NET-TC-75/` | `kos-network/03-acceptance.md` | NET-TC-75 绕过接口的重复 |
-| `TC-76/` | `NET-TC-76/` | `kos-network/03-acceptance.md` | NET-TC-76 路径入口的正反路径 |
-| `TC-77/` | `NET-TC-77/` | `kos-network/03-acceptance.md` | NET-TC-77 L4 端口分配 |
-| `TC-78/` | `NET-TC-78/` | `kos-network/03-acceptance.md` | NET-TC-78 多播入口 |
-| `TC-79/` | `NET-TC-79/` | `kos-network/03-acceptance.md` | NET-TC-79 删除被依赖组件 |
-| `TC-80/` | `NET-TC-80/` | `kos-network/03-acceptance.md` | NET-TC-80 证书状态与告警 |
 | `TC-81/` | `NODE-TC-81/` | `kos-node/03-acceptance.md` | NODE-TC-81 越界写入；可执行目录已迁出至 `tsic404/kos-node` |
 | `TC-82/` | `NODE-TC-82/` | `kos-node/03-acceptance.md` | NODE-TC-82 陈旧与回收；可执行目录已迁出至 `tsic404/kos-node` |
 | `TC-83/` | `NODE-TC-83/` | `kos-node/03-acceptance.md` | NODE-TC-83 占用状态；可执行目录已迁出至 `tsic404/kos-node` |
@@ -129,8 +115,6 @@
 | `TC-132/` | `KOSD-TC-132/` | `kosd/03-acceptance.md` | KOSD-TC-132 删除确认的形态与拒绝后果 |
 | `TC-133/` | `KOSD-TC-133/` | `kosd/03-acceptance.md` | KOSD-TC-133 集群级需求与节点级能力 |
 | `TC-134/` | `KOSD-TC-134/` | `kosd/03-acceptance.md` | KOSD-TC-134 作用域取值与越界登记 |
-| `TC-135/` | `SETTINGS-TC-135/` | `kos-settings/03-acceptance.md` | SETTINGS-TC-135 资源占用的四种状态 |
-| `TC-136/` | `SETTINGS-TC-136/` | `kos-settings/03-acceptance.md` | SETTINGS-TC-136 维护窗口策略项的读写 |
 | `TC-137/` | `SETTINGS-TC-137/` | `kos-settings/03-acceptance.md` | SETTINGS-TC-137 维护发起的窗口边界 |
 
 `TC-59`、`TC-60` 与 `TC-61` 随桌面条目类和窗口管理器迁入实现仓 `tsic404/kos-dashboard` 的
@@ -140,3 +124,17 @@
 `TC-9`、`TC-10`、`TC-57` 与 `TC-58` 随应用中心产品面迁入实现仓 `tsic404/kos-appstore` 的
 `tests/acceptance/APPSTORE-TC-9/`、`-TC-10/`、`-TC-57/` 与 `-TC-58/`；kosd 只保留目录来源
 契约与同步，不再保留这四个目录。
+
+`TC-62`、`TC-64` 至 `TC-68`、`TC-73` 至 `TC-80` 与 `TC-135`、`TC-136` 随网络、存储与设置产品面
+迁入 `tsic404/kos-network`、`tsic404/kos-storage` 与 `tsic404/kos-settings` 的
+`tests/acceptance/`；本仓不再保留这些目录。
+
+`UPDATER-TC-50` 至 `UPDATER-TC-53` 与 `SETTINGS-TC-137` 仍留在本仓：前者只测内核
+`pkg/app` 的升级回滚与外部改动暂停，后者只测 `pkg/maintenance` 维护窗口边界；两个产品仓尚
+无同编号用例承接，删除会丢 `UPDATER-AC-25`、`UPDATER-AC-26` 与 `SETTINGS-AC-65` 的唯一执行
+覆盖。
+
+`fixtures/storage/` 是 KOSD-TC-100 与 KOSD-TC-103 的存储页最小测试替身。`tsic404/kos-storage`
+当前钉在旧 kosd `pkg/extension/manifest` API 上，升级 kos-sdk 依赖前无法被本仓引用；其余页面
+直接引用 `tsic404/kos-network`、`kos-settings`、`kos-updater` 与 `kos-devicemanager` 的包。
+夹具只在验收用例中编译，不进入控制面制品。
