@@ -142,6 +142,12 @@ type ComponentResult struct {
 type Assessment struct {
 	Components []ComponentResult
 	Registry   *Registry
+	// DeclaredObjectClasses are the classes of every component whose package
+	// loaded, including disabled, terminating and dependency-blocked ones.
+	// Their objects are still stored, so the control plane needs read access
+	// for cleanup and retention even while no class is served (KOSD-C-19,
+	// KOSD-C-29).
+	DeclaredObjectClasses []ObjectClass
 }
 
 // Evaluate applies the extension rules to the install requests against the
@@ -263,6 +269,10 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 			isTerminating: request.IsTerminating,
 		})
 	}
+	declared := make([]ObjectClass, 0, len(candidates))
+	for _, component := range candidates {
+		declared = append(declared, component.loaded.Contributions.ObjectClasses...)
+	}
 
 	// A disable request takes effect only when no component that still runs
 	// depends on the component (C-28). Coverage comes from the components that
@@ -349,7 +359,7 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 	for _, name := range order {
 		results = append(results, *outcomes[name])
 	}
-	return Assessment{Components: results, Registry: registry}
+	return Assessment{Components: results, Registry: registry, DeclaredObjectClasses: declared}
 }
 
 // resolveDisables decides which disable requests take effect. A request is
