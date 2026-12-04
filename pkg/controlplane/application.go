@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -346,17 +347,26 @@ func (s *Server) sensitiveKeys(ctx context.Context, definitionRef string) (keys 
 	return keys, true, nil
 }
 
-// maskSensitive replaces the config values the definition marks sensitive with a
-// mask before they reach a browser: the read path never returns them (C-31,
-// C-32). A definition that cannot be read fails the projection rather than
-// serving an unmasked value; a definition that no longer exists leaves the
-// sensitive keys unknown, so every value is masked.
+// sensitiveMask is what every sensitive config value becomes before an
+// application leaves the API (C-31, KOSD-C-14).
+const sensitiveMask = "***"
+
+// applicationConfigPaths are the places an application keeps a config object
+// that is read back: the submitted spec and the baseline the last round
+// applied (C-31, C-34).
+var applicationConfigPaths = [][]string{{"spec", "config"}, {"status", "applied", "config"}}
+
+// maskSensitive replaces every copy of a sensitive config value with a mask
+// before an application read reaches a browser: the read path never returns
+// them (C-31, KOSD-C-14). The spec is not the only carrier: the applied
+// baseline keeps the resolved config and the manifests rendered from it, and
+// the preflight report keeps the values it compared, so masking only
+// spec.config would hand the value back through any of them. A definition that
+// cannot be read fails the projection rather than serving an unmasked value; a
+// definition that no longer exists leaves the sensitive keys unknown, so every
+// value is masked.
 func (s *Server) maskSensitive(ctx context.Context, kind string, object map[string]any) (map[string]any, *Error) {
 	if kind != "Application" || object == nil {
-		return object, nil
-	}
-	config, found, err := unstructured.NestedMap(object, "spec", "config")
-	if err != nil || !found || len(config) == 0 {
 		return object, nil
 	}
 	keys, known, failure := s.sensitiveKeys(ctx, nestedText(object, "spec", "definitionRef"))
@@ -366,29 +376,203 @@ func (s *Server) maskSensitive(ctx context.Context, kind string, object map[stri
 	if known && len(keys) == 0 {
 		return object, nil
 	}
-	masked := maps.Clone(config)
-	changed := false
-	if !known {
-		for key := range masked {
-			masked[key] = "***"
-			changed = true
-		}
-	} else {
-		for key := range keys {
-			if _, present := masked[key]; present {
-				masked[key] = "***"
-				changed = true
-			}
-		}
+	values := sensitiveValues(object, keys, known)
+	view, changed := maskConfigMaps(object, keys, known)
+	if masked, didMask := maskConfigChanges(view, keys, known); didMask {
+		view, changed = masked, true
+	}
+	if redacted, didRedact := redactValues(view, values); didRedact {
+		view, changed = redacted, true
 	}
 	if !changed {
 		return object, nil
 	}
-	view := maps.Clone(object)
-	spec, _ := object["spec"].(map[string]any)
-	view["spec"] = maps.Clone(spec)
-	view["spec"].(map[string]any)["config"] = masked
 	return view, nil
+}
+
+// maskConfigMaps replaces the marked values of every config object an
+// application carries, copying only the path it changes.
+func maskConfigMaps(object map[string]any, keys map[string]bool, known bool) (map[string]any, bool) {
+	view := object
+	changed := false
+	for _, path := range applicationConfigPaths {
+		masked, didMask := maskConfigAt(view, path, keys, known)
+		if !didMask {
+			continue
+		}
+		view = masked
+		changed = true
+	}
+	if !changed {
+		return object, false
+	}
+	return view, true
+}
+
+// maskConfigChanges masks both sides of every sensitive config change the
+// preflight report keeps; the change names its field, so the mask can follow
+// that name (C-31, KOSD-C-14).
+func maskConfigChanges(object map[string]any, keys map[string]bool, known bool) (map[string]any, bool) {
+	status, ok := object["status"].(map[string]any)
+	if !ok {
+		return object, false
+	}
+	upgrade, ok := status["upgrade"].(map[string]any)
+	if !ok {
+		return object, false
+	}
+	changes, ok := upgrade["configChanges"].([]any)
+	if !ok || len(changes) == 0 {
+		return object, false
+	}
+	var masked []any
+	for index, entry := range changes {
+		change, isChange := entry.(map[string]any)
+		if !isChange {
+			continue
+		}
+		field, _ := change["field"].(string)
+		if known && !keys[field] {
+			continue
+		}
+		copied := maps.Clone(change)
+		didMask := false
+		for _, side := range []string{"from", "to"} {
+			if _, present := copied[side]; !present {
+				continue
+			}
+			copied[side] = sensitiveMask
+			didMask = true
+		}
+		if !didMask {
+			continue
+		}
+		if masked == nil {
+			masked = slices.Clone(changes)
+		}
+		masked[index] = copied
+	}
+	if masked == nil {
+		return object, false
+	}
+	statusCopy := maps.Clone(status)
+	upgradeCopy := maps.Clone(upgrade)
+	upgradeCopy["configChanges"] = masked
+	statusCopy["upgrade"] = upgradeCopy
+	view := maps.Clone(object)
+	view["status"] = statusCopy
+	return view, true
+}
+
+// maskConfigAt masks one config object and copies the maps leading to it, so
+// the observed object keeps its values.
+func maskConfigAt(object map[string]any, path []string, keys map[string]bool, known bool) (map[string]any, bool) {
+	config, found, err := unstructured.NestedMap(object, path...)
+	if err != nil || !found || len(config) == 0 {
+		return object, false
+	}
+	masked := maps.Clone(config)
+	changed := false
+	for key := range masked {
+		if known && !keys[key] {
+			continue
+		}
+		masked[key] = sensitiveMask
+		changed = true
+	}
+	if !changed {
+		return object, false
+	}
+	view := maps.Clone(object)
+	parent := view
+	for _, field := range path[:len(path)-1] {
+		child, _ := parent[field].(map[string]any)
+		copied := maps.Clone(child)
+		parent[field] = copied
+		parent = copied
+	}
+	parent[path[len(path)-1]] = masked
+	return view, true
+}
+
+// sensitiveValues lists the stored sensitive values, so the mask can follow
+// them into the status text and manifests that repeat them (KOSD-C-14).
+func sensitiveValues(object map[string]any, keys map[string]bool, known bool) []string {
+	var values []string
+	for _, path := range applicationConfigPaths {
+		config, found, err := unstructured.NestedMap(object, path...)
+		if err != nil || !found {
+			continue
+		}
+		for key, raw := range config {
+			if known && !keys[key] {
+				continue
+			}
+			value, ok := raw.(string)
+			if !ok || value == "" || value == sensitiveMask || slices.Contains(values, value) {
+				continue
+			}
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+// redactValues replaces every occurrence of the stored sensitive values in one
+// object, copying only the nodes it changes. The value, not the field, is the
+// target: a render or a diff may embed it in a string of their own shape
+// (KOSD-C-14).
+func redactValues(object map[string]any, values []string) (map[string]any, bool) {
+	if len(values) == 0 {
+		return object, false
+	}
+	redacted, changed := redactAny(object, values)
+	if !changed {
+		return object, false
+	}
+	view, _ := redacted.(map[string]any)
+	return view, true
+}
+
+// redactAny is redactValues for one value of any shape.
+func redactAny(value any, values []string) (any, bool) {
+	switch typed := value.(type) {
+	case string:
+		redacted := typed
+		for _, stored := range values {
+			redacted = strings.ReplaceAll(redacted, stored, sensitiveMask)
+		}
+		return redacted, redacted != typed
+	case map[string]any:
+		changed := false
+		for key, item := range typed {
+			redacted, itemChanged := redactAny(item, values)
+			if !itemChanged {
+				continue
+			}
+			if !changed {
+				typed = maps.Clone(typed)
+				changed = true
+			}
+			typed[key] = redacted
+		}
+		return typed, changed
+	case []any:
+		changed := false
+		for index, item := range typed {
+			redacted, itemChanged := redactAny(item, values)
+			if !itemChanged {
+				continue
+			}
+			if !changed {
+				typed = slices.Clone(typed)
+				changed = true
+			}
+			typed[index] = redacted
+		}
+		return typed, changed
+	}
+	return value, false
 }
 
 // maskChanges replaces the sensitive config sides of an application diff with a
@@ -411,10 +595,10 @@ func (s *Server) maskChanges(ctx context.Context, object desiredObject, differen
 			continue
 		}
 		if masked[index].From != nil {
-			masked[index].From = "***"
+			masked[index].From = sensitiveMask
 		}
 		if masked[index].To != nil {
-			masked[index].To = "***"
+			masked[index].To = sensitiveMask
 		}
 	}
 	return masked, nil

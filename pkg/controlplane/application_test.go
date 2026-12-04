@@ -294,6 +294,120 @@ func TestGetMasksTheWholeConfigWhenTheDefinitionIsGone(t *testing.T) {
 	}
 }
 
+// appliedApplication is one stored application whose applied baseline, preflight
+// report and render repeat the sensitive value the spec keeps.
+func appliedApplication() map[string]any {
+	object := storedApplication()
+	object["status"] = map[string]any{
+		"applied": map[string]any{
+			"config": map[string]any{"password": "hunter2", "user": "app"},
+			"render": []any{map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"data":       map[string]any{"password": "hunter2", "user": "app"},
+			}},
+		},
+		"upgrade": map[string]any{
+			"configChanges": []any{
+				map[string]any{"field": "password", "from": `"hunter2"`, "to": `"newpass"`},
+				map[string]any{"field": "user", "from": `"app"`, "to": `"app2"`},
+			},
+		},
+	}
+	return object
+}
+
+// appliedRequestServer serves one stored application that carries an applied
+// baseline, so a case exercises the exit a client actually hits.
+func appliedRequestServer(t *testing.T, definition *unstructured.Unstructured) *Server {
+	t.Helper()
+	server, err := New(Config{
+		Dynamic: &writeRecorder{current: definition},
+		Source:  &fakeSource{objects: []ObservedObject{observe(appliedApplication())}},
+	})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	return server
+}
+
+// getApplication reads the stored application through the API exit.
+func getApplication(t *testing.T, server *Server) (map[string]any, string) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/resources/Application/one?namespace=default", nil)
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body %s", recorder.Code, http.StatusOK, recorder.Body)
+	}
+	read := map[string]any{}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &read); err != nil {
+		t.Fatalf("decode the projection: %v", err)
+	}
+	return read, recorder.Body.String()
+}
+
+// TestGetMasksTheAppliedBaseline covers KOSD-C-14 on the read path: the applied
+// baseline keeps the resolved config and the manifests rendered from it, and
+// the preflight report keeps the compared values, so none of them may answer a
+// browser with the stored value.
+func TestGetMasksTheAppliedBaseline(t *testing.T) {
+	read, body := getApplication(t, appliedRequestServer(t, sensitiveDefinition()))
+	for _, path := range [][]string{{"object", "spec", "config"}, {"object", "status", "applied", "config"}} {
+		if got := nestedText(read, append(path, "password")...); got != "***" {
+			t.Fatalf("%v.password = %q, want the mask", path, got)
+		}
+		if got := nestedText(read, append(path, "user")...); got != "app" {
+			t.Fatalf("%v.user = %q, want it readable", path, got)
+		}
+	}
+	render, found, _ := unstructured.NestedSlice(read, "object", "status", "applied", "render")
+	if !found || len(render) != 1 {
+		t.Fatalf("render = %v, want the manifest the baseline kept", render)
+	}
+	manifest, _ := render[0].(map[string]any)
+	if got := nestedText(manifest, "data", "password"); got != "***" {
+		t.Fatalf("rendered data.password = %q, want the mask", got)
+	}
+	changes, found, _ := unstructured.NestedSlice(read, "object", "status", "upgrade", "configChanges")
+	if !found || len(changes) != 2 {
+		t.Fatalf("configChanges = %v, want the preflight diff", changes)
+	}
+	for _, entry := range changes {
+		change, _ := entry.(map[string]any)
+		switch change["field"] {
+		case "password":
+			if change["from"] != "***" || change["to"] != "***" {
+				t.Fatalf("sensitive change = %v, want the mask on both sides", change)
+			}
+		case "user":
+			if change["from"] != `"app"` || change["to"] != `"app2"` {
+				t.Fatalf("ordinary change = %v, want the compared values", change)
+			}
+		}
+	}
+	if strings.Contains(body, "hunter2") {
+		t.Fatalf("the read carries the stored sensitive value: %s", body)
+	}
+}
+
+// TestGetMasksEveryAppliedValueWhenTheDefinitionIsGone covers the same exit
+// when the definition no longer resolves: the marked keys are unknown, so the
+// spec and the applied baseline are both masked whole.
+func TestGetMasksEveryAppliedValueWhenTheDefinitionIsGone(t *testing.T) {
+	read, body := getApplication(t, appliedRequestServer(t, nil))
+	for _, path := range [][]string{{"object", "spec", "config"}, {"object", "status", "applied", "config"}} {
+		for _, key := range []string{"password", "user"} {
+			if got := nestedText(read, append(path, key)...); got != "***" {
+				t.Fatalf("%v.%s = %q, want the mask while the definition is missing", path, key, got)
+			}
+		}
+	}
+	if strings.Contains(body, "hunter2") || strings.Contains(body, `"user":"app"`) {
+		t.Fatalf("the read carries a stored config value: %s", body)
+	}
+}
+
 // TestPlanMasksEveryConfigDiffWhenTheDefinitionIsGone covers the plan side of
 // the same hole: without a definition every config value in the diff is masked.
 func TestPlanMasksEveryConfigDiffWhenTheDefinitionIsGone(t *testing.T) {
