@@ -29,13 +29,27 @@ const ManagedByValue = "kosd"
 const AbandonmentLabel = "kos.tsic.top/abandonment"
 
 // ActionRecordLabel and ActionRecordPrefix identify the one-shot action records
-// the control plane creates and the application reconciler consumes (C-04,
-// C-33). The allocation uses them to scope the reconciler's KOS-namespace
-// deletions to those records.
+// the control plane creates and the reconcilers consume (C-04, C-33, C-102).
+// The allocation uses them to scope the reconcilers' KOS-namespace deletions to
+// those records.
 const (
 	ActionRecordLabel  = "kos.tsic.top/action"
 	ActionRecordPrefix = "kos-action-"
+	// ActionOwnerLabel binds a record to the object UID that owns it, so one
+	// object never consumes another's action.
+	ActionOwnerLabel = "kos.tsic.top/action-owner"
+	// ComponentReleaseAction names the one-shot release of a deleting system
+	// component whose declaration cannot be read (C-102).
+	ComponentReleaseAction = "release"
+	// ComponentReleaseDataKey is the release record field naming the component.
+	ComponentReleaseDataKey = "component"
 )
+
+// ComponentReleaseRecord is the record name of one component's release action;
+// the UID in the name makes a repeated submission the same record (C-12, C-102).
+func ComponentReleaseRecord(uid types.UID) string {
+	return ActionRecordPrefix + string(uid) + "-" + ComponentReleaseAction
+}
 
 // nativeResources names the native kinds the allocation tables talk about. Any
 // other native kind must come from discovery rather than a guess.

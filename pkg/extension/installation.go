@@ -155,6 +155,16 @@ func Evaluate(requests []Request) Assessment {
 // deletion, the dependency fixpoint and class by class loading (C-16, C-17,
 // C-18, C-28). It touches no cluster.
 func EvaluateWith(requests []Request, frameworks []string) Assessment {
+	return EvaluateHeld(requests, frameworks, nil)
+}
+
+// EvaluateHeld evaluates the install requests with the registered contribution
+// inventory of components the gate still holds without a readable declaration
+// (C-102). A held component keeps serving the classes, pages, settings,
+// capabilities and controllers its last readable declaration registered; only
+// its own package is unavailable. A nil or empty inventory evaluates every
+// component from its package.
+func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loaded) Assessment {
 	ordered := append([]Request(nil), requests...)
 	sort.SliceStable(ordered, func(left, right int) bool {
 		if !ordered[left].Created.Equal(ordered[right].Created) {
@@ -177,6 +187,25 @@ func EvaluateWith(requests []Request, frameworks []string) Assessment {
 			result.Health = v1beta1.HealthStateHealthy
 			result.Reason = ReasonAdopted
 			result.Message = "已接管组件不安装包，也不贡献对象类、页面或控制器"
+			continue
+		}
+		if loaded, heldDeclaration := held[request.Name]; heldDeclaration {
+			// The package is unreadable, but the kernel registered these
+			// contributions while the declaration was readable. They stay in
+			// service until the release withdraws them (C-102).
+			result.Identifier = loaded.Identifier
+			result.Version = loaded.Version
+			result.FrameworkVersion = loaded.FrameworkVersion
+			if owner, taken := identifiers[loaded.Identifier]; taken {
+				unavailable(result, ReasonDuplicateIdentifier, "标识 "+loaded.Identifier+" 已由组件 "+owner+" 安装")
+				continue
+			}
+			identifiers[loaded.Identifier] = request.Name
+			candidates = append(candidates, candidate{
+				name: request.Name, uid: request.UID, loaded: loaded,
+				isDisabled: request.IsDisabled, wasDisabled: request.WasDisabled,
+				isTerminating: true,
+			})
 			continue
 		}
 		if request.FetchError != nil {

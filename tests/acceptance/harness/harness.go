@@ -153,6 +153,10 @@ func start(t *testing.T, audited, bare bool) *Cluster {
 		AuditLogPath:  auditLogPath,
 	}
 	cluster.Plurals = cluster.discoverPlurals(t)
+	// The KOS namespace holds the install's action records, contribution
+	// inventories and residual manifests; a real cluster gets it from the
+	// installer, so every acceptance cluster starts with it.
+	cluster.EnsureNamespace(t, api.SystemNamespace)
 	return cluster
 }
 

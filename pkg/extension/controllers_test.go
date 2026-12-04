@@ -218,3 +218,28 @@ func TestControllerSetRefusesTwoControllersForOneClass(t *testing.T) {
 		t.Fatal("a second controller for one class was registered")
 	}
 }
+
+// TestRetireStopsControllersOfComponentsThatLeft checks C-102's withdrawal: a
+// component that is no longer in the install set stops reconciling, and a
+// later pass that has it again resumes its controllers.
+func TestRetireStopsControllersOfComponentsThatLeft(t *testing.T) {
+	set := NewControllerSet(1)
+	key := controllerKey{component: "demo", controller: "widgets"}
+	reconciler := functionReconciler(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+		return reconcile.Result{}, nil
+	})
+	if err := set.Register("demo", Controller{
+		ID: "widgets", Manages: []GroupKind{{Group: "a.example.test", Kind: "Widget"}},
+	}, reconciler); err != nil {
+		t.Fatalf("register controller: %v", err)
+	}
+	set.SetEnabled("demo", true)
+	set.Retire(map[string]bool{"other": true})
+	if set.isEnabled(key) {
+		t.Fatal("a component that left the install set still reconciles")
+	}
+	set.SetEnabled("demo", true)
+	if !set.isEnabled(key) {
+		t.Fatal("a reinstall did not resume the controller")
+	}
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/endpoint"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/state"
@@ -44,6 +45,8 @@ const (
 // reads the dependency edges from every live component's declaration, from the
 // applications and Providers that require its capabilities, from extension
 // objects that reference its classes, and from the endpoints that reference it.
+// A declaration that cannot be read holds its own uninstall until the user
+// submits the one-shot release of C-102.
 type Gate struct {
 	// Dynamic reads the components and the objects that depend on them.
 	Dynamic dynamic.Interface
@@ -57,6 +60,21 @@ type Gate struct {
 	// without it fails the round, because the dependents and the retention
 	// cannot be judged.
 	Artifacts ArtifactSource
+	// References orders a release against the pending and stored references of
+	// the component (C-101, C-102). A nil value settles nothing and runs the
+	// release once the dependency scan is clear.
+	References ReferenceRelease
+}
+
+// ReferenceRelease settles the pending writes of one component and runs its
+// release under the same gate (C-101). A component release has no partial
+// answer: the returned referrers still block it.
+type ReferenceRelease interface {
+	// Referrers lists the stored references that name the target.
+	Referrers(ctx context.Context, target write.Ref) ([]v1beta1.ObjectRef, error)
+	// Release settles the pending writes, then runs release when no referrer
+	// remains, and reports the referrers that still block it.
+	Release(ctx context.Context, target write.Ref, stored func(context.Context) ([]v1beta1.ObjectRef, error), release func() error) ([]v1beta1.ObjectRef, error)
 }
 
 // Blocked is one component a hold kept from being removed. A dependent-driven
@@ -68,43 +86,63 @@ type Blocked struct {
 	// Dependents are the objects that reference it, ordered. The list is empty
 	// when the hold comes from an unreadable declaration.
 	Dependents []write.Ref
+	// Held is the registered contribution inventory that keeps an unreadable
+	// component in service while the gate holds it (C-102). It is nil when the
+	// component's declaration is readable or no inventory was recorded.
+	Held *Loaded
+}
+
+// Release is one component whose one-shot release cleared the dependency and
+// reference checks of C-101 and C-102. Its contributions leave the served set
+// before the abandonment manifest is written and the finalizer is released.
+type Release struct {
+	// Name is the component's object name.
+	Name string
+	// Component is the deleting object the release settles.
+	Component *unstructured.Unstructured
+	// Held is the registered inventory that must leave the served set only
+	// inside the reference gate's lock (C-102).
+	Held *Loaded
+	// Cause is the unreadable declaration the release answers.
+	Cause error
 }
 
 // Reconcile keeps the gate on every managed component, blocks the deletion of a
 // component that still has dependents and releases one that has none. It
 // returns the components it held open.
-func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, error) {
+func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, []Release, error) {
 	if g.Dynamic == nil || g.Status == nil {
-		return nil, errors.New("component gate needs a dynamic client and a status writer")
+		return nil, nil, errors.New("component gate needs a dynamic client and a status writer")
 	}
 	components, err := g.list(ctx, "SystemComponent")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	endpoints, err := g.list(ctx, "Endpoint")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	declarationSet, err := g.declarations(ctx, components)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dependents := dependentsOf(endpoints)
 	blocked := make([]Blocked, 0, len(components))
+	releases := make([]Release, 0)
 	for _, component := range components {
 		attribution, err := markers.AttributionOf(component.GetLabels())
 		if err != nil {
-			return nil, fmt.Errorf("component %s: %w", component.GetName(), err)
+			return nil, nil, fmt.Errorf("component %s: %w", component.GetName(), err)
 		}
 		if attribution == markers.AttributionUnmanaged {
 			continue
 		}
 		if component.GetDeletionTimestamp() == nil {
 			if err := g.keepFinalizer(ctx, component); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if err := g.clearBlocked(ctx, component); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
@@ -116,33 +154,273 @@ func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, error) {
 			continue
 		}
 		if cause, broken := declarationSet.unreadable[component.GetName()]; broken {
-			// A structurally broken declaration is permanent until the package
-			// changes. It holds only this uninstall and is reported like any
-			// other blocked hold, so the install pass keeps the component live,
-			// its phase Terminating and its preference domains intact.
-			if err := g.blockUnreadable(ctx, component, cause); err != nil {
-				return nil, err
+			// The edges an unreadable declaration can no longer answer are read
+			// from the inventory its last readable declaration registered, so a
+			// known dependent still blocks the release (C-102). The same
+			// inventory keeps the component's contributions in service while the
+			// gate holds it.
+			registered, hasInventory, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+			if err != nil {
+				return nil, nil, err
 			}
-			blocked = append(blocked, Blocked{Name: component.GetName()})
+			var held *Loaded
+			if hasInventory {
+				loaded := registered.Loaded()
+				held = &loaded
+			}
+			refs, err := g.unreadableDependents(ctx, component.GetName(), declarationSet.readable, registered, hasInventory)
+			if err != nil {
+				return nil, nil, err
+			}
+			refs = orderedRefs(append(dependents[component.GetName()], refs...))
+			if len(refs) > 0 {
+				if err := g.blockDeletion(ctx, component, refs); err != nil {
+					return nil, nil, err
+				}
+				blocked = append(blocked, Blocked{Name: component.GetName(), Dependents: refs, Held: held})
+				continue
+			}
+			requested, err := g.releaseRequested(ctx, component)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !requested {
+				// Without the action the structural hold stays, however long
+				// the component has been deleting (C-102).
+				if err := g.blockUnreadable(ctx, component, cause); err != nil {
+					return nil, nil, err
+				}
+				blocked = append(blocked, Blocked{Name: component.GetName(), Held: held})
+				continue
+			}
+			if !hasInventory {
+				// The release needs the registered facts it can no longer read
+				// from the package; without them it stays closed (C-102).
+				if err := g.blockUnreadable(ctx, component, cause); err != nil {
+					return nil, nil, err
+				}
+				blocked = append(blocked, Blocked{Name: component.GetName()})
+				continue
+			}
+			// One release per pass keeps the withdrawal's projection exact: the
+			// other ready components stay held with their registered inventory.
+			if len(releases) > 0 {
+				if err := g.blockUnreadable(ctx, component, cause); err != nil {
+					return nil, nil, err
+				}
+				blocked = append(blocked, Blocked{Name: component.GetName(), Held: held})
+				continue
+			}
+			releases = append(releases, Release{Name: component.GetName(), Component: component, Held: held, Cause: cause})
 			continue
 		}
 		refs, err := g.componentDependents(ctx, component.GetName(), declarationSet.readable)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		refs = orderedRefs(append(dependents[component.GetName()], refs...))
 		if len(refs) > 0 {
 			if err := g.blockDeletion(ctx, component, refs); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			blocked = append(blocked, Blocked{Name: component.GetName(), Dependents: refs})
 			continue
 		}
 		if err := g.uninstall(ctx, component, declarationSet.readable[component.GetName()]); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return blocked, nil
+	return blocked, releases, nil
+}
+
+// unreadableDependents returns the edges that still keep one unreadable
+// component installed. The target's identifier, classes and capabilities come
+// from the inventory its last readable declaration registered: without it the
+// edges a dependent names cannot be matched, and the release would run while a
+// known dependent still relies on the component (C-102).
+func (g *Gate) unreadableDependents(ctx context.Context, name string, declarations map[string]Loaded, registered Registered, found bool) ([]write.Ref, error) {
+	if !found {
+		return nil, nil
+	}
+	merged := make(map[string]Loaded, len(declarations)+1)
+	for other, declaration := range declarations {
+		merged[other] = declaration
+	}
+	merged[name] = registered.Loaded()
+	return g.componentDependents(ctx, name, merged)
+}
+
+// releaseRequested reports whether the one-shot release record exists for the
+// component. The record is the only form the action takes: it never writes the
+// component spec (C-102).
+func (g *Gate) releaseRequested(ctx context.Context, component *unstructured.Unstructured) (bool, error) {
+	record, err := g.releaseRecord(ctx, component)
+	if err != nil {
+		return false, err
+	}
+	return record != nil, nil
+}
+
+// releaseRecord reads one component's release record. A record that does not
+// carry this component's UID and action is not the user's release.
+func (g *Gate) releaseRecord(ctx context.Context, component *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	if g.Dynamic == nil {
+		return nil, nil
+	}
+	resource := g.Dynamic.Resource(configMapResource).Namespace(api.SystemNamespace)
+	record, err := resource.Get(ctx, write.ComponentReleaseRecord(component.GetUID()), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read release record of %s: %w", component.GetName(), err)
+	}
+	labels := record.GetLabels()
+	if labels[write.ActionRecordLabel] != write.ComponentReleaseAction || labels[write.ActionOwnerLabel] != string(component.GetUID()) {
+		return nil, nil
+	}
+	return record, nil
+}
+
+// CommitRelease runs withdraw under the reference gate's per-target lock,
+// immediately after the gate re-reads the pending and stored references. A
+// referrer that still blocks returns without running withdraw, so no
+// contribution leaves the served set and no finalizer is removed (C-101,
+// C-102). judged is false when the process has no reference gate: the caller
+// keeps the release closed.
+func (g *Gate) CommitRelease(ctx context.Context, component *unstructured.Unstructured, withdraw func() error) (bool, []write.Ref, error) {
+	if g.References == nil {
+		return false, nil, nil
+	}
+	target := write.RefOf(component)
+	stored := func(ctx context.Context) ([]v1beta1.ObjectRef, error) {
+		return g.References.Referrers(ctx, target)
+	}
+	blocking, err := g.References.Release(ctx, target, stored, withdraw)
+	if err != nil {
+		return true, nil, err
+	}
+	refs := make([]write.Ref, 0, len(blocking))
+	for _, ref := range blocking {
+		refs = append(refs, write.Ref{
+			Group: ref.Group, Version: ref.Version, Kind: ref.Kind,
+			Namespace: ref.Namespace, Name: ref.Name,
+		})
+	}
+	return true, orderedRefs(refs), nil
+}
+
+// NoteReleaseBlocked reports why one release could not run: a referrer list, or
+// the unreadable declaration when the reference gate is absent (C-102).
+func (g *Gate) NoteReleaseBlocked(ctx context.Context, component *unstructured.Unstructured, refs []write.Ref, cause error) error {
+	if len(refs) > 0 {
+		return g.blockDeletion(ctx, component, refs)
+	}
+	return g.blockUnreadable(ctx, component, cause)
+}
+
+// FinishRelease withdraws the registered contribution, writes the immutable
+// abandonment manifest and releases the finalizer, in that order. The caller
+// runs it after the install pass removed the component from the served
+// projection and stopped its controllers, so the contract's order holds
+// observably (C-102). The action record is consumed only after the finalizer.
+func (g *Gate) FinishRelease(ctx context.Context, component *unstructured.Unstructured) error {
+	if err := clearRegistration(ctx, g.Dynamic, g.Resources, g.Status, component.GetName(), component.GetUID()); err != nil {
+		return err
+	}
+	registered, found, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+	if err != nil {
+		return err
+	}
+	residuals := make([]Residual, 0)
+	if found {
+		residuals, err = retainedData(ctx, g.Dynamic, registered.Contributions.ObjectClasses)
+		if err != nil {
+			return err
+		}
+	}
+	if err := writeResidualManifest(ctx, g.Status, component.GetUID(), residuals); err != nil {
+		return err
+	}
+	if err := g.releaseFinalizer(ctx, component); err != nil {
+		return err
+	}
+	if found {
+		if err := clearRegistered(ctx, g.Dynamic, g.Status, component.GetUID()); err != nil {
+			return err
+		}
+	}
+	if record, err := g.releaseRecord(ctx, component); err != nil {
+		return err
+	} else if record != nil {
+		ref := write.RefOf(record)
+		if err := g.Status.Delete(ctx, write.SubjectInstaller, write.Session{}, ref); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("consume release record of %s: %w", component.GetName(), err)
+		}
+	}
+	return nil
+}
+
+// configMapResource is the native class the action records and the
+// contribution inventory live in (C-04).
+var configMapResource = schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+
+// JudgeRelease answers one control-plane release request (C-102). It reads the
+// live facts rather than a stored condition, so the three refusals are exact:
+// a component that is not deleting, a declaration that is readable, and the
+// dependents that still block the component. Accepted means the action record
+// may be written.
+func (g *Gate) JudgeRelease(ctx context.Context, name string) (controlplane.ComponentReleaseVerdict, error) {
+	components, err := g.list(ctx, "SystemComponent")
+	if err != nil {
+		return controlplane.ComponentReleaseVerdict{}, err
+	}
+	var target *unstructured.Unstructured
+	for _, component := range components {
+		if component.GetName() == name {
+			target = component
+			break
+		}
+	}
+	if target == nil {
+		return controlplane.ComponentReleaseVerdict{Reason: controlplane.ReleaseRefusedNotFound}, nil
+	}
+	if target.GetDeletionTimestamp() == nil {
+		return controlplane.ComponentReleaseVerdict{Reason: controlplane.ReleaseRefusedNotDeleting}, nil
+	}
+	declarationSet, err := g.declarations(ctx, components)
+	if err != nil {
+		return controlplane.ComponentReleaseVerdict{}, err
+	}
+	if _, broken := declarationSet.unreadable[name]; !broken {
+		return controlplane.ComponentReleaseVerdict{Reason: controlplane.ReleaseRefusedReadable}, nil
+	}
+	endpoints, err := g.list(ctx, "Endpoint")
+	if err != nil {
+		return controlplane.ComponentReleaseVerdict{}, err
+	}
+	registered, hasInventory, err := readRegistered(ctx, g.Dynamic, target.GetUID())
+	if err != nil {
+		return controlplane.ComponentReleaseVerdict{}, err
+	}
+	refs, err := g.unreadableDependents(ctx, name, declarationSet.readable, registered, hasInventory)
+	if err != nil {
+		return controlplane.ComponentReleaseVerdict{}, err
+	}
+	refs = orderedRefs(append(dependentsOf(endpoints)[name], refs...))
+	if len(refs) > 0 {
+		dependents := make([]controlplane.ObjectRef, 0, len(refs))
+		for _, ref := range refs {
+			dependents = append(dependents, controlplane.ObjectRef{
+				Group: ref.Group, Kind: ref.Kind,
+				Namespace: ref.Namespace, Name: ref.Name,
+			})
+		}
+		return controlplane.ComponentReleaseVerdict{
+			Reason: controlplane.ReleaseRefusedDependents, Dependents: dependents,
+		}, nil
+	}
+	return controlplane.ComponentReleaseVerdict{Accepted: true}, nil
 }
 
 // declarationSet is what the gate could read from the live components: the
@@ -250,6 +528,11 @@ func (g *Gate) uninstall(ctx context.Context, component *unstructured.Unstructur
 		}
 	}
 	if err := clearRegistration(ctx, g.Dynamic, g.Resources, g.Status, component.GetName(), component.GetUID()); err != nil {
+		return err
+	}
+	// The manifest now carries the facts the inventory kept, so the inventory
+	// goes with the component (C-102).
+	if err := clearRegistered(ctx, g.Dynamic, g.Status, component.GetUID()); err != nil {
 		return err
 	}
 	return g.releaseFinalizer(ctx, component)

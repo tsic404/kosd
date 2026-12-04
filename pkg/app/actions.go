@@ -50,7 +50,7 @@ const (
 	ActionLabel = write.ActionRecordLabel
 	// ActionOwnerLabel binds a record to the application UID, so one
 	// application never consumes another's action.
-	ActionOwnerLabel = "kos.tsic.top/action-owner"
+	ActionOwnerLabel = write.ActionOwnerLabel
 	// ActionDataKey is the record field naming the target application.
 	ActionDataKey = "application"
 	// ActionTargetDigestKey is the confirmation record field naming the target

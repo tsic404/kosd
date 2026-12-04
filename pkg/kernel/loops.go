@@ -49,6 +49,9 @@ type loopConfig struct {
 	// Ordering settles the pending reference writes for the uninstall gate
 	// (C-101); nil leaves only stored references to block.
 	Ordering *reference.Service
+	// References orders a component release against the pending and stored
+	// references of the component (C-101, C-102); nil settles nothing.
+	References extension.ReferenceRelease
 	// Webhook is the admission endpoint the install pass writes into the
 	// configuration (C-99); nil writes none.
 	Webhook *reference.WebhookEndpoint
@@ -130,6 +133,11 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 		stored: referenceGate{dynamic: config.Dynamic, projection: config.Projection},
 		order:  config.Ordering,
 	}
+	// The component gate releases a declaration-unreadable component only after
+	// this ordering settles its pending and stored references (C-101, C-102).
+	// The loop's own config is the copy installLoop reads, so the gate has to be
+	// written there, not only into the by-value local.
+	loops.config.References = gate
 	application := app.NewController(
 		app.NewWriterStore(config.Writer),
 		app.Options{
@@ -250,11 +258,11 @@ func (l *kernelLoops) run(ctx context.Context) {
 	running.Wait()
 }
 
-// installLoop runs the extension install pass and publishes what it produced. A
-// failed pass keeps the previous projection: an unreadable cluster is a
-// transient fact, not a withdrawal (KOSD-C-56).
-func (l *kernelLoops) installLoop(ctx context.Context) {
-	installer := &extension.Installer{
+// installInstaller builds the installer from the loop's stored config, exactly
+// as installLoop runs it. The stored config is what carries the reference gate
+// the component release needs (C-101, C-102).
+func (l *kernelLoops) installInstaller() *extension.Installer {
+	return &extension.Installer{
 		Dynamic:     l.config.Dynamic,
 		Resources:   l.config.Resources,
 		Artifacts:   l.config.Artifacts,
@@ -262,8 +270,17 @@ func (l *kernelLoops) installLoop(ctx context.Context) {
 		Admission:   l.config.Kube,
 		Webhook:     l.config.Webhook,
 		Controllers: l.config.Controllers,
+		References:  l.config.References,
+		Publish:     l.config.Projection.Publish,
 		Log:         l.config.Logger,
 	}
+}
+
+// installLoop runs the extension install pass and publishes what it produced. A
+// failed pass keeps the previous projection: an unreadable cluster is a
+// transient fact, not a withdrawal (KOSD-C-56).
+func (l *kernelLoops) installLoop(ctx context.Context) {
+	installer := l.installInstaller()
 	ticker := time.NewTicker(extensionInstallInterval)
 	defer ticker.Stop()
 	for {
