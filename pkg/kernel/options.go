@@ -35,6 +35,11 @@ const (
 	extensionInstallInterval = 10 * time.Second
 	// installPassTimeout is the hard limit of one install pass.
 	installPassTimeout = 30 * time.Second
+	// referencePublishTimeout bounds writing the admission configuration an
+	// install pass produced. It is a separate deadline because the pass
+	// context is cancelled when Install returns, and the publish must still
+	// reach the API server (C-99).
+	referencePublishTimeout = 30 * time.Second
 	// catalogueSyncInterval bounds how often an installable entry's definition
 	// is written (KOSD-C-24, KOSD-C-03).
 	catalogueSyncInterval = 10 * time.Second

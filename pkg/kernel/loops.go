@@ -267,28 +267,40 @@ func (l *kernelLoops) installLoop(ctx context.Context) {
 	ticker := time.NewTicker(extensionInstallInterval)
 	defer ticker.Stop()
 	for {
-		passCtx, cancel := context.WithTimeout(ctx, installPassTimeout)
-		installation, err := installer.Install(passCtx)
-		cancel()
-		if err != nil {
-			l.config.Logger.Error("extension install pass failed", "error", err)
-		} else {
-			// The classes are projected before the configuration that names
-			// them is written, so every entry the running kernel calls can be
-			// resolved by this process (C-99).
-			l.config.Projection.Publish(installation.Registry())
-			if err := installer.PublishReferenceWebhook(passCtx, installation.Registry()); err != nil {
-				l.config.Logger.Error("reference admission configuration failed", "error", err)
-			}
-			l.syncControllers(installation.Components())
-			l.syncCatalogue(ctx)
-		}
+		l.installPass(ctx, installer)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+// installPass runs one install pass and publishes what it produced. The pass
+// gets a deadline of its own, and the reference admission configuration it
+// produces is published under a second one: the pass context is cancelled as
+// soon as Install returns, so a publish that reused it would fail on every
+// request with context.Canceled (C-99).
+func (l *kernelLoops) installPass(ctx context.Context, installer *extension.Installer) {
+	passCtx, cancel := context.WithTimeout(ctx, installPassTimeout)
+	installation, err := installer.Install(passCtx)
+	cancel()
+	if err != nil {
+		l.config.Logger.Error("extension install pass failed", "error", err)
+		return
+	}
+	// The classes are projected before the configuration that names them is
+	// written, so every entry the running kernel calls can be resolved by this
+	// process (C-99).
+	l.config.Projection.Publish(installation.Registry())
+	publishCtx, publishCancel := context.WithTimeout(ctx, referencePublishTimeout)
+	err = installer.PublishReferenceWebhook(publishCtx, installation.Registry())
+	publishCancel()
+	if err != nil {
+		l.config.Logger.Error("reference admission configuration failed", "error", err)
+	}
+	l.syncControllers(installation.Components())
+	l.syncCatalogue(ctx)
 }
 
 // ControllerSource resolves the reconcile loop this process hosts for one

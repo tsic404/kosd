@@ -120,6 +120,22 @@ func webhookConfigurationOf(document *unstructured.Unstructured) (*admissionregi
 		if url, _, _ := unstructured.NestedString(entry, "clientConfig", "url"); url != "" {
 			webhook.ClientConfig.URL = &url
 		}
+		// A cluster deployment names the endpoint by Service reference, and
+		// the API server refuses a webhook with neither url nor service: the
+		// dropped reference left every publish invalid (C-99, C-100).
+		if service, found, _ := unstructured.NestedMap(entry, "clientConfig", "service"); found {
+			converted := &admissionregistrationv1.ServiceReference{}
+			converted.Namespace, _, _ = unstructured.NestedString(service, "namespace")
+			converted.Name, _, _ = unstructured.NestedString(service, "name")
+			if path, found, _ := unstructured.NestedString(service, "path"); found {
+				converted.Path = &path
+			}
+			if port, found, _ := unstructured.NestedInt64(service, "port"); found {
+				value := int32(port)
+				converted.Port = &value
+			}
+			webhook.ClientConfig.Service = converted
+		}
 		if encoded, _, _ := unstructured.NestedString(entry, "clientConfig", "caBundle"); encoded != "" {
 			bundle, err := base64.StdEncoding.DecodeString(encoded)
 			if err != nil {
