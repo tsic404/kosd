@@ -47,6 +47,43 @@ func TestApplicationLoopGetsTheReferenceGate(t *testing.T) {
 	}
 }
 
+// TestInstallInstallerCarriesTheReferenceGate covers the production assembly of
+// the component release: installLoop reads the loop's stored config, so the
+// reference gate must be written there and the installer built from it must run
+// the release callback (C-101, C-102).
+func TestInstallInstallerCarriesTheReferenceGate(t *testing.T) {
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{})
+	loops, err := newKernelLoops(loopConfig{
+		Dynamic:    client,
+		Writer:     &write.Writer{Dynamic: client},
+		Projection: NewProjection(),
+	})
+	if err != nil {
+		t.Fatalf("assemble the kernel loops: %v", err)
+	}
+	installer := loops.installInstaller()
+	if installer.References == nil {
+		t.Fatal("the install loop's installer has no reference gate")
+	}
+	if installer.Publish == nil {
+		t.Fatal("the install loop's installer has no projection publisher")
+	}
+	released := false
+	if _, err := installer.References.Release(context.Background(), write.Ref{
+		Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: "SystemComponent", Name: "demo",
+	}, func(context.Context) ([]v1beta1.ObjectRef, error) {
+		return nil, nil
+	}, func() error {
+		released = true
+		return nil
+	}); err != nil {
+		t.Fatalf("release through the assembled gate: %v", err)
+	}
+	if !released {
+		t.Fatal("the assembled gate did not run the release callback")
+	}
+}
+
 // recordingReconciler records the requests it received.
 type recordingReconciler struct {
 	requests chan reconcile.Request

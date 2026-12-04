@@ -20,7 +20,8 @@ import (
 
 // actionRequest is one user action on one application (C-33, C-66).
 type actionRequest struct {
-	// Kind is the object kind the action applies to; only Application acts.
+	// Kind is the object kind the action applies to: an Application or a
+	// SystemComponent.
 	Kind string `json:"kind"`
 	// Namespace is the application's namespace.
 	Namespace string `json:"namespace"`
@@ -64,8 +65,12 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	if request.Kind == "" {
 		request.Kind = "Application"
 	}
+	if request.Kind == "SystemComponent" {
+		s.handleComponentRelease(w, r, request)
+		return
+	}
 	if request.Kind != "Application" {
-		writeError(w, invalidField("只有应用接受生命周期动作"))
+		writeError(w, invalidField("只有应用与系统组件接受生命周期动作"))
 		return
 	}
 	if request.Name == "" || request.Namespace == "" {

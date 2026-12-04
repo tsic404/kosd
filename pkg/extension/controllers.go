@@ -403,6 +403,20 @@ func (s *ControllerSet) SetEnabled(component string, isEnabled bool) {
 	}
 }
 
+// Retire disables every controller whose component is not in present, so a
+// component that left the install set stops reconciling (C-28, C-102). The
+// entries stay registered: a reinstall under the same name resumes them.
+func (s *ControllerSet) Retire(present map[string]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, entry := range s.entries {
+		if present[key.component] {
+			continue
+		}
+		entry.isEnabled = false
+	}
+}
+
 // isEnabled reports whether one controller accepts rounds.
 func (s *ControllerSet) isEnabled(key controllerKey) bool {
 	s.mu.Lock()

@@ -175,11 +175,20 @@ func deleteClassName(ctx context.Context, writer *write.Writer, class ObjectClas
 }
 
 // writeResiduals records the uninstall manifest once. A second write is a
-// no-op: the manifest is immutable.
+// no-op: the manifest is immutable. An uninstall whose data set is empty keeps
+// its old shape and writes nothing.
 func writeResiduals(ctx context.Context, writer *write.Writer, uid types.UID, entries []Residual) error {
 	if len(entries) == 0 {
 		return nil
 	}
+	return writeResidualManifest(ctx, writer, uid, entries)
+}
+
+// writeResidualManifest records the uninstall manifest whether or not it has
+// entries. A release under an unreadable declaration always leaves a readable
+// final record, even when no data could be attributed to the component
+// (C-102).
+func writeResidualManifest(ctx context.Context, writer *write.Writer, uid types.UID, entries []Residual) error {
 	encoded, err := EncodeResiduals(entries)
 	if err != nil {
 		return err

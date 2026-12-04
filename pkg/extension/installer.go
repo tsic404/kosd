@@ -51,6 +51,15 @@ type Installer struct {
 	// reference gate has no endpoint and no configuration is written (C-99,
 	// C-100).
 	Webhook *reference.WebhookEndpoint
+	// References orders a component release against the pending and stored
+	// references of the component (C-101, C-102); nil keeps a release closed.
+	References ReferenceRelease
+	// Publish replaces the served projection with the pass's registry. A
+	// release calls it after removing the component's contributions from the
+	// registry and before writing the manifest, so the withdrawal is observable
+	// before the finalizer goes (C-102); nil refuses a release because that
+	// order could not be kept.
+	Publish func(*Registry)
 	// Log records preference bookkeeping failures; nil discards them.
 	Log *slog.Logger
 }
@@ -72,6 +81,14 @@ type PreferenceRetention interface {
 // (C-28). A disabled component's loops stop producing rounds.
 type ControllerEnabler interface {
 	SetEnabled(component string, isEnabled bool)
+}
+
+// ControllerRetirement retires the controllers of components that left the
+// install set, so a component released or uninstalled stops reconciling even
+// though this pass has no result for it (C-28, C-102). A ControllerEnabler that
+// does not implement it keeps its own lifecycle.
+type ControllerRetirement interface {
+	Retire(present map[string]bool)
 }
 
 // Installation is the result of one install pass.
@@ -110,20 +127,56 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// The gate runs first: a component whose deletion nothing blocks leaves the
 	// install set in this same pass, and one a dependent holds stays installed
 	// with the blocked condition already on it (C-17, C-48).
-	blocked, err := (&Gate{Dynamic: i.Dynamic, Resources: i.Resources, Status: i.Status, Artifacts: i.Artifacts}).Reconcile(ctx)
+	gate := &Gate{Dynamic: i.Dynamic, Resources: i.Resources, Status: i.Status, Artifacts: i.Artifacts, References: i.References}
+	blocked, releases, err := gate.Reconcile(ctx)
 	if err != nil {
 		return nil, err
 	}
-	read, err := i.readComponents(ctx, BlockedNames(blocked))
+	kept := BlockedNames(blocked)
+	for _, release := range releases {
+		kept[release.Name] = true
+	}
+	read, err := i.readComponents(ctx, kept)
 	if err != nil {
 		return nil, err
 	}
 
+	heldContributions := make(map[string]Loaded, len(blocked)+len(releases))
+	for _, held := range blocked {
+		if held.Held != nil {
+			heldContributions[held.Name] = *held.Held
+		}
+	}
 	requests := read.requests
-	assessment := EvaluateWith(requests, i.frameworks())
+	var released *Release
+	for index := range releases {
+		if releases[index].Held != nil {
+			heldContributions[releases[index].Name] = *releases[index].Held
+		}
+	}
+	if len(releases) > 0 {
+		released = &releases[0]
+	}
+	assessment := EvaluateHeld(requests, i.frameworks(), heldContributions)
+	// The projection after the release: the candidate's registered
+	// contributions are gone, and no other component's inventory changes.
+	var releasedAssessment Assessment
+	if released != nil {
+		remaining := make(map[string]Loaded, len(heldContributions))
+		for name, loaded := range heldContributions {
+			if name != released.Name {
+				remaining[name] = loaded
+			}
+		}
+		releasedAssessment = EvaluateHeld(requests, i.frameworks(), remaining)
+	}
 	withdrawn := make(map[string]bool, len(requests))
 	for _, request := range requests {
 		withdrawn[request.Name] = request.IsDisabled || request.IsTerminating
+	}
+	heldNames := BlockedNames(blocked)
+	for _, release := range releases {
+		heldNames[release.Name] = true
 	}
 	for _, result := range assessment.Components {
 		object := read.objects[result.Name]
@@ -134,6 +187,22 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		if err := i.writeStatus(ctx, result.Name, status, object); err != nil {
 			return nil, err
 		}
+		if result.HasVerifiedPackage {
+			// The inventory is the kernel's own registration, kept so a later
+			// unreadable declaration can still answer its dependency edges and
+			// name the data it must retain (C-102).
+			registered := Registered{
+				Identifier:    result.Identifier,
+				Contributions: result.Contributions,
+				Retention:     result.Retention,
+			}
+			if err := writeRegistered(ctx, i.Status, object.GetUID(), registered); err != nil {
+				// The inventory is the kernel's record for a later unreadable
+				// release; a failed write is retried by the next pass and must
+				// not stop the install that is serving the component now.
+				i.logger().Error("record contribution inventory", "component", result.Name, "error", err)
+			}
+		}
 		if result.HasVerifiedPackage && result.HasMetDependencies && isContributing(result) {
 			if err := i.registerProvider(ctx, result, object); err != nil {
 				return nil, err
@@ -142,8 +211,10 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		}
 		// A component that is known not to contribute keeps no registration: its
 		// capabilities are no longer served (C-28, C-29). An unreadable package
-		// is a transient failure, not a withdrawal: the last registration stays.
-		if shouldClearRegistration(result, withdrawn[result.Name]) {
+		// is a transient failure, not a withdrawal: the last registration stays,
+		// and a component the gate still holds keeps it too, because a release
+		// withdraws it only once the action clears (C-102).
+		if !heldNames[result.Name] && shouldClearRegistration(result, withdrawn[result.Name]) {
 			if err := i.clearRegistration(ctx, result.Name, object.GetUID()); err != nil {
 				return nil, err
 			}
@@ -153,8 +224,15 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// incompatible component stops reconciling, a held uninstall keeps running
 	// until the uninstall completes (C-28).
 	if i.Controllers != nil {
+		present := make(map[string]bool, len(assessment.Components))
 		for _, result := range assessment.Components {
+			present[result.Name] = true
 			i.Controllers.SetEnabled(result.Name, isContributing(result))
+		}
+		// A component that disappeared in this round has no result to disable;
+		// the controller set retires it from the names still installed (C-102).
+		if retirement, ok := i.Controllers.(ControllerRetirement); ok {
+			retirement.Retire(present)
 		}
 	}
 	// The reference policies follow the served classes: a declaration that names
@@ -163,6 +241,34 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// Preference bookkeeping records what it can and never fails the pass: the
 	// control-plane database is not on the reconciliation path (C-27, C-61).
 	i.retainPreferences(ctx, assessment, read.live)
+	if released != nil {
+		// The whole withdrawal runs inside the reference gate's per-target lock:
+		// the gate settles the pending writes and re-reads the stored referrers
+		// immediately before this callback, so a referrer that arrived after the
+		// action was submitted still keeps the component and its contributions
+		// (C-101, C-102).
+		withdraw := func() error {
+			if i.Publish == nil {
+				return errors.New("installer cannot withdraw a released component without a projection")
+			}
+			if i.Controllers != nil {
+				i.Controllers.SetEnabled(released.Name, false)
+			}
+			i.Publish(releasedAssessment.Registry)
+			return gate.FinishRelease(ctx, released.Component)
+		}
+		judged, blocking, err := gate.CommitRelease(ctx, released.Component, withdraw)
+		if err != nil {
+			return nil, err
+		}
+		if !judged || len(blocking) > 0 {
+			if err := gate.NoteReleaseBlocked(ctx, released.Component, blocking, released.Cause); err != nil {
+				return nil, err
+			}
+			return &Installation{components: assessment.Components, registry: assessment.Registry}, nil
+		}
+		return &Installation{components: releasedAssessment.Components, registry: releasedAssessment.Registry}, nil
+	}
 	return &Installation{components: assessment.Components, registry: assessment.Registry}, nil
 }
 

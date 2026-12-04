@@ -181,6 +181,9 @@ type Config struct {
 	// nil admits every definition and leaves the C-33 pending rule to the
 	// reconciler.
 	Catalogue CatalogueInstall
+	// ComponentRelease judges the one-shot release of a system component whose
+	// declaration cannot be read (KOSD-C-102); nil refuses every release.
+	ComponentRelease ComponentRelease
 	// Logs reads the log lines of one pod container (C-64); nil leaves the log
 	// route unserved.
 	Logs LogSource
@@ -236,6 +239,7 @@ type Server struct {
 	references        *reference.Service
 	diagnostics       Diagnostics
 	catalogue         CatalogueInstall
+	componentRelease  ComponentRelease
 	logs              LogSource
 	degradation       degrade.StateSource
 	protection        Protection
@@ -270,6 +274,7 @@ func New(config Config) (*Server, error) {
 		references:        config.References,
 		diagnostics:       config.Diagnostics,
 		catalogue:         config.Catalogue,
+		componentRelease:  config.ComponentRelease,
 		logs:              config.Logs,
 		degradation:       config.Degradation,
 		protection:        config.Protection,

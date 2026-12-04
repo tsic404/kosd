@@ -239,6 +239,15 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Extensions:  projection,
 		Controllers: controllers,
 		Catalogue:   catalogueService,
+		// The release judge reads the live declaration, the registered inventory
+		// and the dependency edges, so the control plane can refuse the three
+		// blocked states separately (KOSD-C-102).
+		ComponentRelease: &extension.Gate{
+			Dynamic:   dynamicClient,
+			Resources: resources,
+			Status:    kernelWriter,
+			Artifacts: artifacts,
+		},
 		Authorizer:  authorizer,
 		Auditor:     trail,
 		Actor:       identity.Operator,
