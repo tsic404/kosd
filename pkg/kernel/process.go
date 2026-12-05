@@ -161,6 +161,9 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Log:     logger,
 	}
 	artifacts := extension.DirectoryArtifacts{Root: options.PackagesPath}
+	// The upgrade preflight reads declarations; the install pass is the
+	// installer the loops build from their own config, so the definition
+	// source belongs there (ADR-046).
 	componentInstaller := &extension.Installer{
 		Dynamic:   dynamicClient,
 		Resources: resources,
@@ -196,6 +199,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Kube:             kubeClient,
 		Catalogue:        catalogueService,
 		Artifacts:        artifacts,
+		Definitions:      extension.ClusterDefinitions{Client: dynamicClient},
 		Controllers:      controllers,
 		ControllerSource: options.ControllerSource,
 		Ordering:         ordering,

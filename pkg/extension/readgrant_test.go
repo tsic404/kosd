@@ -128,11 +128,18 @@ func TestApplyReadGrantDoesNotWriteAnUnchangedRole(t *testing.T) {
 	}
 }
 
-// TestReconcileReadGrantRejectsAnInjectedHandoff pins the input boundary: a
-// ConfigMap the control-plane identity can write must not turn core, the
-// kernel group or an unserved group into a grant.
-func TestReconcileReadGrantRejectsAnInjectedHandoff(t *testing.T) {
-	role := &unstructured.Unstructured{Object: map[string]any{
+// readGrantListKinds lets the fake client list every resource one reconcile
+// reads.
+var readGrantListKinds = map[schema.GroupVersionResource]string{
+	{Version: "v1", Resource: "configmaps"}:                                   "ConfigMapList",
+	{Version: "v1", Resource: "clusterroles"}:                                 "ClusterRoleList",
+	{Group: definitionsGroup, Version: "v1", Resource: definitionsResource}:   "CustomResourceDefinitionList",
+	{Group: "kos.tsic.top", Version: "v1beta1", Resource: "systemcomponents"}: "SystemComponentList",
+}
+
+// readGrantRole is the control-plane role the controller rewrites.
+func readGrantRole() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "rbac.authorization.k8s.io/v1",
 		"kind":       "ClusterRole",
 		"metadata": map[string]any{
@@ -143,86 +150,102 @@ func TestReconcileReadGrantRejectsAnInjectedHandoff(t *testing.T) {
 			map[string]any{"apiGroups": []any{api.Group}, "resources": []any{"*"}, "verbs": []any{"*"}},
 		},
 	}}
-	configMap := &unstructured.Unstructured{Object: map[string]any{
+}
+
+// readGrandHandoff is the kernel's read-group handoff the control-plane identity
+// can write.
+func readGrandHandoff(encoded string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata":   map[string]any{"name": ReadGroupsConfigMap, "namespace": "kos-system"},
-		"data":       map[string]any{ReadGroupsKey: `["","kos.tsic.top","apps","bad group","widgets.example.test"]`},
+		"data":       map[string]any{ReadGroupsKey: encoded},
 	}}
-	definition := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "apiextensions.k8s.io/v1",
-		"kind":       "CustomResourceDefinition",
-		"metadata":   map[string]any{"name": "widgets.widgets.example.test"},
-		"spec": map[string]any{
-			"group":    "widgets.example.test",
-			"versions": []any{map[string]any{"name": "v1", "served": true}},
-		},
-		"status": map[string]any{
-			"conditions": []any{map[string]any{"type": "Established", "status": "True"}},
-		},
-	}}
-	listKinds := map[schema.GroupVersionResource]string{
-		{Version: "v1", Resource: "configmaps"}:                                               "ConfigMapList",
-		{Version: "v1", Resource: "clusterroles"}:                                             "ClusterRoleList",
-		{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}: "CustomResourceDefinitionList",
-	}
-	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, role, configMap, definition)
-	if err := reconcileReadGrant(context.Background(), client, "kos-system"); err != nil {
-		t.Fatalf("reconcile the handoff: %v", err)
-	}
+}
+
+// grantRules reads the stored role's rules.
+func grantRules(t *testing.T, client *fake.FakeDynamicClient) []any {
+	t.Helper()
 	stored, err := client.Resource(schema.GroupVersionResource{
 		Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles",
 	}).Get(context.Background(), ControlPlaneRoleName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("read the role back: %v", err)
 	}
-	rules, _, _ := unstructured.NestedSlice(stored.Object, "rules")
+	rules, _, err := unstructured.NestedSlice(stored.Object, "rules")
+	if err != nil {
+		t.Fatalf("read the role rules: %v", err)
+	}
+	return rules
+}
+
+// TestReconcileReadGrant__drops_a_handoff_group_no_declared_class_serves pins the
+// trust boundary: a ConfigMap the control-plane identity can write must not turn
+// core, the kernel group, an unknown group or a group no installed package
+// declares into a grant (ADR-046).
+func TestReconcileReadGrant__drops_a_handoff_group_no_declared_class_serves(t *testing.T) {
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), readGrantListKinds,
+		readGrantRole(),
+		readGrandHandoff(`["","kos.tsic.top","apps","bad group","widgets.example.test"]`),
+		definitionObject("widgets.widgets.example.test", "widgets.example.test",
+			"Widget", "widgets", "Namespaced", []string{"v1", "v1beta1"}, true),
+	)
+	if err := ReconcileReadGrant(context.Background(), client, ReadGrantOptions{Namespace: "kos-system"}); err != nil {
+		t.Fatalf("reconcile the handoff: %v", err)
+	}
+	rules := grantRules(t, client)
+	if len(rules) != 1 {
+		t.Fatalf("rules = %v, want the static rule alone", rules)
+	}
+}
+
+// TestReconcileReadGrant__grants_a_served_declared_group pins the positive path:
+// the controller creates the installed component's definition and the control
+// plane role covers exactly the group that definition serves.
+func TestReconcileReadGrant__grants_a_served_declared_group(t *testing.T) {
+	artifacts := MemoryArtifacts{}
+	content, digest, err := Pack(Declaration{
+		Identifier: "demo.widgets", Version: "1.0.0", APIGroup: "widgets.example.test",
+		Contributions: Contributions{ObjectClasses: []ObjectClass{widgetClass()}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("pack the declaration: %v", err)
+	}
+	artifacts["widgets"] = content
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), readGrantListKinds,
+		readGrantRole(),
+		componentObject("widgets", "widgets", digest),
+	)
+	if err := ReconcileReadGrant(context.Background(), client, ReadGrantOptions{
+		Namespace: "kos-system", Artifacts: artifacts,
+	}); err != nil {
+		t.Fatalf("reconcile the definitions: %v", err)
+	}
+	// The definition was created but the real API server has not established it
+	// yet, so the group is not granted in this pass.
+	if rules := grantRules(t, client); len(rules) != 1 {
+		t.Fatalf("rules = %v, want the static rule alone before the definition is established", rules)
+	}
+	// The next pass confirms the established definition and grants its group.
+	definition := storedDefinition(t, client, "widgets.widgets.example.test")
+	definition.Object["status"] = map[string]any{"conditions": []any{
+		map[string]any{"type": "Established", "status": "True"},
+	}}
+	if _, err := definitionsResourceClient(client).Update(context.Background(), definition, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("establish the definition: %v", err)
+	}
+	if err := ReconcileReadGrant(context.Background(), client, ReadGrantOptions{
+		Namespace: "kos-system", Artifacts: artifacts,
+	}); err != nil {
+		t.Fatalf("reconcile the definitions: %v", err)
+	}
+	rules := grantRules(t, client)
 	if len(rules) != 2 {
-		t.Fatalf("rules = %v, want the static rule and one served extension rule", rules)
+		t.Fatalf("rules = %v, want the static rule and the declared group", rules)
 	}
 	extension := rules[1].(map[string]any)
 	groups := extension["apiGroups"].([]any)
 	if len(groups) != 1 || groups[0] != "widgets.example.test" {
-		t.Fatalf("extension rule = %v, want only the served group", extension)
-	}
-}
-
-// TestServedExtensionGroupsRequiresServedEstablished pins the trust boundary:
-// a CRD that exists but serves no version, or is not Established yet, cannot
-// authorize its group.
-func TestServedExtensionGroupsRequiresServedEstablished(t *testing.T) {
-	definition := func(name, group string, served bool, established bool) *unstructured.Unstructured {
-		object := map[string]any{
-			"apiVersion": "apiextensions.k8s.io/v1",
-			"kind":       "CustomResourceDefinition",
-			"metadata":   map[string]any{"name": name},
-			"spec": map[string]any{
-				"group":    group,
-				"versions": []any{map[string]any{"name": "v1", "served": served}},
-			},
-		}
-		if established {
-			object["status"] = map[string]any{
-				"conditions": []any{map[string]any{"type": "Established", "status": "True"}},
-			}
-		}
-		return &unstructured.Unstructured{Object: object}
-	}
-	listKinds := map[schema.GroupVersionResource]string{
-		{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}: "CustomResourceDefinitionList",
-	}
-	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
-		definition("served.served.example.test", "served.example.test", true, true),
-		definition("unserved.unserved.example.test", "unserved.example.test", false, true),
-		definition("pending.pending.example.test", "pending.example.test", true, false),
-	)
-	groups, err := servedExtensionGroups(context.Background(), client, []string{
-		"served.example.test", "unserved.example.test", "pending.example.test",
-	})
-	if err != nil {
-		t.Fatalf("filter the served groups: %v", err)
-	}
-	if len(groups) != 1 || groups[0] != "served.example.test" {
-		t.Fatalf("served groups = %v, want only the served and established group", groups)
+		t.Fatalf("extension rule = %v, want only the served declared group", extension)
 	}
 }

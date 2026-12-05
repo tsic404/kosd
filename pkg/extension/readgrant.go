@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -144,86 +146,35 @@ func normalizeExtensionGroups(groups []string) []string {
 	return kept
 }
 
-// servedExtensionGroups filters the handoff against the API groups the cluster
-// actually serves as object definitions. The handoff ConfigMap is writable by
-// the control-plane identity, so a group it names is not trusted on its own:
-// only a group with a served CustomResourceDefinition is an extension group
-// this controller may grant (KOSD-C-19, KOSD-C-79).
-func servedExtensionGroups(ctx context.Context, client dynamic.Interface, groups []string) ([]string, error) {
-	list, err := client.Resource(schema.GroupVersionResource{
-		Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions",
-	}).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("list object definitions: %w", err)
-	}
-	served := map[string]bool{}
-	for index := range list.Items {
-		item := &list.Items[index]
-		group, found, err := unstructured.NestedString(item.Object, "spec", "group")
-		if err != nil || !found || !definitionServed(item) {
-			continue
-		}
-		served[group] = true
-	}
-	kept := make([]string, 0, len(groups))
-	for _, group := range normalizeExtensionGroups(groups) {
-		if served[group] {
-			kept = append(kept, group)
-		}
-	}
-	return kept, nil
+// ReadGrantOptions configure the installation's controller: where the kernel
+// publishes the groups it serves, how often to reconcile, and where the
+// installed components' packages are read from.
+type ReadGrantOptions struct {
+	// Namespace carries the kernel's read-group handoff.
+	Namespace string
+	// Interval is how often the controller reconciles; zero selects the
+	// default.
+	Interval time.Duration
+	// Artifacts resolves a component's package reference to its bytes.
+	Artifacts ArtifactSource
+	// Log records definition conflicts; nil discards them.
+	Log *slog.Logger
 }
 
-// definitionServed reports whether the definition has at least one served
-// version and the API server marked it Established. A definition that exists
-// but serves nothing cannot make its group readable (KOSD-C-19).
-func definitionServed(item *unstructured.Unstructured) bool {
-	versions, found, err := unstructured.NestedSlice(item.Object, "spec", "versions")
-	if err != nil || !found {
-		return false
+// RunReadGrantController watches the installed components as the installation.
+// It creates the object definitions their packages declare and writes exactly
+// the groups those definitions serve into the control-plane role, so a component
+// loaded after the installation is both defined and readable without another
+// installer run (ADR-046, KOSD-C-04, KOSD-C-19, KOSD-C-79).
+func RunReadGrantController(ctx context.Context, client dynamic.Interface, options ReadGrantOptions) error {
+	options.Namespace = strings.TrimSpace(options.Namespace)
+	if options.Interval <= 0 {
+		options.Interval = 5 * time.Second
 	}
-	anyServed := false
-	for _, raw := range versions {
-		version, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if served, ok := version["served"].(bool); ok && served {
-			anyServed = true
-			break
-		}
-	}
-	if !anyServed {
-		return false
-	}
-	conditions, found, err := unstructured.NestedSlice(item.Object, "status", "conditions")
-	if err != nil || !found {
-		return false
-	}
-	for _, raw := range conditions {
-		condition, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if condition["type"] == "Established" && condition["status"] == "True" {
-			return true
-		}
-	}
-	return false
-}
-
-// RunReadGrantController watches the kernel's read-group handoff and applies
-// the grant as the installation. It is the automatic path for a component
-// loaded after the installation: the kernel publishes the groups, this loop
-// writes the role, and the next sweep delivers the class.
-func RunReadGrantController(ctx context.Context, client dynamic.Interface, namespace string, interval time.Duration) error {
-	if interval <= 0 {
-		interval = 5 * time.Second
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(options.Interval)
 	defer ticker.Stop()
 	for {
-		if err := reconcileReadGrant(ctx, client, namespace); err != nil {
+		if err := ReconcileReadGrant(ctx, client, options); err != nil {
 			return err
 		}
 		select {
@@ -234,31 +185,84 @@ func RunReadGrantController(ctx context.Context, client dynamic.Interface, names
 	}
 }
 
-// reconcileReadGrant reads the handoff once and applies it. A missing handoff
+// ReconcileReadGrant runs one definition and read-grant pass. A missing handoff
 // is the kernel's first pass not having completed yet; the next tick retries.
-func reconcileReadGrant(ctx context.Context, client dynamic.Interface, namespace string) error {
+func ReconcileReadGrant(ctx context.Context, client dynamic.Interface, options ReadGrantOptions) error {
 	if client == nil {
 		return nil
 	}
+	handoff, err := readHandoffGroups(ctx, client, options.Namespace)
+	if err != nil {
+		return err
+	}
+	components, err := InstalledDefinitions(ctx, client, options.Artifacts)
+	if err != nil {
+		return err
+	}
+	definitions, err := ApplyObjectDefinitions(ctx, client, components)
+	if err != nil {
+		return err
+	}
+	if options.Log != nil {
+		for _, conflict := range definitions.Conflicts {
+			options.Log.Warn("object definition conflict", "component", conflict.Component,
+				"definition", conflict.Definition, "reason", conflict.Message)
+		}
+	}
+	// The handoff is a candidate, never a definition source: a group enters the
+	// role only when a declared class is actually served by its definition
+	// (ADR-046).
+	candidates := append(handoff, declaredDefinitionGroups(components)...)
+	return ApplyReadGrant(ctx, client, ControlPlaneRoleName, confirmedGroups(candidates, definitions.ServedGroups))
+}
+
+// readHandoffGroups reads the groups the kernel published for the installed
+// classes. A missing handoff is not an error: the controller derives the same
+// groups from the packages.
+func readHandoffGroups(ctx context.Context, client dynamic.Interface, namespace string) ([]string, error) {
 	object, err := client.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).
 		Namespace(namespace).Get(ctx, ReadGroupsConfigMap, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read %s/%s: %w", namespace, ReadGroupsConfigMap, err)
+		return nil, fmt.Errorf("read %s/%s: %w", namespace, ReadGroupsConfigMap, err)
 	}
 	encoded, present, err := unstructured.NestedString(object.Object, "data", ReadGroupsKey)
 	if err != nil || !present {
-		return err
+		return nil, err
 	}
 	var groups []string
 	if err := json.Unmarshal([]byte(encoded), &groups); err != nil {
-		return fmt.Errorf("decode %s: %w", ReadGroupsKey, err)
+		return nil, fmt.Errorf("decode %s: %w", ReadGroupsKey, err)
 	}
-	groups, err = servedExtensionGroups(ctx, client, groups)
-	if err != nil {
-		return err
+	return groups, nil
+}
+
+// declaredDefinitionGroups returns the groups the installed components' classes
+// name, so a grant does not wait for the kernel's handoff.
+func declaredDefinitionGroups(components []DefinitionComponent) []string {
+	classes := make([]ObjectClass, 0)
+	for _, component := range components {
+		if component.IsWithdrawn {
+			continue
+		}
+		classes = append(classes, component.Classes...)
 	}
-	return ApplyReadGrant(ctx, client, ControlPlaneRoleName, groups)
+	return DeclaredGroups(classes)
+}
+
+// confirmedGroups keeps the candidate groups a served definition stands behind.
+func confirmedGroups(candidates, served []string) []string {
+	confirmed := map[string]bool{}
+	for _, group := range served {
+		confirmed[group] = true
+	}
+	kept := make([]string, 0, len(candidates))
+	for _, group := range normalizeExtensionGroups(candidates) {
+		if confirmed[group] {
+			kept = append(kept, group)
+		}
+	}
+	return kept
 }

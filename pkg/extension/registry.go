@@ -259,6 +259,27 @@ func (r *Registry) ObjectClasses() []ObjectClass {
 	return classes
 }
 
+// withdrawClasses removes classes that are no longer served from the
+// projection. The definition they declare has no served counterpart yet, so the
+// control plane must not accept writes the API server cannot resolve
+// (ADR-046, KOSD-C-19).
+func (r *Registry) withdrawClasses(keys map[GroupKind]bool) {
+	if r == nil || len(keys) == 0 {
+		return
+	}
+	order := r.objectOrder[:0]
+	for _, key := range r.objectOrder {
+		if keys[key] {
+			delete(r.classes, key)
+			delete(r.declaredBy, key)
+			delete(r.writers, key)
+			continue
+		}
+		order = append(order, key)
+	}
+	r.objectOrder = order
+}
+
 // Controllers returns the loaded controller contributions.
 func (r *Registry) Controllers() []Controller {
 	if r == nil {

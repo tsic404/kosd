@@ -60,6 +60,13 @@ type Installer struct {
 	// before the finalizer goes (C-102); nil refuses a release because that
 	// order could not be kept.
 	Publish func(*Registry)
+	// Definitions reports whether the declared object classes are served by the
+	// object definitions in the cluster. A component whose class has no served
+	// definition stays out of the ready state, so a missing or conflicting
+	// definition is reported instead of served (ADR-046); nil keeps the pass
+	// from gating readiness on the definitions, which is what a test without an
+	// API server needs.
+	Definitions ObjectDefinitions
 	// Log records preference bookkeeping failures; nil discards them.
 	Log *slog.Logger
 }
@@ -167,6 +174,9 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		released = &releases[0]
 	}
 	assessment := EvaluateHeld(requests, i.frameworks(), heldContributions)
+	if err := i.withholdUnservedClasses(ctx, &assessment); err != nil {
+		return nil, err
+	}
 	// The projection after the release: the candidate's registered
 	// contributions are gone, and no other component's inventory changes.
 	var releasedAssessment Assessment
