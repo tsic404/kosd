@@ -84,6 +84,53 @@ func TestInstallInstallerCarriesTheReferenceGate(t *testing.T) {
 	}
 }
 
+// declaredDefinitions reports one fixed set of unserved classes.
+type declaredDefinitions struct {
+	problems map[extension.GroupKind]string
+}
+
+// Unserved implements extension.ObjectDefinitions.
+func (d *declaredDefinitions) Unserved(context.Context, []extension.ObjectClass) (map[extension.GroupKind]string, error) {
+	return d.problems, nil
+}
+
+// TestInstallInstallerCarriesTheDefinitionSource covers the production
+// assembly of the readiness gate: installLoop builds its installer from the
+// loop's stored config, so the definition source must be written there and
+// reach the installer that runs Install (ADR-046). A source set only on the
+// upgrade preflight would leave the deployed install pass without the gate.
+func TestInstallInstallerCarriesTheDefinitionSource(t *testing.T) {
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{})
+	definitions := &declaredDefinitions{problems: map[extension.GroupKind]string{
+		{Group: "widgets.example.test", Kind: "Widget"}: "对象定义 widgets.widgets.example.test 尚未创建",
+	}}
+	loops, err := newKernelLoops(loopConfig{
+		Dynamic:     client,
+		Writer:      &write.Writer{Dynamic: client},
+		Projection:  NewProjection(),
+		Definitions: definitions,
+	})
+	if err != nil {
+		t.Fatalf("assemble the kernel loops: %v", err)
+	}
+	installer := loops.installInstaller()
+	if installer.Definitions == nil {
+		t.Fatal("the install loop's installer has no definition source")
+	}
+	if installer.Definitions != definitions {
+		t.Fatal("the install loop's installer does not carry the assembled definition source")
+	}
+	problems, err := installer.Definitions.Unserved(context.Background(), []extension.ObjectClass{{
+		Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Versions: []string{"v1"},
+	}})
+	if err != nil {
+		t.Fatalf("read the assembled definition source: %v", err)
+	}
+	if len(problems) != 1 {
+		t.Fatalf("problems = %v, want the declared class reported unserved", problems)
+	}
+}
+
 // recordingReconciler records the requests it received.
 type recordingReconciler struct {
 	requests chan reconcile.Request

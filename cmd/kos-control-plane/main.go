@@ -20,6 +20,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/extension"
+	"github.com/tsic404/kosd/pkg/install"
 	"github.com/tsic404/kosd/pkg/kernel"
 )
 
@@ -61,7 +62,8 @@ func run() error {
 func runAuthorizeReads(args []string) error {
 	set := flag.NewFlagSet("authorize-reads", flag.ContinueOnError)
 	namespace := set.String("namespace", api.SystemNamespace, "namespace carrying the kernel read-group handoff")
-	interval := set.Duration("interval", 5*time.Second, "how often the controller reads the handoff")
+	packages := set.String("packages", install.PackageDirectory, "directory the installed components' packages are read from")
+	interval := set.Duration("interval", 5*time.Second, "how often the controller reconciles")
 	if err := set.Parse(args); err != nil {
 		return err
 	}
@@ -75,5 +77,9 @@ func runAuthorizeReads(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return extension.RunReadGrantController(ctx, client, *namespace, *interval)
+	return extension.RunReadGrantController(ctx, client, extension.ReadGrantOptions{
+		Namespace: *namespace,
+		Interval:  *interval,
+		Artifacts: extension.DirectoryArtifacts{Root: *packages},
+	})
 }
