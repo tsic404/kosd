@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -105,6 +106,10 @@ type kernelLoops struct {
 	// successful sweep, so the next sweep can deliver the ones that
 	// disappeared (KOSD-C-79). Only sweepLoop reads and writes it.
 	seen map[string]map[string]struct{}
+	// missingReadGrants records the classes already reported as waiting for
+	// the installation's read grant, so the warning is not repeated every
+	// sweep (KOSD-C-79). Only sweepLoop reads and writes it.
+	missingReadGrants map[string]bool
 }
 
 // observer is one reconciler and the object class whose appearance or change
@@ -301,6 +306,13 @@ func (l *kernelLoops) installLoop(ctx context.Context) {
 func (l *kernelLoops) installPass(ctx context.Context, installer *extension.Installer) {
 	passCtx, cancel := context.WithTimeout(ctx, installPassTimeout)
 	installation, err := installer.Install(passCtx)
+	if err == nil {
+		// Publish the groups the served classes declare so the installation
+		// can grant the control-plane read access (KOSD-C-04, KOSD-C-79).
+		if readErr := extension.ReadGroups(passCtx, l.config.Kube, api.SystemNamespace, installation.ReadClasses()); readErr != nil {
+			l.config.Logger.Error("control-plane extension read groups failed", "error", readErr)
+		}
+	}
 	cancel()
 	if err != nil {
 		l.config.Logger.Error("extension install pass failed", "error", err)
@@ -453,12 +465,17 @@ func (l *kernelLoops) sweepLoop(ctx context.Context) {
 // reached only by this delivery (KOSD-C-79). A failed list is not a deletion:
 // the previous snapshot stays and the next sweep retries it (KOSD-C-56).
 func (l *kernelLoops) sweep(ctx context.Context) {
+	l.sweepKernel(ctx)
+	l.sweepExtensionClasses(ctx)
+}
+
+// sweepKernel lists the kernel classes the reconcilers observe.
+func (l *kernelLoops) sweepKernel(ctx context.Context) {
 	for _, kind := range l.observedKinds() {
 		if err := l.enqueueKind(ctx, kind); err != nil {
 			l.config.Logger.Error("kernel sweep failed", "kind", kind, "error", err)
 		}
 	}
-	l.sweepExtensionClasses(ctx)
 }
 
 // observedKinds returns the kernel classes the sweep lists, each once even when
@@ -516,10 +533,43 @@ func (l *kernelLoops) sweepExtensionClasses(ctx context.Context) {
 	if registry == nil {
 		return
 	}
+	granted := map[string]bool{}
+	if l.config.Kube != nil {
+		read, err := extension.ReadGrantedGroups(ctx, l.config.Kube, extension.ControlPlaneRoleName)
+		if err != nil {
+			l.config.Logger.Error("control-plane extension read grant unreadable", "error", err)
+			return
+		}
+		granted = read
+	}
 	for _, class := range registry.ObjectClasses() {
 		if class.Resource == "" || len(class.Versions) == 0 {
 			continue
 		}
+		allowed := true
+		if l.config.Kube != nil {
+			if granted != nil {
+				allowed = granted[class.Group]
+			} else {
+				allowed = l.extensionReadAllowed(ctx, class)
+			}
+		}
+		if !allowed {
+			// The installation has not written the read grant for this group
+			// yet; there is nothing to deliver and no failed sweep to report
+			// (KOSD-C-04, KOSD-C-79). Report the wait once so the state is
+			// observable, then keep it out of every sweep's log.
+			classKey := class.GroupKind().String()
+			if l.missingReadGrants == nil {
+				l.missingReadGrants = map[string]bool{}
+			}
+			if !l.missingReadGrants[classKey] {
+				l.config.Logger.Warn("extension class read grant not written yet; waiting for the installation to grant the group", "class", classKey, "group", class.Group)
+				l.missingReadGrants[classKey] = true
+			}
+			continue
+		}
+		delete(l.missingReadGrants, class.GroupKind().String())
 		key := class.Group + "/" + class.Kind
 		if err := l.deliverClass(ctx, key, schema.GroupVersionResource{
 			Group:    class.Group,
@@ -529,6 +579,28 @@ func (l *kernelLoops) sweepExtensionClasses(ctx context.Context) {
 			l.config.Logger.Error("extension sweep failed", "class", class.GroupKind().String(), "error", err)
 		}
 	}
+}
+
+// extensionReadAllowed asks the API server whether this identity may list one
+// class. It is used only when the installation has not rendered the control
+// plane role yet: the review keeps a missing grant from becoming a failed
+// sweep. The control-plane identity carries no create permission on reviews,
+// so in a deployment this check reports false and the sweep waits.
+func (l *kernelLoops) extensionReadAllowed(ctx context.Context, class extension.ObjectClass) bool {
+	review := &authorizationv1.SelfSubjectAccessReview{
+		Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &authorizationv1.ResourceAttributes{
+				Group:    class.Group,
+				Resource: class.Resource,
+				Verb:     "list",
+			},
+		},
+	}
+	result, err := l.config.Kube.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, review, metav1.CreateOptions{})
+	if err != nil {
+		return false
+	}
+	return result.Status.Allowed
 }
 
 // deliverClass lists one class and enqueues its stored objects to the kernel

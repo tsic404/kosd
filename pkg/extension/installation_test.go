@@ -42,6 +42,9 @@ func TestEvaluateRejectsDigestMismatch(t *testing.T) {
 	if len(result.Contributions.ObjectClasses) != 0 || len(assessment.Registry.ObjectClasses()) != 0 {
 		t.Fatal("a rejected package contributed an object class")
 	}
+	if len(assessment.DeclaredObjectClasses) != 0 {
+		t.Fatal("a rejected package declared an object class")
+	}
 	if len(assessment.Registry.Pages()) != 0 || len(assessment.Registry.Settings()) != 0 {
 		t.Fatal("a rejected package contributed a page or a setting")
 	}
@@ -99,6 +102,10 @@ func TestEvaluateMissingDependencyActivatesNothing(t *testing.T) {
 		len(registry.Settings()) != 0 || len(registry.ExtensionCapabilities()) != 0 ||
 		len(registry.CatalogueSources()) != 0 || len(registry.DiagnosticAdapters()) != 0 {
 		t.Fatal("a component with an unmet dependency activated a contribution")
+	}
+	if len(assessment.DeclaredObjectClasses) != 1 ||
+		assessment.DeclaredObjectClasses[0].GroupKind().String() != "widgets.example.test/Widget" {
+		t.Fatalf("declared classes = %+v, want the class the package declares", assessment.DeclaredObjectClasses)
 	}
 }
 
@@ -284,4 +291,33 @@ func mustDocument(t *testing.T, status v1beta1.ObjectStatus) map[string]any {
 		t.Fatalf("render status: %v", err)
 	}
 	return document
+}
+
+// TestEvaluateExposesDeclaredClassesAfterWithdrawal pins KOSD-C-19 and
+// KOSD-C-29: a disabled component serves no class, but its objects stay
+// stored, so the control plane's read grant must keep covering the declared
+// group for cleanup and retention.
+func TestEvaluateExposesDeclaredClassesAfterWithdrawal(t *testing.T) {
+	request := packageRequest(t, "widgets", fullDeclaration("demo.widgets"), time.Now())
+	request.IsDisabled = true
+	request.WasDisabled = true
+	assessment := Evaluate([]Request{request})
+	result := assessment.Components[0]
+	if result.Phase != PhaseDisabled {
+		t.Fatalf("phase = %s, want %s", result.Phase, PhaseDisabled)
+	}
+	if len(result.Contributions.ObjectClasses) != 0 {
+		t.Fatalf("contributions = %+v, want the disabled component to serve nothing", result.Contributions)
+	}
+	if len(assessment.DeclaredObjectClasses) != 1 ||
+		assessment.DeclaredObjectClasses[0].GroupKind().String() != "widgets.example.test/Widget" {
+		t.Fatalf("declared classes = %+v, want the withdrawn component's class", assessment.DeclaredObjectClasses)
+	}
+
+	installation := &Installation{declared: assessment.DeclaredObjectClasses}
+	classes := installation.ReadClasses()
+	classes[0].Group = "changed.example.test"
+	if got := installation.ReadClasses()[0].Group; got != "widgets.example.test" {
+		t.Fatalf("ReadClasses exposed its backing slice: group = %q", got)
+	}
 }

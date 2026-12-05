@@ -95,6 +95,7 @@ type ControllerRetirement interface {
 type Installation struct {
 	components []ComponentResult
 	registry   *Registry
+	declared   []ObjectClass
 }
 
 // Components returns every evaluated component in install order.
@@ -115,6 +116,14 @@ func (i *Installation) Component(name string) (ComponentResult, bool) {
 // Registry returns the visibility projection of the active components.
 func (i *Installation) Registry() *Registry {
 	return i.registry
+}
+
+// ReadClasses returns every class a live component's package declares,
+// including classes a disabled, terminating or dependency-blocked component no
+// longer serves. Their objects stay stored, so the control plane keeps read
+// access for cleanup and retention (KOSD-C-19, KOSD-C-29).
+func (i *Installation) ReadClasses() []ObjectClass {
+	return append([]ObjectClass(nil), i.declared...)
 }
 
 // Install reads every live component, verifies its package, evaluates the
@@ -265,11 +274,11 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 			if err := gate.NoteReleaseBlocked(ctx, released.Component, blocking, released.Cause); err != nil {
 				return nil, err
 			}
-			return &Installation{components: assessment.Components, registry: assessment.Registry}, nil
+			return &Installation{components: assessment.Components, registry: assessment.Registry, declared: assessment.DeclaredObjectClasses}, nil
 		}
-		return &Installation{components: releasedAssessment.Components, registry: releasedAssessment.Registry}, nil
+		return &Installation{components: releasedAssessment.Components, registry: releasedAssessment.Registry, declared: releasedAssessment.DeclaredObjectClasses}, nil
 	}
-	return &Installation{components: assessment.Components, registry: assessment.Registry}, nil
+	return &Installation{components: assessment.Components, registry: assessment.Registry, declared: assessment.DeclaredObjectClasses}, nil
 }
 
 // componentRead is the live system component set one pass judges: the install

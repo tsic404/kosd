@@ -7,16 +7,30 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
+
+	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/kernel"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "authorize-reads" {
+		if err := runAuthorizeReads(os.Args[2:]); err != nil {
+			slog.Error("kos-control-plane authorize-reads stopped", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		slog.Error("kos-control-plane stopped", "error", err)
 		os.Exit(1)
@@ -39,4 +53,27 @@ func run() error {
 	}
 	defer process.Close()
 	return process.Serve()
+}
+
+// runAuthorizeReads runs the installation's read-grant controller. It is a
+// separate process with its own service account: the control-plane identity
+// never writes the cluster-scoped grant (KOSD-C-04).
+func runAuthorizeReads(args []string) error {
+	set := flag.NewFlagSet("authorize-reads", flag.ContinueOnError)
+	namespace := set.String("namespace", api.SystemNamespace, "namespace carrying the kernel read-group handoff")
+	interval := set.Duration("interval", 5*time.Second, "how often the controller reads the handoff")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	config, err := rest.InClusterConfig()
+	if err != nil {
+		return fmt.Errorf("read the in-cluster config: %w", err)
+	}
+	client, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return fmt.Errorf("build the dynamic client: %w", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return extension.RunReadGrantController(ctx, client, *namespace, *interval)
 }
