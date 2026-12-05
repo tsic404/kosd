@@ -60,6 +60,11 @@ type loopConfig struct {
 	Catalogue *catalogue.Service
 	// Artifacts resolves an extension package reference.
 	Artifacts extension.ArtifactSource
+	// Definitions reports whether the declared object classes are served by the
+	// object definitions in the cluster. The install pass holds a component out
+	// of the ready state until its class is served (ADR-046); nil leaves the
+	// readiness gate off.
+	Definitions extension.ObjectDefinitions
 	// Controllers is the extension controller set; it applies each component's
 	// enabled state and projects an unavailable controller's objects as
 	// Unknown (C-20, C-28).
@@ -265,7 +270,8 @@ func (l *kernelLoops) run(ctx context.Context) {
 
 // installInstaller builds the installer from the loop's stored config, exactly
 // as installLoop runs it. The stored config is what carries the reference gate
-// the component release needs (C-101, C-102).
+// the component release needs (C-101, C-102) and the definition source the
+// readiness gate reads (ADR-046).
 func (l *kernelLoops) installInstaller() *extension.Installer {
 	return &extension.Installer{
 		Dynamic:     l.config.Dynamic,
@@ -276,6 +282,7 @@ func (l *kernelLoops) installInstaller() *extension.Installer {
 		Webhook:     l.config.Webhook,
 		Controllers: l.config.Controllers,
 		References:  l.config.References,
+		Definitions: l.config.Definitions,
 		Publish:     l.config.Projection.Publish,
 		Log:         l.config.Logger,
 	}
