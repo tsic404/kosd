@@ -197,6 +197,13 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	for _, release := range releases {
 		heldNames[release.Name] = true
 	}
+	// A failed write must not starve the components behind it: every component
+	// still gets its status, inventory and registration in this pass, and the
+	// failed ones are retried on the next. Aborting the pass on the first error
+	// restarted it from the same first component every round once the client's
+	// request budget ran out mid-pass, which is the starvation the install
+	// channel must not have (C-28).
+	var writeErrors []error
 	for _, result := range assessment.Components {
 		object := read.objects[result.Name]
 		if object == nil {
@@ -204,7 +211,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		}
 		status := StatusFor(result, existingConditions(object))
 		if err := i.writeStatus(ctx, result.Name, status, object); err != nil {
-			return nil, err
+			writeErrors = append(writeErrors, err)
 		}
 		if result.HasVerifiedPackage {
 			// The inventory is the kernel's own registration, kept so a later
@@ -224,7 +231,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		}
 		if result.HasVerifiedPackage && result.HasMetDependencies && isContributing(result) {
 			if err := i.registerProvider(ctx, result, object); err != nil {
-				return nil, err
+				writeErrors = append(writeErrors, err)
 			}
 			continue
 		}
@@ -235,7 +242,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		// withdraws it only once the action clears (C-102).
 		if !heldNames[result.Name] && shouldClearRegistration(result, withdrawn[result.Name]) {
 			if err := i.clearRegistration(ctx, result.Name, object.GetUID()); err != nil {
-				return nil, err
+				writeErrors = append(writeErrors, err)
 			}
 		}
 	}
@@ -284,11 +291,11 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 			if err := gate.NoteReleaseBlocked(ctx, released.Component, blocking, released.Cause); err != nil {
 				return nil, err
 			}
-			return &Installation{components: assessment.Components, registry: assessment.Registry, declared: assessment.DeclaredObjectClasses}, nil
+			return &Installation{components: assessment.Components, registry: assessment.Registry, declared: assessment.DeclaredObjectClasses}, errors.Join(writeErrors...)
 		}
-		return &Installation{components: releasedAssessment.Components, registry: releasedAssessment.Registry, declared: releasedAssessment.DeclaredObjectClasses}, nil
+		return &Installation{components: releasedAssessment.Components, registry: releasedAssessment.Registry, declared: releasedAssessment.DeclaredObjectClasses}, errors.Join(writeErrors...)
 	}
-	return &Installation{components: assessment.Components, registry: assessment.Registry, declared: assessment.DeclaredObjectClasses}, nil
+	return &Installation{components: assessment.Components, registry: assessment.Registry, declared: assessment.DeclaredObjectClasses}, errors.Join(writeErrors...)
 }
 
 // componentRead is the live system component set one pass judges: the install

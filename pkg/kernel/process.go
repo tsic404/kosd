@@ -495,19 +495,40 @@ func resourcesOf(client discovery.DiscoveryInterface) map[schema.GroupKind]strin
 	return resources
 }
 
+// The client rate budget of the control-plane clients. client-go's default
+// (5 QPS, burst 10) is sized for a CLI, not for a process that writes every
+// installed component's status, inventory and registration in one install
+// pass: a full system-application set spends the pass deadline waiting on the
+// limiter, and the components behind the last one it served are cancelled.
+// 50/100 completes a full pass well inside installPassTimeout and leaves room
+// for the reconcile loops that share these clients.
+const (
+	controlPlaneQPS   = 50
+	controlPlaneBurst = 100
+)
+
 // clusterConfig builds the client configuration: the given kubeconfig, or the
 // service account the control plane runs under.
 func clusterConfig(kubeconfig string) (*rest.Config, error) {
+	var config *rest.Config
+	var err error
 	if kubeconfig != "" {
-		config, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+		config, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
 		if err != nil {
 			return nil, fmt.Errorf("read kubeconfig %s: %w", kubeconfig, err)
 		}
-		return config, nil
+	} else {
+		config, err = rest.InClusterConfig()
+		if err != nil {
+			return nil, fmt.Errorf("read the in-cluster configuration: %w", err)
+		}
 	}
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		return nil, fmt.Errorf("read the in-cluster configuration: %w", err)
+	// A deployment may size its own budget; only the unset default is raised.
+	if config.QPS <= 0 {
+		config.QPS = controlPlaneQPS
+	}
+	if config.Burst <= 0 {
+		config.Burst = controlPlaneBurst
 	}
 	return config, nil
 }

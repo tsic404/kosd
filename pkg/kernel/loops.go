@@ -310,10 +310,15 @@ func (l *kernelLoops) installLoop(ctx context.Context) {
 // produces is published under a second one: the pass context is cancelled as
 // soon as Install returns, so a publish that reused it would fail on every
 // request with context.Canceled (C-99).
+//
+// A pass that completed its reads returns an installation even when some
+// component write failed; those writes are retried by the next pass, so the
+// components that did settle are published instead of being withheld with the
+// failed one (C-28).
 func (l *kernelLoops) installPass(ctx context.Context, installer *extension.Installer) {
 	passCtx, cancel := context.WithTimeout(ctx, installPassTimeout)
 	installation, err := installer.Install(passCtx)
-	if err == nil {
+	if installation != nil {
 		// Publish the groups the served classes declare so the installation
 		// can grant the control-plane read access (KOSD-C-04, KOSD-C-79).
 		if readErr := extension.ReadGroups(passCtx, l.config.Kube, api.SystemNamespace, installation.ReadClasses()); readErr != nil {
@@ -321,9 +326,14 @@ func (l *kernelLoops) installPass(ctx context.Context, installer *extension.Inst
 		}
 	}
 	cancel()
-	if err != nil {
+	if installation == nil {
 		l.config.Logger.Error("extension install pass failed", "error", err)
 		return
+	}
+	if err != nil {
+		// The failing components keep their previous state and are retried
+		// next round; the rest of the pass is still served.
+		l.config.Logger.Error("extension install pass incomplete", "error", err)
 	}
 	// The classes are projected before the configuration that names them is
 	// written, so every entry the running kernel calls can be resolved by this
