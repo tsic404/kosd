@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsic404/kos-sdk/manifest"
+
 	"github.com/tsic404/kosd/pkg/apps"
 	"github.com/tsic404/kosd/pkg/catalogue"
 	"github.com/tsic404/kosd/pkg/controlplane"
@@ -115,7 +117,9 @@ type Shell struct {
 
 // StartShell serves the composed control plane over the cluster, with no
 // contributions active until a case publishes an install result. configure may
-// add the readers of products this build does not carry before it starts.
+// set the process seams a case judges, such as the installed packages or the
+// account source; it never supplies a product reader, so the pages a case reads
+// are the ones the production assembly registers.
 func (c *Cluster) StartShell(t *testing.T, configure ...func(*panel.Config)) *Shell {
 	t.Helper()
 	registry := &RegistrySource{}
@@ -142,7 +146,16 @@ func (c *Cluster) StartShell(t *testing.T, configure ...func(*panel.Config)) *Sh
 	// capability-missing until the case installs the product that owns it
 	// (C-22, C-53). The panel is assembled by the same entry the production
 	// process calls, so the registered readers are the production ones.
-	panelConfig := panel.Config{Dynamic: c.Dynamic, Audit: surface.Store, Now: surface.Clock.Now}
+	panelConfig := panel.Config{
+		Dynamic:      c.Dynamic,
+		Audit:        surface.Store,
+		Now:          surface.Clock.Now,
+		Catalogue:    catalogueService,
+		Settings:     settingsService,
+		Members:      storeMembers{store: surface.Store},
+		Terminal:     server,
+		Applications: func() []manifest.AppManifest { return panel.WindowApplications(registry.Apps()) },
+	}
 	for _, apply := range configure {
 		apply(&panelConfig)
 	}
@@ -249,4 +262,29 @@ func (s *Shell) SyncCatalogue(t *testing.T) {
 	if err := s.Catalogue.Sync(ctx); err != nil {
 		t.Fatalf("catalogue sync: %v", err)
 	}
+}
+
+// storeMembers reads the accounts the user page shows from the control-plane
+// database (SETTINGS-C-1).
+type storeMembers struct {
+	store *identity.Store
+}
+
+// ListAccounts implements kossettings.MemberSource.
+func (m storeMembers) ListAccounts(ctx context.Context) ([]identity.Account, error) {
+	users, err := m.store.ListUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	accounts := make([]identity.Account, 0, len(users))
+	for _, user := range users {
+		accounts = append(accounts, identity.Account{
+			Username:           user.Username,
+			Role:               user.Role,
+			Disabled:           user.Disabled,
+			MustChangePassword: user.MustChangePassword,
+			CreatedAt:          user.CreatedAt,
+		})
+	}
+	return accounts, nil
 }

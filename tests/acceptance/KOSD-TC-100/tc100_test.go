@@ -119,32 +119,14 @@ func TestTC100EveryPageRendersItsDeclaredItems(t *testing.T) {
 	createEvent(t, cluster, "shop-degraded", now.Add(-5*time.Minute))
 	createEvent(t, cluster, "shop-old", now.Add(-2*time.Hour))
 
-	storageReadings := &kosstorage.Readings{Dynamic: cluster.Dynamic}
-	networkReadings := &kosnetwork.Readings{Dynamic: cluster.Dynamic, Resolver: fixedResolver{}}
-	deviceReadings := &kosdevicemanager.Readings{Dynamic: cluster.Dynamic}
-	updaterReadings := &kosupdater.Readings{Dynamic: cluster.Dynamic}
-	settingsReadings := &kossettings.Readings{Dynamic: cluster.Dynamic}
 	artifacts := extension.MemoryArtifacts{}
-	// The diagnostics reader is not supplied here: the panel registers the
-	// product's own reader under its identifier, so the page values come from
-	// the same wiring the production process uses.
+	// The panel registers every product reader itself; a case supplies only the
+	// process seams a deployment has. Supplying a reader here is what hid the
+	// shipped-page gap this case exists to catch.
 	shell := cluster.StartShell(t, func(config *panel.Config) {
-		config.Products = []panel.Product{
-			{Identifier: kosstorage.Identifier, Readings: storageReadings},
-			{Identifier: kosnetwork.Identifier, Readings: networkReadings},
-			{Identifier: kosdevicemanager.Identifier, Readings: deviceReadings},
-			{Identifier: kosupdater.Identifier, Readings: updaterReadings},
-			{Identifier: kossettings.Identifier, Readings: settingsReadings},
-		}
+		config.Artifacts = artifacts
+		config.Resolver = fixedResolver{}
 	})
-	clock := shell.Accounts.Clock.Now
-	storageReadings.Now = clock
-	networkReadings.Now = clock
-	deviceReadings.Now = clock
-	updaterReadings.Now = clock
-	settingsReadings.Now = clock
-	settingsReadings.Members = accountRows{store: shell.Accounts.Store}
-	updaterReadings.Artifacts = artifacts
 
 	cluster.InstallPackageWith(t, "taskmanager", harness.TaskmanagerDeclaration(t), artifacts, shell.Retention())
 	cluster.InstallPackageWith(t, "storage", kosstorage.Declaration(), artifacts, shell.Retention())

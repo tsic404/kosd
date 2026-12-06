@@ -56,10 +56,14 @@ require (
 	github.com/prometheus/procfs v0.21.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
-	github.com/tsic404/kos-network v0.0.0-20261114004313-d957d2817f67 // indirect
-	github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97 // indirect
-	github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55 // indirect
-	github.com/tsic404/kos-updater v0.0.0-20261120205717-76256e6435d6 // indirect
+	github.com/tsic404/kos-appstore v0.0.0-20261204063837-f7a7c9891331 // indirect
+	github.com/tsic404/kos-console v0.0.0-20261204051612-6481edb1d7ee // indirect
+	github.com/tsic404/kos-network v0.0.0-20261204042729-b5f756a36eba // indirect
+	github.com/tsic404/kos-notification v0.0.0-20261204042717-f4f7b929b3bb // indirect
+	github.com/tsic404/kos-sdk v0.0.0-20261126125815-090da85139bf // indirect
+	github.com/tsic404/kos-settings v0.0.0-20261204073208-675753f7f3f8 // indirect
+	github.com/tsic404/kos-storage v0.0.0-20261204045833-4324dd5d2c7c // indirect
+	github.com/tsic404/kos-updater v0.0.0-20261204045208-67712ce384c9 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
 	go.yaml.in/yaml/v3 v3.0.4 // indirect
