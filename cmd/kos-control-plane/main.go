@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,6 +29,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "authorize-reads" {
 		if err := runAuthorizeReads(os.Args[2:]); err != nil {
 			slog.Error("kos-control-plane authorize-reads stopped", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "write-executor" {
+		if err := runWriteExecutor(os.Args[2:]); err != nil {
+			slog.Error("kos-control-plane write-executor stopped", "error", err)
 			os.Exit(1)
 		}
 		return
@@ -64,6 +72,9 @@ func runAuthorizeReads(args []string) error {
 	namespace := set.String("namespace", api.SystemNamespace, "namespace carrying the kernel read-group handoff")
 	packages := set.String("packages", install.PackageDirectory, "directory the installed components' packages are read from")
 	interval := set.Duration("interval", 5*time.Second, "how often the controller reconciles")
+	executorNamespace := set.String("executor-namespace", api.SystemNamespace, "namespace the extension executor's identity lives in")
+	var applications repeatedFlag
+	set.Var(&applications, "application", "application namespace the installation approved for extension writes; repeatable")
 	if err := set.Parse(args); err != nil {
 		return err
 	}
@@ -78,8 +89,22 @@ func runAuthorizeReads(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return extension.RunReadGrantController(ctx, client, extension.ReadGrantOptions{
-		Namespace: *namespace,
-		Interval:  *interval,
-		Artifacts: extension.DirectoryArtifacts{Root: *packages},
+		Namespace:         *namespace,
+		Interval:          *interval,
+		Artifacts:         extension.DirectoryArtifacts{Root: *packages},
+		Applications:      applications,
+		ExecutorNamespace: *executorNamespace,
 	})
+}
+
+// repeatedFlag collects a flag that may be given more than once.
+type repeatedFlag []string
+
+// String implements flag.Value.
+func (f *repeatedFlag) String() string { return strings.Join(*f, ",") }
+
+// Set implements flag.Value.
+func (f *repeatedFlag) Set(value string) error {
+	*f = append(*f, value)
+	return nil
 }

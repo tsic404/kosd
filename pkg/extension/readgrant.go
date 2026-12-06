@@ -157,6 +157,12 @@ type ReadGrantOptions struct {
 	Interval time.Duration
 	// Artifacts resolves a component's package reference to its bytes.
 	Artifacts ArtifactSource
+	// Applications are the application namespaces the installation approved;
+	// the extension write grants are scoped to them and to Namespace
+	// (ADM-C-54, KOSD-C-103).
+	Applications []string
+	// ExecutorNamespace is where the extension executor's identity lives.
+	ExecutorNamespace string
 	// Log records definition conflicts; nil discards them.
 	Log *slog.Logger
 }
@@ -213,7 +219,22 @@ func ReconcileReadGrant(ctx context.Context, client dynamic.Interface, options R
 	// role only when a declared class is actually served by its definition
 	// (ADR-046).
 	candidates := append(handoff, declaredDefinitionGroups(components)...)
-	return ApplyReadGrant(ctx, client, ControlPlaneRoleName, confirmedGroups(candidates, definitions.ServedGroups))
+	if err := ApplyReadGrant(ctx, client, ControlPlaneRoleName, confirmedGroups(candidates, definitions.ServedGroups)); err != nil {
+		return err
+	}
+	// The same installation identity keeps the dedicated user-write grants in
+	// step with the installed components (ADR-048, KOSD-C-103). A component
+	// disabled or deleted here loses its grants; a reinstall starts fresh.
+	installed, err := InstalledComponents(ctx, client, options.Artifacts)
+	if err != nil {
+		return err
+	}
+	namespaces := append([]string{options.Namespace}, options.Applications...)
+	return ReconcileWriteGrants(ctx, client, installed, WriteGrantOptions{
+		Namespaces:        namespaces,
+		ExecutorNamespace: options.ExecutorNamespace,
+		Log:               options.Log,
+	})
 }
 
 // readHandoffGroups reads the groups the kernel published for the installed

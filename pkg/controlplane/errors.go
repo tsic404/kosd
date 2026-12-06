@@ -72,6 +72,10 @@ const (
 	CodeReferenceGateUnavailable = "reference_gate_unavailable"
 	// CodeWriteFailed marks a write the cluster refused or failed.
 	CodeWriteFailed = "write_failed"
+	// CodeExtensionWriteUnavailable marks an extension write the executor could
+	// not take before acceptance. It is retryable and leaves no object or
+	// placeholder behind (KOSD-C-104).
+	CodeExtensionWriteUnavailable = "extension_write_unavailable"
 	// CodeInternal marks a failure on this side of the API.
 	CodeInternal = "internal"
 	// CodeUnauthenticated marks a request that carries no usable session
@@ -219,7 +223,7 @@ func (e *Error) status() int {
 	case CodeDatabaseUnavailable, CodeServiceUnavailable, CodeReferenceGateUnavailable, CodeOwnershipCheckFailed, CodeReadOnly, CodeStorageFull,
 		CodeTerminalNodeUnreachable, CodeTerminalExecutorUnavailable,
 		CodeTerminalCredentialBoundaryUnavailable, CodeTerminalAuditUnavailable,
-		CodeTerminalTargetSourceUnavailable:
+		CodeTerminalTargetSourceUnavailable, CodeExtensionWriteUnavailable:
 		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError

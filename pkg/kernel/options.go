@@ -100,6 +100,13 @@ type Options struct {
 	// request's terminal record (C-101); empty leaves every pending write
 	// unknown, which keeps uninstalls blocked rather than releasing them.
 	AuditLogPath string
+	// ExtensionWriterURL is the extension executor's write endpoint; empty
+	// leaves extension writes on the control plane's own identity, which only a
+	// read-only or test assembly may do (ADR-048).
+	ExtensionWriterURL string
+	// ServiceAccountTokenFile is this process's own service-account token file;
+	// the executor authenticates the caller by it.
+	ServiceAccountTokenFile string
 	// ControllerSource resolves the implementation this process hosts for one
 	// declared extension controller (KOSD-C-20). This binary links none: a
 	// declared controller stays unavailable until a first-party backend that
@@ -131,6 +138,8 @@ func ParseOptions(args []string) (Options, error) {
 	flags.StringVar(&options.WebhookURL, "webhook-url", "", "address the running kernel calls for reference admission")
 	flags.StringVar(&options.WebhookService, "webhook-service", "", "in-cluster reference admission service as namespace/name:port")
 	flags.StringVar(&options.AuditLogPath, "audit-log", "", "running kernel audit log the reference gate reads for request terminal records")
+	flags.StringVar(&options.ExtensionWriterURL, "extension-writer-url", "", "extension executor write endpoint; empty keeps extension writes on this process's identity (ADR-048)")
+	flags.StringVar(&options.ServiceAccountTokenFile, "service-account-token-file", "/var/run/secrets/kubernetes.io/serviceaccount/token", "this process's service-account token file the executor authenticates the caller by")
 	if err := flags.Parse(args); err != nil {
 		return Options{}, fmt.Errorf("parse arguments: %w", err)
 	}

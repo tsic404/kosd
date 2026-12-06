@@ -50,6 +50,35 @@ func (s *Server) stagePlaceholder(ctx context.Context, object desiredObject, ide
 	labels[PlaceholderLabel] = "true"
 	labels[PlaceholderPlanLabel] = identity
 	placeholder.SetLabels(labels)
+	if staged, handled, failure := s.submitExtension(ctx, VerbCreate, object.Type, object.Ref, placeholder.Object, "", "", ""); handled {
+		if failure == nil {
+			if staged != "" {
+				return staged, nil
+			}
+			existing, readErr := s.awaitObject(ctx, object.Type, object.Ref)
+			if readErr != nil {
+				return "", s.writeFailure(ctx, object.Type, readErr, object.Ref)
+			}
+			return types.UID(textIn(existing.Object, "metadata", "uid")), nil
+		}
+		if failure.Code != CodeConflict && failure.Code != CodeObjectExists {
+			return "", failure
+		}
+		existing, readErr := s.source.Get(ctx, object.Type, object.Ref.Namespace, object.Ref.Name)
+		if readErr != nil {
+			return "", s.writeFailure(ctx, object.Type, readErr, object.Ref)
+		}
+		if existing.Object == nil || labelsOf(existing.Object)[PlaceholderLabel] == "" || labelsOf(existing.Object)[PlaceholderPlanLabel] != identity {
+			return "", (&Error{
+				Code:               CodeObjectExists,
+				Message:            "对象 " + object.Ref.String() + " 已被另一个写入创建，本次批量创建不覆盖它",
+				Stage:              StageApply,
+				RequiresUserAction: true,
+				SideEffects:        SideEffectsNone,
+			}).about(object.Ref)
+		}
+		return types.UID(textIn(existing.Object, "metadata", "uid")), nil
+	}
 	created, err := resource.Create(ctx, placeholder, metav1.CreateOptions{})
 	if err == nil {
 		return created.GetUID(), nil
@@ -109,6 +138,9 @@ func (s *Server) materializePlaceholder(ctx context.Context, object desiredObjec
 			updated.SetLabels(labels)
 		}
 	}
+	if _, handled, failure := s.submitExtension(ctx, VerbUpdate, object.Type, object.Ref, updated.Object, current.GetResourceVersion(), "", ""); handled {
+		return failure
+	}
 	if _, err := resource.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
 		return s.writeFailure(ctx, object.Type, err, object.Ref)
 	}
@@ -120,6 +152,31 @@ func (s *Server) materializePlaceholder(ctx context.Context, object desiredObjec
 // The condition goes through the status subresource when the class serves it, and
 // through the object itself otherwise.
 func (s *Server) recordFailure(ctx context.Context, object desiredObject, staged types.UID, failure *Error) {
+	reason := failure.Code
+	if reason == "" {
+		reason = CodeWriteFailed
+	}
+	if s.extensionClass(object.Type) {
+		// The result belongs to the object this plan accepted: a staged
+		// placeholder of a create or the stored object of an update. The
+		// trusted entry checks that identity before the executor records it,
+		// so another plan's state is left alone (KOSD-C-05, KOSD-C-105).
+		current, err := s.source.Get(ctx, object.Type, object.Ref.Namespace, object.Ref.Name)
+		if err != nil {
+			s.log.Error("read the placeholder to record a failure", "object", object.Ref.String(), "error", err)
+			return
+		}
+		if staged != "" && types.UID(textIn(current.Object, "metadata", "uid")) != staged {
+			s.log.Warn("skip recording a failure on an object this plan does not own", "object", object.Ref.String())
+			return
+		}
+	}
+	if _, handled, err := s.submitExtension(ctx, VerbFailure, object.Type, object.Ref, nil, "", object.Ref.Name, reason); handled {
+		if err != nil {
+			s.log.Error("record the failure result through the executor", "object", object.Ref.String(), "error", err.Message)
+		}
+		return
+	}
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
 	current, err := resource.Get(ctx, object.Ref.Name, metav1.GetOptions{})
 	if err != nil {
@@ -131,10 +188,6 @@ func (s *Server) recordFailure(ctx context.Context, object desiredObject, staged
 		// plan's failure onto it would relabel another writer's state (C-05).
 		s.log.Warn("skip recording a failure on an object this plan does not own", "object", object.Ref.String())
 		return
-	}
-	reason := failure.Code
-	if reason == "" {
-		reason = CodeWriteFailed
 	}
 	conditions, _, _ := unstructured.NestedSlice(current.Object, "status", "conditions")
 	conditions = append(conditions, map[string]any{
@@ -168,4 +221,26 @@ func placeholderOf(object map[string]any) bool {
 	labels, _ := metadata["labels"].(map[string]any)
 	value, _ := labels[PlaceholderLabel].(string)
 	return value != ""
+}
+
+// labelsOf reads the labels of one stored object.
+func labelsOf(object map[string]any) map[string]string {
+	metadata, _ := object["metadata"].(map[string]any)
+	raw, _ := metadata["labels"].(map[string]any)
+	labels := make(map[string]string, len(raw))
+	for key, value := range raw {
+		if text, ok := value.(string); ok {
+			labels[key] = text
+		}
+	}
+	return labels
+}
+
+// textIn reads one nested string from a stored object.
+func textIn(object map[string]any, path ...string) string {
+	value, _, err := unstructured.NestedString(object, path...)
+	if err != nil {
+		return ""
+	}
+	return value
 }
