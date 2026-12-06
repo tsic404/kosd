@@ -3,6 +3,8 @@ package controlplane
 import (
 	"context"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/tsic404/kosd/pkg/endpoint"
@@ -18,6 +20,13 @@ const TargetAppImmutable = "spec.targetApp 创建后不可修改"
 // selector syntax. The API is the write path that refuses an illegal shape; the
 // reconciler marks an object that bypassed the API instead of admitting it.
 func (s *Server) validateDesired(ctx context.Context, object desiredObject) *Error {
+	// The executor writes the terminal result of an accepted extension write;
+	// a user or an extension controller submitting it is refused (KOSD-C-105).
+	if annotations, _, err := unstructured.NestedStringMap(object.Object.Object, "metadata", "annotations"); err == nil {
+		if _, present := annotations[WriteFailureAnnotation]; present {
+			return invalidField("写入不得设置扩展写入的失败结果注解").about(object.Ref)
+		}
+	}
 	if object.Ref.Kind == "BackupPolicy" {
 		raw := nestedText(object.Object.Object, "spec", "selector")
 		if raw == "" {

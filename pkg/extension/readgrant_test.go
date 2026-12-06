@@ -131,10 +131,13 @@ func TestApplyReadGrantDoesNotWriteAnUnchangedRole(t *testing.T) {
 // readGrantListKinds lets the fake client list every resource one reconcile
 // reads.
 var readGrantListKinds = map[schema.GroupVersionResource]string{
-	{Version: "v1", Resource: "configmaps"}:                                   "ConfigMapList",
-	{Version: "v1", Resource: "clusterroles"}:                                 "ClusterRoleList",
-	{Group: definitionsGroup, Version: "v1", Resource: definitionsResource}:   "CustomResourceDefinitionList",
-	{Group: "kos.tsic.top", Version: "v1beta1", Resource: "systemcomponents"}: "SystemComponentList",
+	{Version: "v1", Resource: "configmaps"}:                                              "ConfigMapList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}:        "ClusterRoleList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}:               "RoleList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}:        "RoleBindingList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}: "ClusterRoleBindingList",
+	{Group: definitionsGroup, Version: "v1", Resource: definitionsResource}:              "CustomResourceDefinitionList",
+	{Group: "kos.tsic.top", Version: "v1beta1", Resource: "systemcomponents"}:            "SystemComponentList",
 }
 
 // readGrantRole is the control-plane role the controller rewrites.

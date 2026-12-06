@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -82,6 +83,9 @@ type AuditRecord struct {
 	// Extension is the identifier of the extension declaring the object's
 	// class; empty for a kernel object (C-14).
 	Extension string `json:"extension,omitempty"`
+	// Executor names the independent identity that submitted an extension-class
+	// write; empty for a write the control plane carried out itself (ADR-048).
+	Executor string `json:"executor,omitempty"`
 	// OccurredAt is when the attempt happened.
 	OccurredAt time.Time `json:"occurredAt"`
 }
@@ -136,6 +140,13 @@ func (s *Server) actorOfGrant(ctx context.Context, grant Grant) string {
 // context the write itself runs on: an accepted write outlives its client
 // (C-12), so the record must not be bound to the request context.
 func (s *Server) audit(ctx context.Context, actor, extension string, ref ObjectRef, verb, result string) {
+	// An extension-class write is submitted by the executor identity, so the
+	// record names both the user and the identity that carried it out
+	// (KOSD-AC-90, ADR-048). The kernel path stays the control plane's own.
+	executor := ""
+	if s.extensionWriter != nil && ref.Group != "" && ref.Group != api.Group {
+		executor = ExtensionExecutorIdentity
+	}
 	if verb == "" {
 		return
 	}
@@ -146,6 +157,7 @@ func (s *Server) audit(ctx context.Context, actor, extension string, ref ObjectR
 		Result:     result,
 		Source:     SourceAPI,
 		Extension:  extension,
+		Executor:   executor,
 		OccurredAt: s.now().UTC(),
 	})
 }

@@ -386,6 +386,7 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":9443",
 			"-audit-log", AuditLogPath,
 			"-token-table-dir", TokenTableDirectory,
+			"-extension-writer-url", "http://" + WriteExecutorName + "." + plan.Namespace + ".svc:9444",
 			"-database", DatabasePath,
 		},
 	}

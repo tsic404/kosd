@@ -40,6 +40,7 @@ import (
 	terminalpkg "github.com/tsic404/kosd/pkg/terminal"
 	"github.com/tsic404/kosd/pkg/upgrade"
 	"github.com/tsic404/kosd/pkg/write"
+	"github.com/tsic404/kosd/pkg/writeexec"
 )
 
 // Process is one running control-plane process: the read projection served over
@@ -238,11 +239,19 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		return minutes, nil
 	}
 	authorizer := identity.Authorizer{Policy: &access.Policy{Objects: controlplane.NewClusterSource(dynamicClient), Extensions: projection}}
+	extensionWriter, err := extensionWriterClient(options)
+	if err != nil {
+		windowTokens.Close()
+		store.Close()
+		return nil, err
+	}
 	domain, err := controlplane.New(controlplane.Config{
-		Dynamic:     dynamicClient,
-		Extensions:  projection,
-		Controllers: controllers,
-		Catalogue:   catalogueService,
+		Dynamic:           dynamicClient,
+		Extensions:        projection,
+		ExtensionInstalls: projection,
+		ExtensionWriter:   extensionWriter,
+		Controllers:       controllers,
+		Catalogue:         catalogueService,
 		// The release judge reads the live declaration, the registered inventory
 		// and the dependency edges, so the control plane can refuse the three
 		// blocked states separately (KOSD-C-102).
@@ -531,4 +540,33 @@ func clusterConfig(kubeconfig string) (*rest.Config, error) {
 		config.Burst = controlPlaneBurst
 	}
 	return config, nil
+}
+
+// extensionWriterClient builds the executor client the production assembly uses
+// for extension-class user writes (ADR-048). A configured executor whose caller
+// token cannot be read stops the process: extension writes must not silently
+// fall back to the control plane's own identity (KOSD-C-104).
+func extensionWriterClient(options Options) (controlplane.ExtensionWriter, error) {
+	if options.ExtensionWriterURL == "" {
+		return nil, nil
+	}
+	// The caller token is read per request: a projected service-account token
+	// rotates, and a deployment outside a pod has no token file until one is
+	// mounted. A missing token makes extension writes unavailable, not the
+	// process unavailable (KOSD-C-104).
+	return &writeexec.Client{
+		URL:             strings.TrimSuffix(options.ExtensionWriterURL, "/"),
+		CallerTokenFile: options.ServiceAccountTokenFile,
+		Session: func(ctx context.Context) (string, string, string, bool) {
+			session, ok := identity.FromContext(ctx)
+			if !ok {
+				return "", "", "", false
+			}
+			token, ok := identity.TokenFromContext(ctx)
+			if !ok {
+				return "", "", "", false
+			}
+			return session.Username, string(session.Role), token, true
+		},
+	}, nil
 }

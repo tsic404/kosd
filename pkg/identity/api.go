@@ -122,7 +122,7 @@ func (a *API) protect(next http.Handler) http.Handler {
 			controlplane.WriteError(w, failureFor(ErrUnavailable))
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withSession(r.Context(), session)))
+		next.ServeHTTP(w, r.WithContext(withSessionToken(withSession(r.Context(), session), token)))
 	})
 }
 
@@ -681,6 +681,23 @@ func withSession(ctx context.Context, session Session) context.Context {
 func FromContext(ctx context.Context) (Session, bool) {
 	session, ok := ctx.Value(sessionContextKey{}).(Session)
 	return session, ok
+}
+
+// sessionTokenKey is private so no other package can forge the original token.
+type sessionTokenKey struct{}
+
+// withSessionToken keeps the raw bearer token next to the resolved session: the
+// extension executor re-verifies that same session independently before it
+// submits a user write (KOSD-C-104).
+func withSessionToken(ctx context.Context, token string) context.Context {
+	return context.WithValue(ctx, sessionTokenKey{}, token)
+}
+
+// TokenFromContext returns the raw bearer token the identity middleware
+// verified. It is absent for an application token, which never writes.
+func TokenFromContext(ctx context.Context) (string, bool) {
+	token, ok := ctx.Value(sessionTokenKey{}).(string)
+	return token, ok && token != ""
 }
 
 // sessionResponse is the session as a caller reads it; the remaining bounds are

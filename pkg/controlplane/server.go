@@ -44,6 +44,9 @@ const (
 	// (C-64): an application's events follow C-59, while every other object's
 	// events reach only the global Owner and the member owning the object.
 	VerbEventRead Verb = "event-read"
+	// VerbFailure records the terminal result of one accepted extension write on
+	// its placeholder; it is the executor's action, never a caller's (KOSD-C-105).
+	VerbFailure Verb = "failure"
 	// VerbDeletePod deletes one Pod of an application's runtime (C-77). The
 	// Pod is not a KOS object, so the request is judged as a write to the
 	// application that owns it, and the audit verb stays distinct from the
@@ -154,6 +157,14 @@ type Config struct {
 	// Extensions resolves the object classes active extension components
 	// declare (C-19); nil serves kernel kinds only.
 	Extensions ExtensionKinds
+	// ExtensionInstalls resolves the install instance of one extension class,
+	// so a write binds to it (KOSD-C-103).
+	ExtensionInstalls ExtensionInstallSource
+	// ExtensionWriter submits extension-class user writes through the
+	// installation's executor identity (ADR-048). A nil value keeps the
+	// pre-ADR path, which only a read-only or test assembly may use: the
+	// production assembly always wires the executor (KOSD-C-103).
+	ExtensionWriter ExtensionWriter
 	// Controllers projects the status of extension objects whose controller is
 	// unavailable (C-20); nil shows every stored status as observed.
 	Controllers ControllerAvailability
@@ -229,6 +240,8 @@ type Server struct {
 	source            ObjectSource
 	readSource        ObjectSource
 	extensions        ExtensionKinds
+	extensionInstalls ExtensionInstallSource
+	extensionWriter   ExtensionWriter
 	controllers       ControllerAvailability
 	discoveries       DiscoverySources
 	authorizer        Authorizer
@@ -264,6 +277,8 @@ func New(config Config) (*Server, error) {
 		dynamic:           config.Dynamic,
 		source:            config.Source,
 		extensions:        config.Extensions,
+		extensionInstalls: config.ExtensionInstalls,
+		extensionWriter:   config.ExtensionWriter,
 		controllers:       config.Controllers,
 		discoveries:       config.Discoveries,
 		authorizer:        config.Authorizer,
@@ -596,6 +611,11 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure)
 		return
 	}
+	// The executor re-verifies the original session, so this context must keep
+	// the request's values; a background parent would drop the token and the
+	// write would be refused as unauthenticated (KOSD-C-104).
+	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
+	defer cancel()
 	actor := s.actorOfGrant(r.Context(), grant)
 	// The API is the writer of spec.owner: the seam returns the value the
 	// session may create under (C-60), and a submitted value never stands.
@@ -603,9 +623,6 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure)
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.operations, s.timeout)
-	defer cancel()
-
 	if s.refuseFullStorage(w, ctx, object) {
 		return
 	}
@@ -713,7 +730,9 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure)
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.operations, s.timeout)
+	// The executor re-verifies the original session, so this context must keep
+	// the request's values (KOSD-C-104).
+	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 
 	current, err := s.source.Get(ctx, object.Type, namespace, name)
@@ -806,7 +825,9 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := ObjectRef{Group: objectType.Group, Kind: objectType.Kind, Namespace: namespace, Name: name}
-	ctx, cancel := context.WithTimeout(s.operations, s.timeout)
+	// The executor re-verifies the original session, so this context must keep
+	// the request's values (KOSD-C-104).
+	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
 	current, err := s.source.Get(ctx, objectType, namespace, name)
 	var stored map[string]any
@@ -880,7 +901,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// The seam reads the session from the request's own context, while the plan's
 	// reads run on the operation context so a client that disconnects before the
 	// answer is accepted cannot stop the work (C-12, C-59).
-	ctx, cancel := context.WithTimeout(s.operations, s.timeout)
+	ctx, cancel := s.operationContext(r.Context())
 	plan, desired, grants, failure := s.buildPlan(ctx, r.Context(), VerbApply, request)
 	if failure != nil {
 		cancel()
@@ -899,10 +920,26 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Plan: plan})
 }
 
+// operationContext derives the context one accepted write runs on. It keeps the
+// request's values -- the verified session the executor re-checks -- while a
+// client that disconnects cannot stop accepted work (C-12) and the process
+// shutdown still can (KOSD-C-104).
+func (s *Server) operationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), s.timeout)
+	stop := context.AfterFunc(s.operations, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // create writes one object. A create whose object already holds the same
 // desired state is not an error: repeating a write must converge, not fork
 // (C-12).
 func (s *Server) create(ctx context.Context, object desiredObject) *Error {
+	if _, handled, failure := s.submitExtension(ctx, VerbCreate, object.Type, object.Ref, object.Object.Object, "", "", ""); handled {
+		return failure
+	}
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
 	if _, err := resource.Create(ctx, object.Object, metav1.CreateOptions{}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
@@ -953,6 +990,9 @@ func (s *Server) updateAt(ctx context.Context, object desiredObject, current *un
 	if expected != "" {
 		updated.SetResourceVersion(expected)
 	}
+	if _, handled, failure := s.submitExtension(ctx, VerbUpdate, object.Type, object.Ref, updated.Object, expected, "", ""); handled {
+		return false, failure
+	}
 	if _, err := resource.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
 		if apierrors.IsConflict(err) {
 			return true, s.writeFailure(ctx, object.Type, err, object.Ref)
@@ -966,6 +1006,23 @@ func (s *Server) updateAt(ctx context.Context, object desiredObject, current *un
 // judge: an update that landed since the caller read the object stops the
 // delete instead of being destroyed by it (C-05).
 func (s *Server) delete(ctx context.Context, object ObjectType, ref ObjectRef, expected string) *Error {
+	if s.extensionClass(object) {
+		// A batch delete names no version; the executor needs one, so the read
+		// the control plane already holds supplies it (KOSD-C-05, KOSD-C-104).
+		if expected == "" {
+			current, err := s.source.Get(ctx, object, ref.Namespace, ref.Name)
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return s.readFailure(err, ref)
+			}
+			expected = textIn(current.Object, "metadata", "resourceVersion")
+		}
+	}
+	if _, handled, failure := s.submitExtension(ctx, VerbDelete, object, ref, nil, expected, "", ""); handled {
+		return failure
+	}
 	resource := resourceOf(s.dynamic, object, ref.Namespace)
 	current, err := resource.Get(ctx, ref.Name, metav1.GetOptions{})
 	if err != nil {

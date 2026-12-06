@@ -266,6 +266,10 @@ spec:
         - /var/log/kubernetes/audit/audit.log
         - -token-table-dir
         - /var/lib/kos/app-tokens
+        # Extension-class user writes are submitted by the installation's
+        # executor identity, never by this process (ADR-048).
+        - -extension-writer-url
+        - http://kos-extension-writer.kos-system.svc:9444
         - -database
         - /var/lib/kosd/data/kos.db
         image: ghcr.io/tsic404/kos-control-plane:v0.1.0

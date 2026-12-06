@@ -34,6 +34,7 @@ type Registry struct {
 	// acts for one component can refuse an uninstalled identifier (KOSD-F-16).
 	identifiers map[string]bool
 	declaredBy  map[GroupKind]string
+	installs    map[GroupKind]ClassInstall
 	writers     map[GroupKind][]write.Role
 	// reads maps an extension identifier to the read permissions it declares
 	// (KOSD-C-85).
@@ -122,6 +123,25 @@ func (r *Registry) DeclaredBy(group, kind string) (string, bool) {
 	}
 	identifier, ok := r.declaredBy[GroupKind{Group: group, Kind: kind}]
 	return identifier, ok
+}
+
+// ClassInstall identifies the install instance and declaration version one
+// served class belongs to (KOSD-C-103). A user write is bound to both, so a
+// request from an old install instance cannot be submitted after a reinstall.
+type ClassInstall struct {
+	Identifier  string
+	Component   string
+	UID         string
+	Declaration string
+}
+
+// InstallOf returns the install instance one served class belongs to.
+func (r *Registry) InstallOf(group, kind string) (ClassInstall, bool) {
+	if r == nil {
+		return ClassInstall{}, false
+	}
+	install, ok := r.installs[GroupKind{Group: group, Kind: kind}]
+	return install, ok
 }
 
 // ObjectWriters returns the session roles an extension declared for writing its
@@ -411,6 +431,7 @@ type activated struct {
 	name             string
 	loaded           Loaded
 	uid              string
+	digest           string
 	disableBlockedBy []string
 }
 
@@ -427,6 +448,7 @@ func buildRegistry(components []activated) (*Registry, map[string]Contributions,
 		preferenceKeys: map[string][]string{},
 		identifiers:    map[string]bool{},
 		declaredBy:     map[GroupKind]string{},
+		installs:       map[GroupKind]ClassInstall{},
 		writers:        map[GroupKind][]write.Role{},
 		reads:          map[string][]access.DeclaredRead{},
 		appOrigins:     map[string]map[string]string{},
@@ -452,6 +474,12 @@ func buildRegistry(components []activated) (*Registry, map[string]Contributions,
 			serving[key] = component.name
 			registry.classes[key] = class
 			registry.declaredBy[key] = component.loaded.Identifier
+			registry.installs[key] = ClassInstall{
+				Identifier:  component.loaded.Identifier,
+				Component:   component.name,
+				UID:         component.uid,
+				Declaration: component.digest,
+			}
 			registry.objectOrder = append(registry.objectOrder, key)
 			kept = append(kept, class)
 		}

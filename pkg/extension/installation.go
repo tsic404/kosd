@@ -264,6 +264,7 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 			name:          request.Name,
 			uid:           request.UID,
 			loaded:        loaded,
+			digest:        result.Digest,
 			isDisabled:    request.IsDisabled,
 			wasDisabled:   request.WasDisabled,
 			isTerminating: request.IsTerminating,
@@ -495,6 +496,7 @@ type candidate struct {
 	wasDisabled      bool
 	isTerminating    bool
 	disableBlockedBy []string
+	digest           string
 }
 
 // activate runs the dependency fixpoint: a component joins the active set only
@@ -511,7 +513,7 @@ func activate(candidates []candidate) ([]activated, []candidate) {
 				remaining = append(remaining, component)
 				continue
 			}
-			active = append(active, activated{name: component.name, uid: component.uid, loaded: component.loaded, disableBlockedBy: component.disableBlockedBy})
+			active = append(active, activated{name: component.name, uid: component.uid, digest: component.digest, loaded: component.loaded, disableBlockedBy: component.disableBlockedBy})
 		}
 		if len(remaining) == len(pending) {
 			return active, remaining

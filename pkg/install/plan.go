@@ -23,6 +23,9 @@ const (
 	InstallerServiceAccount = "kos-installer"
 	// ControlPlaneServiceAccount is the identity the control plane runs as.
 	ControlPlaneServiceAccount = "kos-control-plane"
+	// WriteExecutorName is the extension executor's workload and service: the
+	// identity that submits extension-class user writes (ADR-048).
+	WriteExecutorName = "kos-extension-writer"
 	// DefaultImage is the control-plane image a plan that names none renders.
 	// It is pinned rather than floating, so an installation is reproducible.
 	DefaultImage = "ghcr.io/tsic404/kos-control-plane:v0.1.0"

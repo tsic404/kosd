@@ -195,6 +195,31 @@ func Open(ctx context.Context, options OpenOptions) (*Store, error) {
 	return store, nil
 }
 
+// OpenReadOnly opens an existing database without the right to change it. The
+// extension executor verifies sessions with this handle: it reads the same
+// records the control plane wrote, and a client cannot make it mint one
+// (KOSD-C-104).
+func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("identity: a database path is required")
+	}
+	resolved, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("identity: resolve database path: %w", err)
+	}
+	db, err := sql.Open("sqlite", readOnlyDSN(resolved))
+	if err != nil {
+		return nil, fmt.Errorf("identity: open database read-only: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("identity: connect database read-only: %w", err)
+	}
+	return &Store{db: db, path: resolved, now: time.Now}, nil
+}
+
 // writableDSN builds the SQLite URI. WAL keeps a reader working while the
 // exporter snapshots; foreign keys make account deletion drop sessions and
 // preferences with it.

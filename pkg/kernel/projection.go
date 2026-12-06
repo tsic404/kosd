@@ -58,6 +58,21 @@ func (p *Projection) ObjectClass(group, kind string) (controlplane.ExtensionObje
 	return p.Registry().ObjectClass(group, kind)
 }
 
+// InstallOf implements controlplane.ExtensionInstallSource: the install
+// instance a served class belongs to (KOSD-C-103).
+func (p *Projection) InstallOf(group, kind string) (controlplane.ExtensionInstall, bool) {
+	install, ok := p.Registry().InstallOf(group, kind)
+	if !ok {
+		return controlplane.ExtensionInstall{}, false
+	}
+	return controlplane.ExtensionInstall{
+		Identifier:  install.Identifier,
+		Component:   install.Component,
+		UID:         install.UID,
+		Declaration: install.Declaration,
+	}, true
+}
+
 // Settings implements settings.Declarations.
 func (p *Projection) Settings() []extension.Setting { return p.Registry().Settings() }
 
