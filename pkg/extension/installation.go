@@ -45,6 +45,9 @@ const (
 	// ConditionDisableBlocked reports a disable request a dependent keeps from
 	// taking effect (C-28).
 	ConditionDisableBlocked = "DisableBlocked"
+	// ConditionControllerReady reports whether the installation-managed backend
+	// of this component's declared controllers is serving rounds (KOSD-C-110).
+	ConditionControllerReady = "ControllerReady"
 )
 
 // Reasons a component condition or a blocked reconcile carries.
@@ -65,6 +68,17 @@ const (
 	ReasonInstalled             = "Installed"
 	ReasonTerminating           = "Terminating"
 	ReasonDisableBlocked        = "DisableBlocked"
+	// ControllerReady reasons (KOSD-C-110). Ready is the only True value; every
+	// other reason names why the backend cannot serve, or why that cannot be
+	// verified.
+	ReasonControllerReady          = "Ready"
+	ReasonControllerRuntimeMissing = "ControllerRuntimeMissing"
+	ReasonControllerStarting       = "ControllerStarting"
+	ReasonControllerUnsupported    = "ControllerUnsupported"
+	ReasonControllerUnavailable    = "ControllerUnavailable"
+	ReasonControllerStopping       = "ControllerStopping"
+	ReasonControllerStopped        = "ControllerStopped"
+	ReasonControllerUnobserved     = "ControllerUnobserved"
 )
 
 // Request is one install request read from a live system component (C-17).
@@ -135,6 +149,10 @@ type ComponentResult struct {
 	// Reason and Message explain a phase other than Ready.
 	Reason  string
 	Message string
+	// ControllerReady is the readiness the installer computed for this
+	// component's declared controllers (KOSD-C-110); nil leaves the stored
+	// condition untouched.
+	ControllerReady *metav1.Condition
 }
 
 // Assessment is the outcome of one install evaluation over every live
@@ -586,6 +604,15 @@ func StatusFor(result ComponentResult, existing []metav1.Condition) v1beta1.Obje
 			ConditionDisableBlocked, metav1.ConditionTrue, result.Generation, ReasonDisableBlocked,
 			"停用被依赖阻塞：依赖者 "+strings.Join(result.DisableBlockedBy, ", "),
 		))
+	}
+	if result.ControllerReady != nil {
+		ready := *result.ControllerReady
+		ready.Type = ConditionControllerReady
+		ready.ObservedGeneration = result.Generation
+		conditions = state.Set(conditions, ready)
+	} else if len(result.Contributions.Controllers) == 0 {
+		// A component that declares no controller keeps no stale readiness.
+		conditions = withoutCondition(conditions, ConditionControllerReady)
 	}
 	return v1beta1.ObjectStatus{
 		Phase:      result.Phase,

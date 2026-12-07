@@ -89,6 +89,11 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		return nil, fmt.Errorf("build run kernel client: %w", err)
 	}
+	switch options.ControllerRuntimeMode {
+	case "", ControllerRuntimeExternal:
+	default:
+		return nil, fmt.Errorf("unknown -controller-runtime %q: want empty or external", options.ControllerRuntimeMode)
+	}
 	var executor controlplane.TerminalExecutor
 	switch options.TerminalExecutor {
 	case "":
@@ -137,6 +142,23 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// The upgrade preflight record shares the control-plane database with the
 	// accounts, and its two writes are the Owner's (KOSD-C-59, KOSD-C-88).
 	resources := resourcesOf(discoveryClient)
+	// The installation registers the controller backends it started; this
+	// process probes them and dispatches their reconcile triggers (ADR-049).
+	// A process that hosts its own implementation supplies ControllerSource and
+	// keeps its readiness out of this installation-owned seam.
+	runtimeManager := NewRuntimeManager(RuntimeManagerOptions{
+		Kube:        kubeClient,
+		Definitions: extension.ClusterDefinitions{Client: dynamicClient},
+		Resources:   resources,
+		Unsupported: options.ControllerRuntimeMode != "",
+		Log:         logger,
+	})
+	var controllerReadiness extension.ControllerReadiness
+	controllerSource := options.ControllerSource
+	if controllerSource == nil {
+		controllerReadiness = runtimeManager
+		controllerSource = runtimeManager.Dispatch
+	}
 	kernelWriter := &write.Writer{Dynamic: dynamicClient, Resources: resources}
 	endpoint, certificate, err := webhookEndpoint(options.WebhookAddress, options.WebhookURL, options.WebhookService)
 	if err != nil {
@@ -204,7 +226,8 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Artifacts:        artifacts,
 		Definitions:      extension.ClusterDefinitions{Client: dynamicClient},
 		Controllers:      controllers,
-		ControllerSource: options.ControllerSource,
+		ControllerSource: controllerSource,
+		Readiness:        controllerReadiness,
 		Ordering:         ordering,
 		Webhook:          webhookOf(endpoint),
 		BackupRoot:       options.BackupRoot,
@@ -364,6 +387,14 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// The install pass, the catalogue sync and every kernel reconcile loop are
 	// the write path ADR-011 puts in this process. Without them nothing writes
 	// an Application's status or its downstream workload.
+	if options.ControllerSource == nil {
+		// One synchronous refresh keeps the first install pass from reporting a
+		// backend that is already registered as merely starting.
+		refreshCtx, refreshCancel := context.WithTimeout(ctx, controllerRuntimeTimeout)
+		runtimeManager.Refresh(refreshCtx)
+		refreshCancel()
+		go runtimeManager.Run(ctx)
+	}
 	go loops.run(ctx)
 	go func() {
 		<-ctx.Done()

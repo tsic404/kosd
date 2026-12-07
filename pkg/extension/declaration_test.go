@@ -272,6 +272,84 @@ func TestControllerScopeBecomesTheWriteAllocation(t *testing.T) {
 	}
 }
 
+// TestParseCarriesControllerRuntimeImage pins KOSD-C-106's declaration seam: a
+// digest-pinned runtime image survives parsing and loading, and a tag-only
+// image is rejected as an invalid controller declaration.
+func TestParseCarriesControllerRuntimeImage(t *testing.T) {
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	content := []byte(`{
+		"identifier": "demo.widgets",
+		"version": "1.0.0",
+		"apiGroup": "widgets.example.test",
+		"contributions": {
+			"objectClasses": [{
+				"group": "widgets.example.test",
+				"kind": "Widget",
+				"resource": "widgets",
+				"versions": ["v1"],
+				"namespaced": true
+			}],
+			"controllers": [{
+				"id": "widget",
+				"manages": [{"group": "widgets.example.test", "kind": "Widget"}],
+				"runtime": {"image": "registry.kos.tsic.test/widgets-controller@` + digest + `"}
+			}]
+		}
+	}`)
+	declaration, err := Parse(content)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	runtime := declaration.Contributions.Controllers[0].Runtime
+	if runtime == nil || runtime.Image != "registry.kos.tsic.test/widgets-controller@"+digest {
+		t.Fatalf("runtime = %+v", runtime)
+	}
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(loaded.Problems) != 0 {
+		t.Fatalf("valid runtime declaration has problems: %v", loaded.Problems)
+	}
+	if got := loaded.Contributions.Controllers[0].Runtime; got == nil || got.Image != runtime.Image {
+		t.Fatalf("loaded runtime = %+v", got)
+	}
+
+	invalid := []byte(`{
+		"identifier": "demo.widgets",
+		"version": "1.0.0",
+		"apiGroup": "widgets.example.test",
+		"contributions": {
+			"objectClasses": [{"group": "widgets.example.test", "kind": "Widget", "resource": "widgets", "versions": ["v1"]}],
+			"controllers": [{
+				"id": "widget",
+				"manages": [{"group": "widgets.example.test", "kind": "Widget"}],
+				"runtime": {"image": "registry.kos.tsic.test/widgets-controller:latest"}
+			}]
+		}
+	}`)
+	tagOnly, err := Parse(invalid)
+	if err != nil {
+		t.Fatalf("parse tag-only runtime: %v", err)
+	}
+	loaded, err = tagOnly.Load()
+	if err != nil {
+		t.Fatalf("load tag-only runtime: %v", err)
+	}
+	if len(loaded.Contributions.Controllers) != 0 {
+		t.Fatalf("a tag-only runtime was loaded: %+v", loaded.Contributions.Controllers)
+	}
+	found := false
+	for _, problem := range loaded.Problems {
+		if problem.Class == ClassControllers {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("problems = %v, want a controller problem", loaded.Problems)
+	}
+}
+
 // TestDiagnosticAdapterCarriesSegmentSourceAndComponents pins the C-26
 // declaration content: an adapter names the component it covers, the chain link
 // its evidence sits at and the source its evidence carries.

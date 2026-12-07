@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -145,7 +146,21 @@ type Controller struct {
 	Observes []GroupKind `json:"observes,omitempty"`
 	// Scope is the write scope declared for it.
 	Scope WriteScope `json:"scope,omitempty"`
+	// Runtime is the independent backend the installation runs for this
+	// controller (KOSD-C-106). nil means the package declares no runtime, which
+	// is reported as missing, never as ready.
+	Runtime *ControllerRuntime `json:"runtime,omitempty"`
 }
+
+// ControllerRuntime is the declared controller backend (KOSD-C-106). Image is
+// an OCI reference pinned by digest; a tag alone cannot identify the approved
+// package.
+type ControllerRuntime struct {
+	Image string `json:"image"`
+}
+
+// digestPinnedImage matches an OCI reference whose digest replaces any tag.
+var digestPinnedImage = regexp.MustCompile(`^[^@\s]+@sha256:[a-f0-9]{64}$`)
 
 // WriteScope is the declared reach of an extension controller: API groups,
 // downstream kinds and namespaces (C-04, C-18, C-20).
@@ -1016,6 +1031,14 @@ func checkController(entry Controller, declared, served map[GroupKind]bool) []st
 	for _, namespace := range entry.Scope.Namespaces {
 		if strings.TrimSpace(namespace) == "" {
 			problems = append(problems, "scope names an empty namespace")
+		}
+	}
+	if entry.Runtime != nil {
+		switch {
+		case strings.TrimSpace(entry.Runtime.Image) == "":
+			problems = append(problems, "runtime names no image")
+		case !digestPinnedImage.MatchString(entry.Runtime.Image):
+			problems = append(problems, "runtime image is not pinned by digest")
 		}
 	}
 	return problems

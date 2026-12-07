@@ -75,6 +75,9 @@ type loopConfig struct {
 	// instead of a stored status nobody maintains (C-08, C-20). nil means this
 	// process hosts no extension controller implementation.
 	ControllerSource ControllerSource
+	// Readiness computes the ControllerReady condition for the controllers an
+	// install pass activates (KOSD-C-110). nil leaves the condition untouched.
+	Readiness extension.ControllerReadiness
 	// BackupRoot is the directory the backup worker reaches volume data under.
 	BackupRoot string
 	// BackupImage is the digest-pinned backup component image.
@@ -283,6 +286,7 @@ func (l *kernelLoops) installInstaller() *extension.Installer {
 		Controllers: l.config.Controllers,
 		References:  l.config.References,
 		Definitions: l.config.Definitions,
+		Readiness:   l.config.Readiness,
 		Publish:     l.config.Projection.Publish,
 		Log:         l.config.Logger,
 	}
@@ -374,12 +378,20 @@ func (l *kernelLoops) syncControllers(components []extension.ComponentResult) {
 		}
 		signature := controllerSignature(result.Contributions.Controllers)
 		next[result.Name] = signature
-		if l.hosted[result.Name] == signature {
+		if l.hosted[result.Name] != signature {
+			// A changed contribution set replaces the whole set: a controller
+			// the declaration no longer names must not keep a serving entry.
+			l.config.Controllers.Unregister(result.Name)
+			for _, contribution := range result.Contributions.Controllers {
+				l.startController(result, contribution)
+			}
 			continue
 		}
-		// A changed contribution set replaces the whole set: a controller the
-		// declaration no longer names must not keep a serving entry.
-		l.config.Controllers.Unregister(result.Name)
+		// An unchanged declaration still re-evaluates every controller: a
+		// backend that was not ready at the first pass must be registered once
+		// its evidence turns ready, and one that lost readiness must stop
+		// serving so its objects project Unknown (KOSD-C-110). Register and
+		// Declare are idempotent, so a steady pass changes nothing.
 		for _, contribution := range result.Contributions.Controllers {
 			l.startController(result, contribution)
 		}
@@ -404,6 +416,9 @@ func (l *kernelLoops) startController(result extension.ComponentResult, contribu
 			}
 			return
 		}
+		// A controller that was registered and is no longer servable drops its
+		// loop; the declaration below keeps its objects projecting Unknown.
+		l.config.Controllers.Withdraw(result.Name, contribution.ID)
 	}
 	if err := l.config.Controllers.Declare(result.Name, contribution); err != nil {
 		l.config.Logger.Error("extension controller did not declare",
@@ -426,7 +441,11 @@ func controllerSignature(contributions []extension.Controller) string {
 			observed = append(observed, class.String())
 		}
 		sort.Strings(observed)
-		parts = append(parts, contribution.ID+"="+strings.Join(classes, ",")+"|"+strings.Join(observed, ","))
+		runtimeImage := ""
+		if contribution.Runtime != nil {
+			runtimeImage = contribution.Runtime.Image
+		}
+		parts = append(parts, contribution.ID+"="+strings.Join(classes, ",")+"|"+strings.Join(observed, ",")+"|"+runtimeImage)
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ";")

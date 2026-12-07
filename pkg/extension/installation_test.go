@@ -1,12 +1,16 @@
 package extension
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/state"
 )
 
 // packageRequest builds an install request carrying a verified package.
@@ -319,5 +323,87 @@ func TestEvaluateExposesDeclaredClassesAfterWithdrawal(t *testing.T) {
 	classes[0].Group = "changed.example.test"
 	if got := installation.ReadClasses()[0].Group; got != "widgets.example.test" {
 		t.Fatalf("ReadClasses exposed its backing slice: group = %q", got)
+	}
+}
+
+// TestStatusForWritesAndRemovesControllerReady pins KOSD-C-110's condition
+// carrier: the computed readiness reaches the stored status, and a component
+// that declares no controller drops a stale condition.
+func TestStatusForWritesAndRemovesControllerReady(t *testing.T) {
+	result := ComponentResult{
+		Name:       "demo",
+		Generation: 4,
+		Phase:      PhaseReady,
+		Health:     v1beta1.HealthStateHealthy,
+		Contributions: Contributions{
+			Controllers: []Controller{{ID: "widget"}},
+		},
+		ControllerReady: &metav1.Condition{
+			Status:  metav1.ConditionFalse,
+			Reason:  ReasonControllerStarting,
+			Message: "等待控制器运行实例就绪",
+		},
+	}
+	status := StatusFor(result, nil)
+	condition, found := state.Find(status.Conditions, ConditionControllerReady)
+	if !found {
+		t.Fatal("status has no ControllerReady condition")
+	}
+	if condition.Status != metav1.ConditionFalse || condition.Reason != ReasonControllerStarting {
+		t.Fatalf("ControllerReady = %s/%s, want False/%s", condition.Status, condition.Reason, ReasonControllerStarting)
+	}
+	if condition.ObservedGeneration != 4 {
+		t.Fatalf("observed generation = %d, want 4", condition.ObservedGeneration)
+	}
+
+	result.Contributions.Controllers = nil
+	result.ControllerReady = nil
+	status = StatusFor(result, status.Conditions)
+	if stale, found := state.Find(status.Conditions, ConditionControllerReady); found {
+		t.Fatalf("a controller-less component kept the stale condition: %+v", stale)
+	}
+}
+
+// staticReadiness returns one fixed condition, standing in for the kernel's
+// runtime manager.
+type staticReadiness struct {
+	condition *metav1.Condition
+}
+
+// ControllerReady implements ControllerReadiness.
+func (s staticReadiness) ControllerReady(context.Context, ComponentResult) *metav1.Condition {
+	return s.condition
+}
+
+// TestInstallerReadinessDegradesAnActiveContribution pins KOSD-C-110: a
+// declared controller whose backend is not ready degrades the component while
+// keeping its contributions active, and records the reason.
+func TestInstallerReadinessDegradesAnActiveContribution(t *testing.T) {
+	assessment := Assessment{Components: []ComponentResult{{
+		Name:       "demo",
+		Generation: 2,
+		Phase:      PhaseReady,
+		Health:     v1beta1.HealthStateHealthy,
+		Contributions: Contributions{
+			Controllers: []Controller{{ID: "widget"}},
+		},
+	}}}
+	installer := &Installer{Readiness: staticReadiness{condition: &metav1.Condition{
+		Status:  metav1.ConditionFalse,
+		Reason:  ReasonControllerUnavailable,
+		Message: "控制器调和入口不可达",
+	}}}
+	installer.applyControllerReadiness(context.Background(), &assessment)
+	result := assessment.Components[0]
+	if result.Phase != PhaseDegraded || result.Health != v1beta1.HealthStateDegraded {
+		t.Fatalf("degraded result = %s/%s", result.Phase, result.Health)
+	}
+	if result.ControllerReady == nil || result.ControllerReady.Reason != ReasonControllerUnavailable {
+		t.Fatalf("readiness = %+v", result.ControllerReady)
+	}
+	status := StatusFor(result, nil)
+	condition, found := state.Find(status.Conditions, ConditionControllerReady)
+	if !found || condition.Status != metav1.ConditionFalse || condition.Reason != ReasonControllerUnavailable {
+		t.Fatalf("stored ControllerReady = %+v (found %v)", condition, found)
 	}
 }

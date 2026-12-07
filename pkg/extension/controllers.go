@@ -179,6 +179,29 @@ func (s *ControllerSet) Register(component string, contribution Controller, reco
 	return nil
 }
 
+// Withdraw removes one controller's implementation while keeping its
+// declaration, so the objects it manages project Unknown until a backend is
+// registered again (KOSD-C-110). Register upgrades a withdrawn entry, which is
+// how a recovered backend resumes without restarting the component.
+func (s *ControllerSet) Withdraw(component, controller string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := controllerKey{component: component, controller: controller}
+	entry, exists := s.entries[key]
+	if !exists || entry.controller == nil {
+		return
+	}
+	if entry.cancel != nil {
+		entry.cancel()
+		entry.cancel = nil
+	}
+	entry.controller = nil
+	entry.state.IsAvailable = false
+	entry.state.LastError = "控制器当前不可用"
+	entry.managedSeen = nil
+	entry.observedSeen = nil
+}
+
 // Unregister removes every controller of one component and stops its loops. A
 // withdrawn component's classes are no longer served and its rounds stop
 // (KOSD-C-28, KOSD-C-29).
