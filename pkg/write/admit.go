@@ -378,9 +378,10 @@ func admitExtension(req Request) error {
 }
 
 // admitSystem applies C-04 to the KOS namespace. The installer owns the
-// namespace, the API process creates action records, and the application
+// namespace, the API process creates action records, the application
 // reconciler creates one abandonment manifest per application and deletes the
-// records it consumed; no subject gets the whole namespace by class.
+// records it consumed, and the backup reconciler writes the schedule CronJob of
+// an authorized policy; no subject gets the whole namespace by class.
 func admitSystem(req Request) error {
 	if req.Subject == SubjectApplicationReconciler {
 		switch req.Verb {
@@ -400,6 +401,13 @@ func admitSystem(req Request) error {
 				return denyf(req, "the application reconciler creates only abandonment manifests in the KOS namespace")
 			}
 		}
+	}
+	// C-04 allocates the schedule CronJob to the backup reconciler by kind, and
+	// C-41 authorizes a policy in the KOS namespace like any other. That row
+	// decides the CronJob's writers there, not the installer-owned system row,
+	// which would refuse the round's every schedule write.
+	if req.Subject == SubjectBackupReconciler {
+		return admitDownstream(req)
 	}
 	return admitClass(req, systemWriters, "KOS namespace objects", true)
 }

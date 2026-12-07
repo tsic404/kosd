@@ -842,6 +842,61 @@ func TestBackupScheduleCronJob(t *testing.T) {
 	}
 }
 
+// TestBackupScheduleCronJob__materializes_in_the_KOS_namespace covers C-04's
+// backup row where C-41's policy sits in an authorized KOS namespace: the
+// schedule CronJob is still allocated by the backup row, so the round can
+// create, reapply and remove it there. No other KOS-namespace object becomes
+// writable for that subject.
+func TestBackupScheduleCronJob__materializes_in_the_KOS_namespace(t *testing.T) {
+	cronJob := Ref{Group: "batch", Version: "v1", Kind: "CronJob", Namespace: api.SystemNamespace, Name: "nightly"}
+	current := nativeStored("CronJob", api.SystemNamespace, cronJob.Name, map[string]string{
+		markers.ManagedBy: ManagedByValue, markers.OwnerUID: "uid-policy",
+	})
+	cases := []struct {
+		name    string
+		object  Ref
+		verb    Verb
+		current *unstructured.Unstructured
+		scope   Scope
+		want    bool
+	}{
+		{name: "creates its CronJob", object: cronJob, verb: VerbCreate, scope: namespaces(api.SystemNamespace), want: true},
+		{name: "reapplies its CronJob", object: cronJob, verb: VerbApply, current: current, scope: namespaces(api.SystemNamespace), want: true},
+		{name: "deletes its CronJob", object: cronJob, verb: VerbDelete, current: current, scope: namespaces(api.SystemNamespace), want: true},
+		{name: "stays inside the declared namespace", object: cronJob, verb: VerbCreate, scope: namespaces("apps")},
+		{name: "writes no other KOS-namespace object", object: Ref{Version: "v1", Kind: "ConfigMap", Namespace: api.SystemNamespace, Name: "nightly"}, verb: VerbCreate, scope: namespaces(api.SystemNamespace)},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			request := Request{
+				Subject: SubjectBackupReconciler,
+				Object:  test.object,
+				Verb:    test.verb,
+				Parts:   []Part{PartObject},
+				Current: test.current,
+				Scope:   test.scope,
+			}
+			if test.verb == VerbCreate {
+				request.Markers = creatorMarkers("uid-policy")
+			}
+			err := Admit(request)
+			if test.want {
+				if err != nil {
+					t.Fatalf("write refused: %v", err)
+				}
+				return
+			}
+			var denied *Denied
+			if !errors.As(err, &denied) {
+				t.Fatalf("write was not refused: %v", err)
+			}
+			if denied.Code() != 403 {
+				t.Fatalf("refusal code = %d, want 403", denied.Code())
+			}
+		})
+	}
+}
+
 // TestRestoreCreatesNewInstanceOnly covers the restore allocation: restoring to
 // a new instance creates an application and its volumes and never rewrites one
 // that already exists (C-41, ADR-015).

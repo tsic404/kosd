@@ -157,6 +157,9 @@ func (c *Controller) round(ctx context.Context, request Request) {
 		if ctx.Err() != nil {
 			return
 		}
+		// A failed round was retried with no trace, so a refused write looked
+		// exactly like an object no loop had observed (C-06).
+		slog.Error("reconcile round failed", "request", request, "error", err)
 		c.queue.AddRateLimited(request)
 	case result.RequeueAfter > 0:
 		c.queue.Forget(request)
