@@ -318,3 +318,82 @@ func TestSyncControllersRegistersAndWithdrawsComponents(t *testing.T) {
 		t.Fatal("a withdrawn component still serves its class")
 	}
 }
+
+// TestSyncControllersRegistersARecoveredBackend pins KOSD-C-110's recovery
+// path: a controller declared before its backend was ready is registered on a
+// later pass without a declaration change, and a backend that loses readiness
+// drops its loop while the managed objects project Unknown again. The old
+// signature-only path left the controller declared forever.
+func TestSyncControllersRegistersARecoveredBackend(t *testing.T) {
+	control := &switchableSource{}
+	loops := &kernelLoops{
+		config: loopConfig{
+			Controllers:      extension.NewControllerSet(1),
+			ControllerSource: control.source,
+			Projection:       NewProjection(),
+			Logger:           slog.New(slog.DiscardHandler),
+		},
+		hosted: map[string]string{},
+		seen:   map[string]map[string]struct{}{},
+	}
+	widgets := extension.Controller{ID: "widget", Manages: []extension.GroupKind{{Group: "widgets.example.test", Kind: "Widget"}}}
+	contribution := extension.ComponentResult{
+		Name:       "recovered",
+		Identifier: "demo.widgets",
+		Phase:      extension.PhaseReady,
+		Contributions: extension.Contributions{
+			Controllers: []extension.Controller{widgets},
+		},
+	}
+	stored := v1beta1.ObjectStatus{
+		Health:     v1beta1.Health{State: v1beta1.HealthStateHealthy},
+		Conditions: []metav1.Condition{state.Applied(1, "healthy")},
+	}
+
+	loops.syncControllers([]extension.ComponentResult{contribution})
+	if loops.config.Controllers.Implemented("widgets.example.test", "Widget") {
+		t.Fatal("a backend that is not ready was registered")
+	}
+	if projected := loops.config.Controllers.ProjectedStatus("widgets.example.test", "Widget", stored); projected.Health.State != v1beta1.HealthStateUnknown {
+		t.Fatalf("not-ready object health = %s, want Unknown", projected.Health.State)
+	}
+
+	control.isReady = true
+	loops.syncControllers([]extension.ComponentResult{contribution})
+	if !loops.config.Controllers.Implemented("widgets.example.test", "Widget") {
+		t.Fatal("the recovered backend was not registered on the unchanged declaration")
+	}
+	if projected := loops.config.Controllers.ProjectedStatus("widgets.example.test", "Widget", stored); projected.Health.State != v1beta1.HealthStateHealthy {
+		t.Fatalf("recovered object health = %s, want the stored Healthy", projected.Health.State)
+	}
+
+	control.isReady = false
+	loops.syncControllers([]extension.ComponentResult{contribution})
+	if loops.config.Controllers.Implemented("widgets.example.test", "Widget") {
+		t.Fatal("a controller that lost readiness kept its loop")
+	}
+	if projected := loops.config.Controllers.ProjectedStatus("widgets.example.test", "Widget", stored); projected.Health.State != v1beta1.HealthStateUnknown {
+		t.Fatalf("lost-readiness object health = %s, want Unknown", projected.Health.State)
+	}
+}
+
+// switchableSource is one controller source whose readiness a case toggles.
+type switchableSource struct {
+	isReady bool
+}
+
+// source implements ControllerSource.
+func (s *switchableSource) source(string, extension.Controller) (reconcile.Reconciler, bool) {
+	if !s.isReady {
+		return nil, false
+	}
+	return readyReconciler{}, true
+}
+
+// readyReconciler settles every round.
+type readyReconciler struct{}
+
+// Reconcile implements reconcile.Reconciler.
+func (readyReconciler) Reconcile(context.Context, reconcile.Request) (reconcile.Result, error) {
+	return reconcile.Result{}, nil
+}

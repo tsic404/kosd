@@ -258,13 +258,16 @@ func TestTC54DeployedProcessReachesReady(t *testing.T) {
 	})
 
 	// An installed component's declared controller reaches the process's
-	// controller set. This binary links no implementation, so the class is
-	// served but its controller is unavailable: the object projects Unknown
-	// instead of the stored status nobody maintains (KOSD-C-08, KOSD-C-20).
+	// controller set. The declaration has no runtime image, so the kernel
+	// reports ControllerReady=False/ControllerRuntimeMissing and degrades the
+	// component while its classes stay served; the managed object projects
+	// Unknown instead of the stored status nobody maintains (KOSD-C-110,
+	// KOSD-C-08, KOSD-C-20).
 	widgetReference, widgetDigest := process.DeliverPackage(t, "builtin-controller", widgetDeclaration())
 	cluster.Create(t, &unstructured.Unstructured{Object: harness.Component("builtin-controller", widgetReference, widgetDigest)})
-	harness.Eventually(t, 120*time.Second, "the declared controller's component to become Ready", func() bool {
-		return componentPhase(t, cluster, "builtin-controller") == extension.PhaseReady
+	harness.Eventually(t, 120*time.Second, "the declared controller's component to report its missing runtime", func() bool {
+		return componentPhase(t, cluster, "builtin-controller") == extension.PhaseDegraded &&
+			componentConditionReason(t, cluster, "builtin-controller", extension.ConditionControllerReady) == extension.ReasonControllerRuntimeMissing
 	})
 	createWidget(t, cluster)
 	harness.Eventually(t, 120*time.Second, "the declared controller's class to project Unknown", func() bool {
@@ -448,6 +451,26 @@ func componentPhase(t *testing.T, cluster *harness.Cluster, name string) string 
 	}
 	phase, _, _ := unstructured.NestedString(object.Object, "status", "phase")
 	return phase
+}
+
+// componentConditionReason reads one component condition's reason; an empty
+// value means the condition or the component is not there yet.
+func componentConditionReason(t *testing.T, cluster *harness.Cluster, name, conditionType string) string {
+	t.Helper()
+	object, err := cluster.GetObject(context.Background(), "v1beta1", "SystemComponent", "", name)
+	if err != nil {
+		return ""
+	}
+	conditions, _, _ := unstructured.NestedSlice(object.Object, "status", "conditions")
+	for _, entry := range conditions {
+		condition, ok := entry.(map[string]any)
+		if !ok || condition["type"] != conditionType {
+			continue
+		}
+		reason, _ := condition["reason"].(string)
+		return reason
+	}
+	return ""
 }
 
 // createWidget stores an object of the declared class with a status as if its

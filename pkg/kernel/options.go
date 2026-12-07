@@ -114,7 +114,21 @@ type Options struct {
 	// (KOSD-C-08). It is not a flag: an implementation is code, not
 	// configuration.
 	ControllerSource ControllerSource
+	// ControllerRuntimeMode selects whether this control plane runs the
+	// controller backends the installation registers (KOSD-C-106). The empty
+	// default runs them; an external control plane sets it to
+	// ControllerRuntimeExternal, where a declared controller reports
+	// ControllerUnsupported instead of a backend this process cannot reach
+	// (KOSD-C-110). It is not a flag: whether a deployment can host a workload
+	// is a property of where the process runs.
+	ControllerRuntimeMode string
 }
+
+// ControllerRuntimeExternal tells the process that the installation's
+// controller backends run outside this control plane, so no registration seam
+// exists to read and every declared controller reports unsupported
+// (KOSD-C-106, KOSD-C-110).
+const ControllerRuntimeExternal = "external"
 
 // ParseOptions reads the process arguments. The deployment manifest's container
 // args are the same arguments, so a case can parse the manifest and start the
@@ -130,6 +144,7 @@ func ParseOptions(args []string) (Options, error) {
 	flags.StringVar(&options.TokenTableDir, "token-table-dir", install.TokenTableDirectory, "directory the published application-token digest table is written to; empty disables it")
 	flags.Int64Var(&options.MemoryLimit, "memory-limit", 0, "degradation threshold in bytes; zero selects the default")
 	flags.StringVar(&options.TerminalExecutor, "terminal-executor", "", "terminal executor: empty leaves sessions unavailable, kubernetes executes Pod sessions")
+	flags.StringVar(&options.ControllerRuntimeMode, "controller-runtime", "", "controller runtime: empty runs installation-registered backends, external reports them unsupported")
 	flags.BoolVar(&options.TerminalNodeIsolated, "terminal-node-isolated", false, "assert that root@node cannot read control-plane credentials; without it node sessions are refused")
 	flags.StringVar(&options.BackupRoot, "backup-root", DefaultBackupRoot, "directory the backup worker reaches volume data under")
 	flags.StringVar(&options.BackupImage, "backup-image", "", "digest-pinned backup component image a schedule job runs")

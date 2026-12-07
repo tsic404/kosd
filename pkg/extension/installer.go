@@ -67,8 +67,21 @@ type Installer struct {
 	// from gating readiness on the definitions, which is what a test without an
 	// API server needs.
 	Definitions ObjectDefinitions
+	// Readiness computes the ControllerReady condition of a component's
+	// declared controllers (KOSD-C-110). nil leaves the condition untouched,
+	// which is what a process that hosts no controller backend reports.
+	Readiness ControllerReadiness
 	// Log records preference bookkeeping failures; nil discards them.
 	Log *slog.Logger
+}
+
+// ControllerReadiness computes the ControllerReady condition for one
+// component's declared controllers (KOSD-C-110). A nil condition means the
+// component declares none, or this process has no readiness source.
+type ControllerReadiness interface {
+	// ControllerReady reports whether the installation-managed backend of every
+	// declared controller is serving rounds. It performs no business write.
+	ControllerReady(ctx context.Context, result ComponentResult) *metav1.Condition
 }
 
 // PreferenceRetention is where the install pipeline settles the preference data
@@ -177,6 +190,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	if err := i.withholdUnservedClasses(ctx, &assessment); err != nil {
 		return nil, err
 	}
+	i.applyControllerReadiness(ctx, &assessment)
 	// The projection after the release: the candidate's registered
 	// contributions are gone, and no other component's inventory changes.
 	var releasedAssessment Assessment
@@ -428,6 +442,34 @@ func (i *Installer) logger() *slog.Logger {
 		return i.Log
 	}
 	return slog.New(slog.DiscardHandler)
+}
+
+// applyControllerReadiness attaches the readiness of a component's declared
+// controllers and degrades a contribution that is active while its backend
+// cannot serve (KOSD-C-110). It runs after the definition gate so a class that
+// is not served keeps the richer class problem.
+func (i *Installer) applyControllerReadiness(ctx context.Context, assessment *Assessment) {
+	if i.Readiness == nil {
+		return
+	}
+	for index := range assessment.Components {
+		result := &assessment.Components[index]
+		if !isContributing(*result) || len(result.Contributions.Controllers) == 0 {
+			continue
+		}
+		condition := i.Readiness.ControllerReady(ctx, *result)
+		if condition == nil {
+			continue
+		}
+		result.ControllerReady = condition
+		if condition.Status == metav1.ConditionTrue || result.Phase != PhaseReady {
+			continue
+		}
+		result.Phase = PhaseDegraded
+		result.Health = v1beta1.HealthStateDegraded
+		result.Reason = condition.Reason
+		result.Message = condition.Message
+	}
 }
 
 // frameworks returns the framework version set this installer judges against.
