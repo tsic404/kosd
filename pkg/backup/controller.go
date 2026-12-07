@@ -26,6 +26,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
+	"github.com/tsic404/kosd/pkg/backup/trigger"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/reconcile"
 	"github.com/tsic404/kosd/pkg/state"
@@ -891,9 +892,9 @@ func pruneRuns(target, namespace, policy string, keep int32) error {
 }
 
 // ensureSchedule materializes the policy's CronJob (C-04): the cluster's cron
-// controller starts a job on the schedule, and the job asks the control plane
-// for the run. The document is applied every round, so a drifted schedule is
-// written back.
+// controller starts a job on the schedule, and the job's status instant is the
+// run the reconciler owes. The document is applied every round, so a drifted
+// schedule is written back.
 func (c *Controller) ensureSchedule(ctx context.Context, policy *v1beta1.BackupPolicy) error {
 	_, err := c.store.ApplyDownstream(ctx, policy.Namespace, scheduleDocument(policy, c.image))
 	return err
@@ -910,6 +911,9 @@ func (c *Controller) removeSchedule(ctx context.Context, policy *v1beta1.BackupP
 }
 
 // scheduleDocument is the CronJob that carries one policy's schedule (C-04).
+// Its container only acknowledges the instant: dueRun turns the CronJob's
+// lastScheduleTime into the run, so the worker image needs the kos-backup
+// entry but never a second copy path.
 func scheduleDocument(policy *v1beta1.BackupPolicy, image string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "batch/v1",
@@ -932,11 +936,12 @@ func scheduleDocument(policy *v1beta1.BackupPolicy, image string) *unstructured.
 				"spec": map[string]any{
 					"backoffLimit": int64(0),
 					"template": map[string]any{"spec": map[string]any{
-						"restartPolicy": "Never",
+						"restartPolicy":                "Never",
+						"automountServiceAccountToken": false,
 						"containers": []any{map[string]any{
 							"name":    "backup",
 							"image":   image,
-							"command": []any{"kos-backup", "trigger", "--namespace", policy.Namespace, "--policy", policy.Name},
+							"command": []any{trigger.Command, trigger.Subcommand, "--namespace", policy.Namespace, "--policy", policy.Name},
 						}},
 					}},
 				},

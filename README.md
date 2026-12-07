@@ -554,6 +554,10 @@ curl -s localhost:8080/api/v1/system/health
 镜像经 `docker save | ctr import` 旁路导入，`imagePullPolicy` 取默认的 `IfNotPresent`
 即可命中。
 
+同一个镜像还带 `kos-backup`：策略的 CronJob 以 `kos-backup trigger --namespace … --policy …`
+启动，安装的 `--backup-image` 因此可以指向本镜像的同一摘要。该入口只确认计划时刻，不读写卷
+数据；复制与摘要由控制面进程的工作进程执行（C-42、C-57）。
+
 控制面数据库放在命名空间的声明 `kos-control-plane-data` 上，由集群默认 StorageClass 供给，
 挂进 `/var/lib/kosd/data`，所以重建 Pod 后账号、会话、偏好与审计保留；集群因此需要一个默认
 StorageClass。节点本地后端会把 Pod 固定到数据所在节点：该节点不可调度时替代 Pod 保持
