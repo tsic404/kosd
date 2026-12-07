@@ -132,6 +132,10 @@ func TestApplyReadGrantDoesNotWriteAnUnchangedRole(t *testing.T) {
 // reads.
 var readGrantListKinds = map[schema.GroupVersionResource]string{
 	{Version: "v1", Resource: "configmaps"}:                                              "ConfigMapList",
+	{Group: "apps", Version: "v1", Resource: "deployments"}:                              "DeploymentList",
+	{Version: "v1", Resource: "services"}:                                                "ServiceList",
+	{Version: "v1", Resource: "serviceaccounts"}:                                         "ServiceAccountList",
+	{Version: "v1", Resource: "secrets"}:                                                 "SecretList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}:        "ClusterRoleList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}:               "RoleList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}:        "RoleBindingList",

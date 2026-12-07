@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"net"
 	"net/http"
 	"os"
@@ -12,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/yaml"
 
+	"github.com/tsic404/kosd/pkg/controllerbackend"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 )
@@ -43,11 +46,12 @@ type DeployedProcess struct {
 	// HTTP calls the running process.
 	HTTP *HTTP
 
-	logs       *bytes.Buffer
-	command    *exec.Cmd
-	done       chan error
-	workspace  string
-	kubeconfig string
+	logs           *bytes.Buffer
+	command        *exec.Cmd
+	done           chan error
+	workspace      string
+	kubeconfig     string
+	credentialArgs []string
 }
 
 // StartDeployedProcess builds cmd/kos-control-plane and starts it over the
@@ -71,7 +75,8 @@ func (c *Cluster) StartDeployedProcess(t *testing.T) *DeployedProcess {
 	address := freeAddress(t)
 	database := filepath.Join(workspace, "kos.db")
 	seedOwner(t, database)
-	args := append(deploymentArgs(t),
+	credential := credentialEntryArgs(t, workspace)
+	args := append(append(withoutCredentialArgs(deploymentArgs(t)), credential...),
 		"-kubeconfig", kubeconfig,
 		"-database", database,
 		"-packages", packages,
@@ -87,15 +92,16 @@ func (c *Cluster) StartDeployedProcess(t *testing.T) *DeployedProcess {
 		t.Fatalf("start the control plane: %v", err)
 	}
 	process := &DeployedProcess{
-		URL:          "http://" + address,
-		PackagesPath: packages,
-		DatabasePath: database,
-		HTTP:         &HTTP{URL: "http://" + address},
-		logs:         logs,
-		command:      command,
-		done:         make(chan error, 1),
-		workspace:    workspace,
-		kubeconfig:   kubeconfig,
+		URL:            "http://" + address,
+		PackagesPath:   packages,
+		DatabasePath:   database,
+		HTTP:           &HTTP{URL: "http://" + address},
+		logs:           logs,
+		command:        command,
+		done:           make(chan error, 1),
+		workspace:      workspace,
+		kubeconfig:     kubeconfig,
+		credentialArgs: credential,
 	}
 	go func() { process.done <- command.Wait() }()
 	t.Cleanup(func() {
@@ -219,7 +225,7 @@ func (p *DeployedProcess) Restart(t *testing.T) *DeployedProcess {
 	t.Helper()
 	p.stop(t)
 	logs := &bytes.Buffer{}
-	command := exec.Command(filepath.Join(p.workspace, "kos-control-plane"), append(deploymentArgs(t),
+	command := exec.Command(filepath.Join(p.workspace, "kos-control-plane"), append(append(withoutCredentialArgs(deploymentArgs(t)), p.credentialArgs...),
 		"-kubeconfig", p.kubeconfig,
 		"-database", p.DatabasePath,
 		"-packages", p.PackagesPath,
@@ -373,4 +379,97 @@ func freeAddress(t *testing.T) string {
 	address := listener.Addr().String()
 	listener.Close()
 	return address
+}
+
+// withoutCredentialArgs drops the manifest's private-entry arguments. The test
+// environment owns those paths and its own listen address, the way it owns the
+// database and the package directory (KOSD-C-112, ADR-011).
+func withoutCredentialArgs(args []string) []string {
+	kept := make([]string, 0, len(args))
+	for index := 0; index < len(args); index++ {
+		if strings.HasPrefix(args[index], "-credential-") {
+			index++
+			continue
+		}
+		kept = append(kept, args[index])
+	}
+	return kept
+}
+
+// credentialEntryArgs writes the entry's serving identity into the workspace
+// and points the process at it. The installation pre-creates this material
+// before any backend exists (KOSD-C-116); a case that starts the process from
+// the manifest has to produce the same files the Deployment mounts, otherwise
+// the configured entry cannot serve and the process stops.
+func credentialEntryArgs(t *testing.T, workspace string) []string {
+	t.Helper()
+	documents, err := controllerbackend.Documents(controllerbackend.Spec{Namespace: "kos-system"})
+	if err != nil {
+		t.Fatalf("render the private credential entry: %v", err)
+	}
+	certPath := filepath.Join(workspace, "credential", "tls.crt")
+	keyPath := filepath.Join(workspace, "credential", "tls.key")
+	caPath := filepath.Join(workspace, "credential-ca", "ca.crt")
+	written := map[string]bool{}
+	for _, document := range documents {
+		if document.Object.GetKind() != "Secret" {
+			continue
+		}
+		data, found, err := unstructured.NestedStringMap(document.Object.Object, "data")
+		if err != nil || !found {
+			continue
+		}
+		var target string
+		switch document.Object.GetName() {
+		case controllerbackend.CredentialServerSecret:
+			target = certPath
+		case controllerbackend.CredentialClientCASecret:
+			target = caPath
+		default:
+			continue
+		}
+		encoded, found := data[controllerbackend.CredentialClientCertKey]
+		if !found {
+			encoded, found = data[controllerbackend.CredentialClientCAKey]
+		}
+		if !found {
+			t.Fatalf("the entry secret %s carries no certificate", document.Object.GetName())
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatalf("decode the entry certificate: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatalf("create the credential directory: %v", err)
+		}
+		if err := os.WriteFile(target, decoded, 0o600); err != nil {
+			t.Fatalf("write the entry certificate: %v", err)
+		}
+		written[target] = true
+		if document.Object.GetName() == controllerbackend.CredentialServerSecret {
+			encoded, found := data[controllerbackend.CredentialClientKeyKey]
+			if !found {
+				t.Fatalf("the entry serving secret carries no key")
+			}
+			decoded, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatalf("decode the entry key: %v", err)
+			}
+			if err := os.WriteFile(keyPath, decoded, 0o600); err != nil {
+				t.Fatalf("write the entry key: %v", err)
+			}
+			written[keyPath] = true
+		}
+	}
+	for _, path := range []string{certPath, keyPath, caPath} {
+		if !written[path] {
+			t.Fatalf("the rendered entry material misses %s", path)
+		}
+	}
+	return []string{
+		"-credential-address", freeAddress(t),
+		"-credential-cert-file", certPath,
+		"-credential-key-file", keyPath,
+		"-credential-client-ca-file", caPath,
+	}
 }

@@ -408,6 +408,19 @@ func (l *kernelLoops) syncControllers(components []extension.ComponentResult) {
 // startController registers the implementation this process hosts, or records
 // the declaration as unavailable when it hosts none (C-20).
 func (l *kernelLoops) startController(result extension.ComponentResult, contribution extension.Controller) {
+	// A stopping or stopped component starts no new round: its implementation
+	// is withdrawn while the declaration keeps the managed objects Unknown
+	// until the stop is confirmed (KOSD-C-111).
+	if result.Phase == extension.PhaseTerminating || result.Phase == extension.PhaseDisabled {
+		if l.config.Controllers != nil {
+			l.config.Controllers.Withdraw(result.Name, contribution.ID)
+		}
+		if err := l.config.Controllers.Declare(result.Name, contribution); err != nil {
+			l.config.Logger.Error("extension controller did not declare",
+				"component", result.Name, "controller", contribution.ID, "error", err)
+		}
+		return
+	}
 	if l.config.ControllerSource != nil {
 		if reconciler, ok := l.config.ControllerSource(result.Identifier, contribution); ok {
 			if err := l.config.Controllers.Register(result.Name, contribution, reconciler); err != nil {

@@ -78,7 +78,11 @@ const (
 	ReasonControllerUnavailable    = "ControllerUnavailable"
 	ReasonControllerStopping       = "ControllerStopping"
 	ReasonControllerStopped        = "ControllerStopped"
-	ReasonControllerUnobserved     = "ControllerUnobserved"
+	// ReasonControllerStopUnconfirmed reports a stopping controller whose stop
+	// and revocation are not yet confirmed (KOSD-C-111). It is Unknown, never
+	// an assumed stop.
+	ReasonControllerStopUnconfirmed = "ControllerStopUnconfirmed"
+	ReasonControllerUnobserved      = "ControllerUnobserved"
 )
 
 // Request is one install request read from a live system component (C-17).

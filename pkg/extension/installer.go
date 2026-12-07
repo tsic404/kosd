@@ -454,7 +454,13 @@ func (i *Installer) applyControllerReadiness(ctx context.Context, assessment *As
 	}
 	for index := range assessment.Components {
 		result := &assessment.Components[index]
-		if !isContributing(*result) || len(result.Contributions.Controllers) == 0 {
+		if len(result.Contributions.Controllers) == 0 {
+			continue
+		}
+		// A disabled component still reports its controller stopped; skipping
+		// it would leave the previous condition in place after a stop
+		// (KOSD-C-111).
+		if !isContributing(*result) && result.Phase != PhaseDisabled {
 			continue
 		}
 		condition := i.Readiness.ControllerReady(ctx, *result)

@@ -397,3 +397,44 @@ type readyReconciler struct{}
 func (readyReconciler) Reconcile(context.Context, reconcile.Request) (reconcile.Result, error) {
 	return reconcile.Result{}, nil
 }
+
+// TestSyncControllersWithdrawsAStoppingComponent pins KOSD-C-111's dispatch
+// half: a terminating component starts no new round, while the declared
+// controller keeps its managed objects Unknown.
+func TestSyncControllersWithdrawsAStoppingComponent(t *testing.T) {
+	control := &switchableSource{isReady: true}
+	loops := &kernelLoops{
+		config: loopConfig{
+			Controllers:      extension.NewControllerSet(1),
+			ControllerSource: control.source,
+			Projection:       NewProjection(),
+			Logger:           slog.New(slog.DiscardHandler),
+		},
+		hosted: map[string]string{},
+		seen:   map[string]map[string]struct{}{},
+	}
+	widgets := extension.Controller{ID: "widget", Manages: []extension.GroupKind{{Group: "widgets.example.test", Kind: "Widget"}}}
+	contribution := extension.ComponentResult{
+		Name:          "stopping",
+		Identifier:    "demo.widgets",
+		Phase:         extension.PhaseReady,
+		Contributions: extension.Contributions{Controllers: []extension.Controller{widgets}},
+	}
+	loops.syncControllers([]extension.ComponentResult{contribution})
+	if !loops.config.Controllers.Implemented("widgets.example.test", "Widget") {
+		t.Fatal("the ready component was not registered")
+	}
+
+	contribution.Phase = extension.PhaseTerminating
+	loops.syncControllers([]extension.ComponentResult{contribution})
+	if loops.config.Controllers.Implemented("widgets.example.test", "Widget") {
+		t.Fatal("a terminating component kept its implementation")
+	}
+	projected := loops.config.Controllers.ProjectedStatus("widgets.example.test", "Widget", v1beta1.ObjectStatus{
+		Health:     v1beta1.Health{State: v1beta1.HealthStateHealthy},
+		Conditions: []metav1.Condition{state.Applied(1, "healthy")},
+	})
+	if projected.Health.State != v1beta1.HealthStateUnknown {
+		t.Fatalf("stopping object health = %s, want Unknown", projected.Health.State)
+	}
+}

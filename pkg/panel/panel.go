@@ -65,6 +65,10 @@ type Config struct {
 	Now func() time.Time
 	// Banners supplies the shell-level notice; nil shows none (KOSD-C-56).
 	Banners pages.Banners
+	// NotificationSecrets reports whether a channel has a stored credential
+	// (NOTIFY-C-5, KOSD-C-14); nil reports none set, because the host holds no
+	// credential store.
+	NotificationSecrets notification.SecretSource
 	// Products are further product readers, keyed by product identifier. A
 	// caller-supplied reader for a first-party product replaces the one this
 	// package builds, so a host that serves its own build is not silently
@@ -191,7 +195,7 @@ func registerFirstParty(router pages.Router, config Config) {
 		}
 	}
 	if _, supplied := router[notification.Identifier]; !supplied {
-		router[notification.Identifier] = newNotificationReadings(config.Dynamic, nil, config.Now)
+		router[notification.Identifier] = newNotificationReadings(config.Dynamic, config.NotificationSecrets, config.Now)
 	}
 }
 

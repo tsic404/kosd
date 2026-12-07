@@ -73,6 +73,27 @@ type ControllerRegistration struct {
 	// KOSD-C-110). The kernel does not grant or infer permissions, so a
 	// registration without this confirmation is unavailable rather than ready.
 	PermissionsVerified bool `json:"permissionsVerified"`
+	// Reads is the read range the installation resolved for this backend. The
+	// kernel does not grant or enforce it; the installation's RBAC does. It is
+	// carried so the handoff shape names what the declaration produced
+	// (KOSD-C-118).
+	Reads []ControllerReadGrant `json:"reads,omitempty"`
+	// ObservedAt is this entry's own last valid observation, RFC3339 UTC. It is
+	// refreshed only by a round that reconciled this backend, so a sibling's
+	// refresh never extends it; an entry without it, or one older than the
+	// evidence window, is unobserved rather than current evidence (KOSD-C-116).
+	ObservedAt string `json:"observedAt,omitempty"`
+}
+
+// ControllerReadGrant is one resource the installation authorized a backend to
+// read. The kernel reads it as data only (KOSD-C-118).
+type ControllerReadGrant struct {
+	// Group is the API group the resource belongs to.
+	Group string `json:"group"`
+	// Resource is the served resource name.
+	Resource string `json:"resource"`
+	// Scope is "Namespaced" or "Cluster".
+	Scope string `json:"scope"`
 }
 
 // RuntimeManagerOptions assembles the kernel side of ADR-049.
@@ -97,6 +118,13 @@ type RuntimeManagerOptions struct {
 	// HTTPClient overrides the mTLS client built from the registration; tests
 	// use it to stand in for a certificate the cluster would issue.
 	HTTPClient *http.Client
+	// InFlight reports how many rounds of one component are running. A stopping
+	// component may not report stopped while this is non-zero (KOSD-C-111).
+	InFlight func(component string) int
+	// StopConfirmed reports that the installation confirmed the backend can no
+	// longer write and its enablement credential no longer takes effect. A nil
+	// hook leaves a stopping controller unconfirmed (KOSD-C-111).
+	StopConfirmed func(identifier, controller string) (bool, error)
 }
 
 // RuntimeManager reads the installation's controller registrations, probes each
@@ -105,14 +133,16 @@ type RuntimeManagerOptions struct {
 // never fails an install pass: an unreadable or absent registration is reported
 // as a condition instead (KOSD-C-110).
 type RuntimeManager struct {
-	kube        kubernetes.Interface
-	definitions extension.ObjectDefinitions
-	resources   map[schema.GroupKind]string
-	unsupported bool
-	log         *slog.Logger
-	clock       func() time.Time
-	httpClient  *http.Client
-	timeout     time.Duration
+	kube          kubernetes.Interface
+	definitions   extension.ObjectDefinitions
+	resources     map[schema.GroupKind]string
+	unsupported   bool
+	log           *slog.Logger
+	clock         func() time.Time
+	httpClient    *http.Client
+	timeout       time.Duration
+	inFlight      func(component string) int
+	stopConfirmed func(identifier, controller string) (bool, error)
 
 	mu              sync.Mutex
 	registrations   []ControllerRegistration
@@ -277,6 +307,9 @@ func (m *RuntimeManager) ControllerReady(ctx context.Context, result extension.C
 	if len(controllers) == 0 {
 		return nil
 	}
+	if stopping, handled := m.stopVerdict(result); handled {
+		return &metav1.Condition{Status: stopping.status, Reason: stopping.reason, Message: stopping.message}
+	}
 	m.rememberClasses(result.Contributions.ObjectClasses)
 	unserved, unservedErr := m.unservedClasses(ctx, result.Contributions.ObjectClasses, controllers)
 	var chosen runtimeVerdict
@@ -295,6 +328,51 @@ func (m *RuntimeManager) ControllerReady(ctx context.Context, result extension.C
 		Reason:  chosen.reason,
 		Message: message,
 	}
+}
+
+// stopVerdict reports the state of a component that is stopping or already
+// stopped. Dispatch has been withdrawn by then; only confirmed evidence may
+// report stopped, and missing evidence stays Unknown (KOSD-C-111).
+func (m *RuntimeManager) stopVerdict(result extension.ComponentResult) (runtimeVerdict, bool) {
+	switch result.Phase {
+	case extension.PhaseDisabled:
+		return runtimeVerdict{
+			status:  metav1.ConditionFalse,
+			reason:  extension.ReasonControllerStopped,
+			message: "控制器已停用，不再派发轮次",
+		}, true
+	case extension.PhaseTerminating:
+		if m.inFlight != nil && m.inFlight(result.Name) > 0 {
+			return runtimeVerdict{
+				status:  metav1.ConditionFalse,
+				reason:  extension.ReasonControllerStopping,
+				message: "控制器仍在处理在途轮次",
+			}, true
+		}
+		if m.stopConfirmed == nil {
+			return runtimeVerdict{
+				status:  metav1.ConditionUnknown,
+				reason:  extension.ReasonControllerStopUnconfirmed,
+				message: "缺少已停止与撤权的确认证据",
+			}, true
+		}
+		for _, contribution := range result.Contributions.Controllers {
+			confirmed, err := m.stopConfirmed(result.Identifier, contribution.ID)
+			if err != nil || !confirmed {
+				return runtimeVerdict{
+					status:  metav1.ConditionUnknown,
+					reason:  extension.ReasonControllerStopUnconfirmed,
+					message: "缺少已停止与撤权的确认证据",
+				}, true
+			}
+		}
+		return runtimeVerdict{
+			status:  metav1.ConditionFalse,
+			reason:  extension.ReasonControllerStopped,
+			message: "控制器已停止，授权已撤销",
+		}, true
+	}
+	return runtimeVerdict{}, false
 }
 
 // controllerVerdict concludes one declared controller without performing a
@@ -382,6 +460,17 @@ func (m *RuntimeManager) probeVerdict(identifier, controller string) (runtimeVer
 			reason:  extension.ReasonControllerStarting,
 			message: "等待安装登记控制器运行实例",
 		}, ControllerRegistration{}, false
+	}
+	// The entry's own observation decides whether the installation's evidence
+	// about this backend is still current. A missing or aged timestamp is not
+	// proof that the backend stopped; it is proof the kernel cannot verify it
+	// (KOSD-C-110, KOSD-C-116).
+	if observedAt, err := time.Parse(time.RFC3339, registration.ObservedAt); err != nil || now.Sub(observedAt) > controllerEvidenceTTL {
+		return runtimeVerdict{
+			status:  metav1.ConditionUnknown,
+			reason:  extension.ReasonControllerUnobserved,
+			message: "控制器运行登记的观测已超过两分钟未刷新",
+		}, registration, true
 	}
 	if !hasEvidence || evidence.endpoint != registration.Endpoint {
 		return runtimeVerdict{

@@ -73,6 +73,10 @@ type controllerEntry struct {
 	// yet; the first snapshot then backfills managed objects only (C-79).
 	managedSeen  map[schema.GroupKind]map[string]string
 	observedSeen map[schema.GroupKind]map[string]string
+	// inFlight counts the rounds of this controller that have started and not
+	// returned. A component may only report stopped once it reaches zero
+	// (KOSD-C-111).
+	inFlight int
 }
 
 // NewControllerSet builds a set of controller loops; a threshold below one
@@ -562,7 +566,42 @@ func (r recordingReconciler) Reconcile(ctx context.Context, request reconcile.Re
 	if !r.set.isEnabled(r.key) {
 		return reconcile.Result{}, nil
 	}
+	r.set.beginRound(r.key)
+	defer r.set.endRound(r.key)
 	result, err := r.inner.Reconcile(ctx, request)
 	r.set.record(r.key, err)
 	return result, err
+}
+
+// beginRound and endRound keep the in-flight count a stopping component is
+// judged by (KOSD-C-111).
+func (s *ControllerSet) beginRound(key controllerKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, exists := s.entries[key]; exists {
+		entry.inFlight++
+	}
+}
+
+func (s *ControllerSet) endRound(key controllerKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, exists := s.entries[key]; exists && entry.inFlight > 0 {
+		entry.inFlight--
+	}
+}
+
+// InFlight reports how many rounds of one component's controllers are running.
+// A stopping component may not report stopped while this is non-zero
+// (KOSD-C-111).
+func (s *ControllerSet) InFlight(component string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for key, entry := range s.entries {
+		if key.component == component {
+			total += entry.inFlight
+		}
+	}
+	return total
 }
