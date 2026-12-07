@@ -23,6 +23,8 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/tsic404/kos-sdk/manifest"
+
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/access"
 	"github.com/tsic404/kosd/pkg/apps"
@@ -286,7 +288,18 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}
 
 	settingsService := settings.New(projection, store, settings.Config{Auditor: trail})
-	pagesService := panel.New(projection, panel.Config{Dynamic: dynamicClient, Audit: store, Banners: banner})
+	pagesService := panel.New(projection, panel.Config{
+		Dynamic:      dynamicClient,
+		Audit:        store,
+		Banners:      banner,
+		Catalogue:    catalogueService,
+		Applications: func() []manifest.AppManifest { return panel.WindowApplications(projection.Apps()) },
+		Artifacts:    artifacts,
+		Preflights:   upgrades,
+		Settings:     settingsService,
+		Members:      memberSource{store: store},
+		Terminal:     domain,
+	})
 	appsService := apps.New(projection)
 	settingsAPI := settings.NewAPI(settingsService).Handler()
 	catalogueAPI := catalogue.NewAPI(catalogueService).Handler()
