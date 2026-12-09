@@ -272,6 +272,15 @@ spec:
         - http://kos-extension-writer.kos-system.svc:9444
         - -database
         - /var/lib/kosd/data/kos.db
+        # 私有单次凭据入口服务控制器后端，包括安装之后才装入的组件（KOSD-C-112 至 KOSD-C-116）。
+        - -credential-address
+        - :9445
+        - -credential-cert-file
+        - /var/run/kos/credential/tls.crt
+        - -credential-key-file
+        - /var/run/kos/credential/tls.key
+        - -credential-client-ca-file
+        - /var/run/kos/credential-ca/ca.crt
         image: ghcr.io/tsic404/kos-control-plane:v0.1.0
         name: kos-control-plane
         ports:
@@ -280,6 +289,12 @@ spec:
         volumeMounts:
         - mountPath: /var/lib/kosd/data
           name: data
+        - mountPath: /var/run/kos/credential
+          name: credential-server
+          readOnly: true
+        - mountPath: /var/run/kos/credential-ca
+          name: credential-client-ca
+          readOnly: true
         - mountPath: /var/lib/kosd/packages
           name: packages
           readOnly: true
@@ -295,6 +310,20 @@ spec:
       - name: data
         persistentVolumeClaim:
           claimName: kos-control-plane-data
+      - name: credential-server
+        secret:
+          items:
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key
+          secretName: kos-credential-server
+      - name: credential-client-ca
+        secret:
+          items:
+          - key: ca.crt
+            path: ca.crt
+          secretName: kos-credential-client-ca
       - hostPath:
           path: /var/lib/kosd/packages
           type: DirectoryOrCreate
@@ -323,5 +352,8 @@ spec:
   - name: reference-admission
     port: 9443
     targetPort: 9443
+  - name: channel-credential
+    port: 9445
+    targetPort: 9445
   selector:
     app: kos-control-plane

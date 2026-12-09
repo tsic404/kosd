@@ -407,3 +407,33 @@ func TestInstallerReadinessDegradesAnActiveContribution(t *testing.T) {
 		t.Fatalf("stored ControllerReady = %+v (found %v)", condition, found)
 	}
 }
+
+// TestInstallerReadinessReportsAStoppedController pins KOSD-C-111: a disabled
+// component still writes its controller stopped; the previous condition must
+// not survive a stop.
+func TestInstallerReadinessReportsAStoppedController(t *testing.T) {
+	assessment := Assessment{Components: []ComponentResult{{
+		Name:       "demo",
+		Generation: 3,
+		Phase:      PhaseDisabled,
+		Health:     v1beta1.HealthStateUnavailable,
+		Contributions: Contributions{
+			Controllers: []Controller{{ID: "widget"}},
+		},
+	}}}
+	installer := &Installer{Readiness: staticReadiness{condition: &metav1.Condition{
+		Status:  metav1.ConditionFalse,
+		Reason:  ReasonControllerStopped,
+		Message: "控制器已停用，不再派发轮次",
+	}}}
+	installer.applyControllerReadiness(context.Background(), &assessment)
+	result := assessment.Components[0]
+	if result.Phase != PhaseDisabled {
+		t.Fatalf("stopped component phase = %s, want Disabled", result.Phase)
+	}
+	status := StatusFor(result, nil)
+	condition, found := state.Find(status.Conditions, ConditionControllerReady)
+	if !found || condition.Status != metav1.ConditionFalse || condition.Reason != ReasonControllerStopped {
+		t.Fatalf("stored ControllerReady = %+v (found %v), want False/%s", condition, found, ReasonControllerStopped)
+	}
+}

@@ -31,6 +31,7 @@ import (
 	"github.com/tsic404/kosd/pkg/budget"
 	"github.com/tsic404/kosd/pkg/catalogue"
 	"github.com/tsic404/kosd/pkg/controlplane"
+	"github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/degrade"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
@@ -55,7 +56,10 @@ type Process struct {
 	tokens    *identity.AppTokens
 	published *identity.TokenTable
 	domain    *controlplane.Server
-	close     sync.Once
+	// credentialFailure reports a configured private credential entry that
+	// stopped serving (KOSD-C-112).
+	credentialFailure chan error
+	close             sync.Once
 }
 
 // Start builds the process and starts its background work. The caller serves
@@ -215,6 +219,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	})
 	catalogueService := catalogue.New(projection, dynamicClient)
 	controllers := extension.NewControllerSet(extension.DefaultFailureThreshold)
+	// The stop judgement reads the same in-flight count the loops maintain, so
+	// a stopping component never reports stopped while a round still runs
+	// (KOSD-C-111).
+	runtimeManager.inFlight = controllers.InFlight
 	owner := firstOwnerName(ctx, store)
 	loops, err := newKernelLoops(loopConfig{
 		Dynamic:          dynamicClient,
@@ -322,6 +330,9 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Settings:     settingsService,
 		Members:      memberSource{store: store},
 		Terminal:     domain,
+		NotificationSecrets: credential.SecretSource{Channels: credential.ClusterChannels{
+			Dynamic: dynamicClient, Kube: kubeClient, Namespace: api.SystemNamespace,
+		}},
 	})
 	appsService := apps.New(projection)
 	settingsAPI := settings.NewAPI(settingsService).Handler()
@@ -396,6 +407,17 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		go runtimeManager.Run(ctx)
 	}
 	go loops.run(ctx)
+	// The private single-use credential entry runs only when the installation
+	// gives it an address; the backend then reaches it over mutual TLS
+	// (KOSD-C-112 to KOSD-C-114). A configured entry that cannot serve leaves
+	// every delivery without an input, so its failure reaches the process exit
+	// path instead of staying a log line.
+	credentialFailure := startCredentialEntry(ctx, options, &credential.Handler{
+		Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: api.SystemNamespace},
+		Channels: credential.ClusterChannels{Dynamic: dynamicClient, Kube: kubeClient, Namespace: api.SystemNamespace},
+		Ledger:   credential.SecretLedger{Kube: kubeClient, Namespace: api.SystemNamespace},
+		Log:      logger,
+	}, logger)
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -418,15 +440,62 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}()
 
 	logger.Info("kos-control-plane started", "address", options.Address, "database", options.DatabasePath, "packages", options.PackagesPath)
-	return &Process{Server: server, store: store, tokens: windowTokens, published: published, domain: domain}, nil
+	return &Process{
+		Server: server, store: store, tokens: windowTokens,
+		published: published, domain: domain, credentialFailure: credentialFailure,
+	}, nil
+}
+
+// startCredentialEntry starts the private credential entry when the
+// installation configured an address, and returns the channel its failure
+// arrives on. A nil channel means no entry is configured, so a failure there is
+// not a process failure (KOSD-C-112).
+func startCredentialEntry(ctx context.Context, options Options, handler http.Handler, log *slog.Logger) chan error {
+	if options.CredentialAddress == "" {
+		return nil
+	}
+	failure := make(chan error, 1)
+	go func() {
+		if err := credential.Serve(ctx, credential.ServerOptions{
+			Address:      options.CredentialAddress,
+			Handler:      handler,
+			CertFile:     options.CredentialCertFile,
+			KeyFile:      options.CredentialKeyFile,
+			ClientCAFile: options.CredentialClientCAFile,
+			Log:          log,
+		}); err != nil {
+			log.Error("channel credential entry stopped", "error", err)
+			failure <- err
+		}
+	}()
+	return failure
 }
 
 // Serve answers requests until the process is asked to stop.
 func (p *Process) Serve() error {
-	if err := p.Server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	served := make(chan error, 1)
+	go func() {
+		served <- p.Server.ListenAndServe()
+	}()
+	if p.credentialFailure == nil {
+		err := <-served
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
-	return nil
+	select {
+	case err := <-served:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case err := <-p.credentialFailure:
+		// The API keeps answering, but a configured credential entry that
+		// cannot serve is a failed process, not a warning (KOSD-C-112).
+		_ = p.Server.Close()
+		return fmt.Errorf("channel credential entry: %w", err)
+	}
 }
 
 // Close releases the process resources. It is safe to call more than once.

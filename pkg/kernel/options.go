@@ -114,6 +114,17 @@ type Options struct {
 	// (KOSD-C-08). It is not a flag: an implementation is code, not
 	// configuration.
 	ControllerSource ControllerSource
+	// CredentialAddress is the private mutual-TLS listen address of the
+	// single-use channel credential entry (KOSD-C-112); empty serves none and
+	// every credential request is refused.
+	CredentialAddress string
+	// CredentialCertFile and CredentialKeyFile are the serving certificate.
+	CredentialCertFile string
+	// CredentialKeyFile is the serving private key.
+	CredentialKeyFile string
+	// CredentialClientCAFile is the PEM bundle that signs approved backend
+	// client certificates (KOSD-C-113).
+	CredentialClientCAFile string
 	// ControllerRuntimeMode selects whether this control plane runs the
 	// controller backends the installation registers (KOSD-C-106). The empty
 	// default runs them; an external control plane sets it to
@@ -144,6 +155,10 @@ func ParseOptions(args []string) (Options, error) {
 	flags.StringVar(&options.TokenTableDir, "token-table-dir", install.TokenTableDirectory, "directory the published application-token digest table is written to; empty disables it")
 	flags.Int64Var(&options.MemoryLimit, "memory-limit", 0, "degradation threshold in bytes; zero selects the default")
 	flags.StringVar(&options.TerminalExecutor, "terminal-executor", "", "terminal executor: empty leaves sessions unavailable, kubernetes executes Pod sessions")
+	flags.StringVar(&options.CredentialAddress, "credential-address", "", "private mutual-TLS listen address of the channel credential entry; empty serves none")
+	flags.StringVar(&options.CredentialCertFile, "credential-cert-file", "", "serving certificate of the channel credential entry")
+	flags.StringVar(&options.CredentialKeyFile, "credential-key-file", "", "serving key of the channel credential entry")
+	flags.StringVar(&options.CredentialClientCAFile, "credential-client-ca-file", "", "PEM bundle that signs approved controller client certificates")
 	flags.StringVar(&options.ControllerRuntimeMode, "controller-runtime", "", "controller runtime: empty runs installation-registered backends, external reports them unsupported")
 	flags.BoolVar(&options.TerminalNodeIsolated, "terminal-node-isolated", false, "assert that root@node cannot read control-plane credentials; without it node sessions are refused")
 	flags.StringVar(&options.BackupRoot, "backup-root", DefaultBackupRoot, "directory the backup worker reaches volume data under")

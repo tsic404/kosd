@@ -3,11 +3,13 @@ package install
 import (
 	"fmt"
 	"sort"
+	"strconv"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/controllerbackend"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -330,6 +332,16 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"mountPath": StateDirectory,
 		},
 		map[string]any{
+			"name":      "credential-server",
+			"mountPath": "/var/run/kos/credential",
+			"readOnly":  true,
+		},
+		map[string]any{
+			"name":      "credential-client-ca",
+			"mountPath": "/var/run/kos/credential-ca",
+			"readOnly":  true,
+		},
+		map[string]any{
 			"name":      PackageVolume,
 			"mountPath": PackageDirectory,
 			"readOnly":  true,
@@ -349,6 +361,25 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"name": DataVolume,
 			"persistentVolumeClaim": map[string]any{
 				"claimName": DataClaimName,
+			},
+		},
+		map[string]any{
+			"name": "credential-server",
+			"secret": map[string]any{
+				"secretName": controllerbackend.CredentialServerSecret,
+				"items": []any{
+					map[string]any{"key": controllerbackend.CredentialClientCertKey, "path": "tls.crt"},
+					map[string]any{"key": controllerbackend.CredentialClientKeyKey, "path": "tls.key"},
+				},
+			},
+		},
+		map[string]any{
+			"name": "credential-client-ca",
+			"secret": map[string]any{
+				"secretName": controllerbackend.CredentialClientCASecret,
+				"items": []any{
+					map[string]any{"key": controllerbackend.CredentialClientCAKey, "path": "ca.crt"},
+				},
 			},
 		},
 		map[string]any{
@@ -388,6 +419,15 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"-token-table-dir", TokenTableDirectory,
 			"-extension-writer-url", "http://" + WriteExecutorName + "." + plan.Namespace + ".svc:9444",
 			"-database", DatabasePath,
+			// The private single-use credential entry serves the controller
+			// backends, including one a component declares after the
+			// installation (KOSD-C-112 to KOSD-C-116). The names, keys and
+			// paths come from the same implementation the resident loop
+			// renders with, so the two entries cannot drift.
+			"-credential-address", ":" + strconv.Itoa(controllerbackend.CredentialPort),
+			"-credential-cert-file", "/var/run/kos/credential/tls.crt",
+			"-credential-key-file", "/var/run/kos/credential/tls.key",
+			"-credential-client-ca-file", "/var/run/kos/credential-ca/ca.crt",
 		},
 	}
 	if plan.Mode == ModeExternal {
@@ -438,6 +478,10 @@ func controlPlaneService(plan Plan, labels map[string]any) *unstructured.Unstruc
 			"ports": []any{
 				map[string]any{"name": "http", "port": int64(8080), "targetPort": int64(8080)},
 				map[string]any{"name": "reference-admission", "port": int64(9443), "targetPort": int64(9443)},
+				// The private credential entry is reachable in every
+				// single-cluster form, because a backend may appear after the
+				// installation rendered it (KOSD-C-112 to KOSD-C-116).
+				map[string]any{"name": "channel-credential", "port": int64(controllerbackend.CredentialPort), "targetPort": int64(controllerbackend.CredentialPort)},
 			},
 		},
 	})

@@ -59,8 +59,8 @@ require (
 	github.com/tsic404/kos-appstore v0.0.0-20261204063837-f7a7c9891331 // indirect
 	github.com/tsic404/kos-console v0.0.0-20261204051612-6481edb1d7ee // indirect
 	github.com/tsic404/kos-network v0.0.0-20261204042729-b5f756a36eba // indirect
-	github.com/tsic404/kos-notification v0.0.0-20261204042717-f4f7b929b3bb // indirect
-	github.com/tsic404/kos-sdk v0.0.0-20261126125815-090da85139bf // indirect
+	github.com/tsic404/kos-notification v0.0.0-20261207131021-073f797985ba // indirect
+	github.com/tsic404/kos-sdk v0.0.0-20261207055547-edae5bf0ea34 // indirect
 	github.com/tsic404/kos-settings v0.0.0-20261204073208-675753f7f3f8 // indirect
 	github.com/tsic404/kos-storage v0.0.0-20261204045833-4324dd5d2c7c // indirect
 	github.com/tsic404/kos-updater v0.0.0-20261204045208-67712ce384c9 // indirect

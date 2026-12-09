@@ -134,10 +134,14 @@ github.com/tsic404/kos-network v0.0.0-20261204042729-b5f756a36eba h1:L+YRf4Nbafw
 github.com/tsic404/kos-network v0.0.0-20261204042729-b5f756a36eba/go.mod h1:ojpufueP4V9l9/TyHrjieKEw/1pnskot8D1d5QArVJk=
 github.com/tsic404/kos-notification v0.0.0-20261204042717-f4f7b929b3bb h1:aZLVeFmhE9fPS0fqGxswpKqgG71jC4g+e1DS0oFf0Rs=
 github.com/tsic404/kos-notification v0.0.0-20261204042717-f4f7b929b3bb/go.mod h1:LlBn33vnHEKYfphmd382bUzj+o5SHPGvd9o43Wo4d/k=
+github.com/tsic404/kos-notification v0.0.0-20261207131021-073f797985ba h1:IBMd3t6HTzg4h46l7o/mTL+st+8jpHDiPmoXt/0qrrc=
+github.com/tsic404/kos-notification v0.0.0-20261207131021-073f797985ba/go.mod h1:ac+W5mUXTjQWTLzCubY+e7zfsz151U9UERQtwjJKe3I=
 github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97 h1:041VpWlok4VZPOFcAkScxUUfkhiDA/xLvFyNIC/3wYs=
 github.com/tsic404/kos-sdk v0.0.0-20261113175352-db19ac3e7b97/go.mod h1:8XFF1Ad9c8qk4V73jMF+b8Iln3CQKIsTACRnyBUhBE0=
 github.com/tsic404/kos-sdk v0.0.0-20261126125815-090da85139bf h1:TJ8QzAYFpuodCmwDj5kvrnQcCTFbfVXlyCCVHJYSnxY=
 github.com/tsic404/kos-sdk v0.0.0-20261126125815-090da85139bf/go.mod h1:8XFF1Ad9c8qk4V73jMF+b8Iln3CQKIsTACRnyBUhBE0=
+github.com/tsic404/kos-sdk v0.0.0-20261207055547-edae5bf0ea34 h1:yGeIgeQEhm7B60A3us/15F2HxDKq3/1jsnUVG0t1k7U=
+github.com/tsic404/kos-sdk v0.0.0-20261207055547-edae5bf0ea34/go.mod h1:8XFF1Ad9c8qk4V73jMF+b8Iln3CQKIsTACRnyBUhBE0=
 github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55 h1:S98BUNxuExyT2ujyH64uVrJNUvrLWTJIBeDnyngP1hI=
 github.com/tsic404/kos-settings v0.0.0-20261118181925-fb3b1a539c55/go.mod h1:GkxpkqQ4UsRHQ/hERkBFRLV8/LzlHmQe0omkVWS+ZI4=
 github.com/tsic404/kos-settings v0.0.0-20261204073208-675753f7f3f8 h1:OOhnAJHdwvH+/mxOT+4bOeLVyE5e/SK8+QAT3xOE5hA=

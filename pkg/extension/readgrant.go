@@ -191,8 +191,9 @@ func RunReadGrantController(ctx context.Context, client dynamic.Interface, optio
 	}
 }
 
-// ReconcileReadGrant runs one definition and read-grant pass. A missing handoff
-// is the kernel's first pass not having completed yet; the next tick retries.
+// ReconcileReadGrant runs one definition, read-grant, user-write and
+// controller-backend pass. A missing handoff is the kernel's first pass not
+// having completed yet; the next tick retries.
 func ReconcileReadGrant(ctx context.Context, client dynamic.Interface, options ReadGrantOptions) error {
 	if client == nil {
 		return nil
@@ -230,10 +231,20 @@ func ReconcileReadGrant(ctx context.Context, client dynamic.Interface, options R
 		return err
 	}
 	namespaces := append([]string{options.Namespace}, options.Applications...)
-	return ReconcileWriteGrants(ctx, client, installed, WriteGrantOptions{
+	if err := ReconcileWriteGrants(ctx, client, installed, WriteGrantOptions{
 		Namespaces:        namespaces,
 		ExecutorNamespace: options.ExecutorNamespace,
 		Log:               options.Log,
+	}); err != nil {
+		return err
+	}
+	// The same resident identity carries the controller backends a component
+	// loaded after the install command declares, and revokes the ones its
+	// declaration no longer names (ADR-051, KOSD-C-106, KOSD-C-111).
+	return ReconcileControllerBackends(ctx, client, ControllerBackendOptions{
+		Namespace:    options.Namespace,
+		Applications: options.Applications,
+		Artifacts:    options.Artifacts,
 	})
 }
 

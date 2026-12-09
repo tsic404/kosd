@@ -18,6 +18,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -165,6 +167,7 @@ func runtimeRegistration(endpoint string, pki runtimePKI) ControllerRegistration
 		Endpoint:            endpoint,
 		CABundle:            base64.StdEncoding.EncodeToString(pki.caPEM),
 		PermissionsVerified: true,
+		ObservedAt:          time.Now().UTC().Format(time.RFC3339),
 	}
 }
 
@@ -333,6 +336,36 @@ func TestRuntimeManagerReportsUnobservedAfterEvidenceExpires(t *testing.T) {
 	condition = manager.ControllerReady(context.Background(), runtimeComponent())
 	if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != extension.ReasonControllerUnobserved {
 		t.Fatalf("expired condition = %+v", condition)
+	}
+}
+
+// TestRuntimeManagerTreatsEachRegistrationEntrysObservationAsItsOwn pins
+// KOSD-C-116's per-entry observation: an entry whose observedAt is missing or
+// older than the evidence window is unobserved even while a sibling's fresh
+// entry still reports ready, because one backend's refresh may not extend
+// another's evidence.
+func TestRuntimeManagerTreatsEachRegistrationEntrysObservationAsItsOwn(t *testing.T) {
+	pki := newRuntimePKI(t)
+	server := startRuntimeServer(t, pki, http.StatusNoContent, nil, nil)
+	fresh := runtimeRegistration(server.URL, pki)
+	fresh.Controller = "fresh"
+	stale := runtimeRegistration(server.URL, pki)
+	stale.Controller = "stale"
+	stale.ObservedAt = time.Now().Add(-controllerEvidenceTTL - time.Second).UTC().Format(time.RFC3339)
+	missing := runtimeRegistration(server.URL, pki)
+	missing.Controller = "missing"
+	missing.ObservedAt = ""
+	manager := runtimeManager(runtimeKube(t, pki, server.URL,
+		[]ControllerRegistration{fresh, stale, missing}), nil, false, nil)
+	manager.Refresh(context.Background())
+	if verdict, _, _ := manager.probeVerdict("demo.widgets", "fresh"); verdict.status != metav1.ConditionTrue {
+		t.Fatalf("fresh entry = %+v, want the fresh observation to stand", verdict)
+	}
+	for _, controller := range []string{"stale", "missing"} {
+		verdict, _, found := manager.probeVerdict("demo.widgets", controller)
+		if !found || verdict.status != metav1.ConditionUnknown || verdict.reason != extension.ReasonControllerUnobserved {
+			t.Fatalf("%s entry = %+v (found %v), want Unknown/ControllerUnobserved", controller, verdict, found)
+		}
 	}
 }
 
@@ -542,5 +575,102 @@ func TestRuntimeManagerDoesNotDispatchWithoutPermissionEvidence(t *testing.T) {
 	}
 	if condition, found := state.Find(projected.Conditions, api.ConditionReconciled); !found || condition.Status != metav1.ConditionUnknown {
 		t.Fatalf("managed object Reconciled = %+v (found %v), want Unknown", condition, found)
+	}
+}
+
+// TestRuntimeManagerReportsStoppingStates pins KOSD-C-111: a stopping component
+// reports Stopping while a round is in flight, Stopped only with confirmed stop
+// and revocation evidence, and Unknown/ControllerStopUnconfirmed otherwise. A
+// disabled component is stopped.
+func TestRuntimeManagerReportsStoppingStates(t *testing.T) {
+	manager := runtimeManager(nil, nil, false, nil)
+	component := runtimeComponent()
+
+	component.Phase = extension.PhaseDisabled
+	if condition := manager.ControllerReady(context.Background(), component); condition == nil ||
+		condition.Status != metav1.ConditionFalse || condition.Reason != extension.ReasonControllerStopped {
+		t.Fatalf("disabled component condition = %+v, want False/ControllerStopped", condition)
+	}
+
+	component.Phase = extension.PhaseTerminating
+	running := 1
+	manager.inFlight = func(string) int { return running }
+	if condition := manager.ControllerReady(context.Background(), component); condition == nil ||
+		condition.Status != metav1.ConditionFalse || condition.Reason != extension.ReasonControllerStopping {
+		t.Fatalf("in-flight component condition = %+v, want False/ControllerStopping", condition)
+	}
+
+	running = 0
+	manager.stopConfirmed = nil
+	if condition := manager.ControllerReady(context.Background(), component); condition == nil ||
+		condition.Status != metav1.ConditionUnknown || condition.Reason != extension.ReasonControllerStopUnconfirmed {
+		t.Fatalf("unconfirmed component condition = %+v, want Unknown/ControllerStopUnconfirmed", condition)
+	}
+
+	manager.stopConfirmed = func(identifier, controller string) (bool, error) { return true, nil }
+	if condition := manager.ControllerReady(context.Background(), component); condition == nil ||
+		condition.Status != metav1.ConditionFalse || condition.Reason != extension.ReasonControllerStopped {
+		t.Fatalf("confirmed component condition = %+v, want False/ControllerStopped", condition)
+	}
+
+	manager.stopConfirmed = func(identifier, controller string) (bool, error) { return false, nil }
+	if condition := manager.ControllerReady(context.Background(), component); condition == nil ||
+		condition.Status != metav1.ConditionUnknown || condition.Reason != extension.ReasonControllerStopUnconfirmed {
+		t.Fatalf("revoked-evidence missing condition = %+v, want Unknown/ControllerStopUnconfirmed", condition)
+	}
+}
+
+// TestStartCredentialEntryDeliversItsFailure pins KOSD-C-112 through the
+// production seam: a configured entry whose serving material is unusable sends
+// its failure to the channel Serve reads, so the process cannot keep reporting
+// itself available. The case sets Options.CredentialAddress and reads the
+// channel startCredentialEntry returns; dropping the send leaves it empty.
+func TestStartCredentialEntryDeliversItsFailure(t *testing.T) {
+	directory := t.TempDir()
+	options := Options{
+		CredentialAddress:      "127.0.0.1:0",
+		CredentialCertFile:     filepath.Join(directory, "absent.crt"),
+		CredentialKeyFile:      filepath.Join(directory, "absent.key"),
+		CredentialClientCAFile: filepath.Join(directory, "absent-ca.crt"),
+	}
+	failure := startCredentialEntry(context.Background(), options, http.NotFoundHandler(), slog.New(slog.DiscardHandler))
+	if failure == nil {
+		t.Fatal("a configured entry returned no failure channel")
+	}
+	select {
+	case err := <-failure:
+		if err == nil {
+			t.Fatal("the entry reported an empty failure")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the entry's failure never reached the channel Serve reads")
+	}
+
+	// No configured address means no entry, so its absence is not a failure.
+	if startCredentialEntry(context.Background(), Options{}, http.NotFoundHandler(), slog.New(slog.DiscardHandler)) != nil {
+		t.Fatal("an unconfigured entry reported a failure channel")
+	}
+}
+
+// TestProcessFailsWhenTheCredentialEntryCannotServe pins KOSD-C-112: the
+// failure the entry reports is what Serve turns into a process failure, and the
+// API stops answering.
+func TestProcessFailsWhenTheCredentialEntryCannotServe(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	failure := make(chan error, 1)
+	failure <- errors.New("the serving certificate is unreadable")
+	process := &Process{
+		Server:            &http.Server{Handler: http.NotFoundHandler()},
+		credentialFailure: failure,
+	}
+	go func() {
+		_ = process.Server.Serve(listener)
+	}()
+	err = process.Serve()
+	if err == nil || !strings.Contains(err.Error(), "channel credential entry") {
+		t.Fatalf("serve error = %v, want the credential entry failure", err)
 	}
 }
