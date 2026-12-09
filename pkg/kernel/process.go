@@ -302,6 +302,9 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		References:  ordering,
 		Definitions: clusterDefinitions{client: apiextensionsClient},
 		Logs:        controlplane.NewClusterLogs(kubeClient),
+		// Channel credentials are the control plane's own Secret: the executor
+		// identity never sees them (KOSD-C-14, NOTIFY-C-5).
+		ChannelCredentials: credential.ClusterCredentials{Kube: kubeClient, Namespace: api.SystemNamespace},
 		Terminal: controlplane.TerminalConfig{
 			Console:     identity.TerminalSessions{Service: accounts, Store: store},
 			Audit:       identity.TerminalAuditTrail{Store: store},

@@ -108,7 +108,7 @@ func (s *Server) stagePlaceholder(ctx context.Context, object desiredObject, ide
 // materializePlaceholder turns one placeholder into the object the set asked
 // for: the desired state is applied and the placeholder label drops, which is the
 // only read-side difference between the two (C-13).
-func (s *Server) materializePlaceholder(ctx context.Context, object desiredObject, staged types.UID) *Error {
+func (s *Server) materializePlaceholder(ctx context.Context, object desiredObject, staged types.UID) (failure *Error) {
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
 	current, err := resource.Get(ctx, object.Ref.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -129,6 +129,18 @@ func (s *Server) materializePlaceholder(ctx context.Context, object desiredObjec
 			SideEffects:        SideEffectsNone,
 		}).about(object.Ref)
 	}
+	restore, failure := s.commitChannelCredential(ctx, object)
+	if failure != nil {
+		return failure
+	}
+	// The credential lands with the terminal write, not with the placeholder: a
+	// set that never materializes leaves no registration behind (NOTIFY-C-5).
+	defer func() {
+		if failure != nil {
+			s.restoreChannelCredential(ctx, object.Ref.Name, restore)
+		}
+	}()
+	object = normalizeChannelCredentialRevision(object, current.Object)
 	updated := applyDesired(current, object.Object)
 	if labels := updated.GetLabels(); labels != nil {
 		delete(labels, PlaceholderLabel)

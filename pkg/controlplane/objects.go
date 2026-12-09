@@ -34,6 +34,12 @@ type desiredObject struct {
 	// again, so a decision taken at acceptance cannot outlive the target it
 	// named (C-97).
 	stored *unstructured.Unstructured
+	// Credential is the write-only credential a channel configuration carried;
+	// it is never part of the stored object (NOTIFY-C-5).
+	Credential string
+	// HasCredential tells whether the manifest carried the credential field at
+	// all, so an edit that omits it keeps the stored registration.
+	HasCredential bool
 }
 
 // decodeObject validates one submitted manifest against the class it belongs to
@@ -82,7 +88,15 @@ func decodeObject(objectType ObjectType, namespace string, raw map[string]any) (
 	}
 
 	if !objectType.IsKernel() {
-		return desiredObject{Ref: ref, Type: objectType, Object: normalizeExtension(raw, objectType, ref.Namespace, ref.Name)}, nil
+		desired := desiredObject{Ref: ref, Type: objectType, Object: normalizeExtension(raw, objectType, ref.Namespace, ref.Name)}
+		if channelClass(objectType) {
+			credential, present, failure := takeChannelCredential(desired.Object)
+			if failure != nil {
+				return desiredObject{}, failure.about(ref)
+			}
+			desired.Credential, desired.HasCredential = credential, present
+		}
+		return desired, nil
 	}
 	typed, err := kernelScheme.New(schema.GroupVersionKind{
 		Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: objectType.Kind,
