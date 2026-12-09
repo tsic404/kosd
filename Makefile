@@ -1,5 +1,5 @@
 # Local entry points for the kosd kernel scaffold. CI runs `verify`, `lint`,
-# `test` and `acceptance`, one step per target.
+# `test`, `cover` and `integration`, one step per target.
 #
 # Nothing here pushes or publishes: the repository is the delivery.
 
@@ -19,7 +19,7 @@ ENVTEST_STAMP := $(ENVTEST_ASSETS)/.version
 # the post-unpack check read this same list, so a partial unpack stays unusable.
 ENVTEST_BINARIES := kube-apiserver etcd
 
-.PHONY: all verify generate deepcopy manifests fmt-check vet lint test acceptance envtest-version envtest-assets clean
+.PHONY: all verify generate deepcopy manifests fmt-check vet lint test cover integration envtest-version envtest-assets clean
 
 all: verify test
 
@@ -47,11 +47,34 @@ vet:
 
 lint: fmt-check vet
 
-# test needs a kube-apiserver and etcd; the assets are the pinned envtest release.
-test: envtest-assets
-	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test ./...
+# The unit suite is every package a test binary imports, including the two
+# commands the image publishes: their flag handling, validation and caller
+# checks are product source and must count. It needs no API server, so a unit
+# run stays fast and isolated.
+UNIT_PACKAGES := ./api/... ./pkg/... ./cmd/...
+test:
+	$(GO) test $(UNIT_PACKAGES) -count=1
 
-acceptance: envtest-assets
+# Go's cover tool counts statements, not physical lines; the gate below compares
+# the exact ratio before rounding, and README.md states the metric difference.
+COVERAGE_THRESHOLD := 80
+COVER_PROFILE := cover.out
+
+# cover is the gate CI enforces: unit tests over UNIT_PACKAGES, then the exact
+# statement ratio over the profile. Generated deepcopy code is excluded line by
+# line (it is controller-gen output, not hand-written product source); every
+# other production statement counts, including files no test loaded. The
+# command packages' process tests live in tests/ and are not run here.
+cover:
+	$(GO) test $(UNIT_PACKAGES) -count=1 -coverprofile=$(COVER_PROFILE) -covermode=count
+	@echo "coverage scope: statements in $(UNIT_PACKAGES); zz_generated.deepcopy.go (controller-gen output) excluded; tests/ excluded"
+	@awk -v threshold=$(COVERAGE_THRESHOLD) 'NR > 1 && $$1 !~ /zz_generated\.deepcopy\.go:/ { statements += $$2; if ($$3 > 0) covered += $$2 } END { if (statements == 0) { print "coverage gate failed: no statements measured"; exit 1 } printf "unit coverage: %d/%d statements = %.2f%% (threshold %d%%)\n", covered, statements, 100 * covered / statements, threshold; if (covered * 100 < threshold * statements) { print "coverage gate failed"; exit 1 } }' $(COVER_PROFILE)
+
+# integration starts a real API server (kube-apiserver and etcd) for the
+# properties that need cluster-wide identity, admission or audit, plus the two
+# built-binary process cases; it is evidence of its own and never counts
+# toward the unit coverage rate.
+integration: envtest-assets
 	KUBEBUILDER_ASSETS="$(ENVTEST_ASSETS)" $(GO) test ./tests/... -count=1 -v
 
 # envtest-version is the only place the pinned control-plane version is written
@@ -91,4 +114,4 @@ envtest-assets:
 	printf '%s\n' "$(ENVTEST_K8S_VERSION)" > "$(ENVTEST_STAMP)"
 
 clean:
-	rm -rf bin
+	rm -rf bin cover.out

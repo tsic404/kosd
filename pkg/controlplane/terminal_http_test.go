@@ -1,0 +1,2014 @@
+package controlplane
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const terminalTestExtension = "kos-console"
+
+// terminalTestClock is the one clock the test server and its service share, so
+// token expiry and the idle bound advance together.
+type terminalTestClock struct {
+	mu      sync.Mutex
+	current time.Time
+}
+
+func newTerminalTestClock() *terminalTestClock {
+	return &terminalTestClock{current: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+}
+
+func (c *terminalTestClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.current
+}
+
+func (c *terminalTestClock) Advance(duration time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.current = c.current.Add(duration)
+}
+
+type terminalTestSessionKey struct{}
+
+// fakeTerminalConsole resolves one console session and its token binding.
+type fakeTerminalConsole struct {
+	mu      sync.Mutex
+	session TerminalSession
+	ok      bool
+	alive   map[string]TerminalSession
+	dead    map[string]bool
+}
+
+func newFakeTerminalConsole(username, role, hash string) *fakeTerminalConsole {
+	return &fakeTerminalConsole{
+		session: TerminalSession{Username: username, Role: role, ConsoleHash: hash},
+		ok:      true,
+	}
+}
+
+func (c *fakeTerminalConsole) Session(context.Context) (TerminalSession, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.session, c.ok
+}
+
+func (c *fakeTerminalConsole) Alive(_ context.Context, hash string) (TerminalSession, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dead[hash] {
+		return TerminalSession{}, false
+	}
+	if session, found := c.alive[hash]; found {
+		return session, true
+	}
+	if c.ok && hash == c.session.ConsoleHash {
+		return c.session, true
+	}
+	return TerminalSession{}, false
+}
+
+func (c *fakeTerminalConsole) WithSession(ctx context.Context, session TerminalSession) context.Context {
+	return context.WithValue(ctx, terminalTestSessionKey{}, session)
+}
+
+func (c *fakeTerminalConsole) setSession(username, role, hash string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.session = TerminalSession{Username: username, Role: role, ConsoleHash: hash}
+	c.ok = true
+}
+
+func (c *fakeTerminalConsole) end(hash string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dead == nil {
+		c.dead = map[string]bool{}
+	}
+	c.dead[hash] = true
+}
+
+// fakeTerminalExtensions reports the components a deployment has installed.
+type fakeTerminalExtensions struct {
+	mu     sync.Mutex
+	active map[string]bool
+}
+
+func newFakeTerminalExtensions(identifiers ...string) *fakeTerminalExtensions {
+	active := map[string]bool{}
+	for _, identifier := range identifiers {
+		active[identifier] = true
+	}
+	return &fakeTerminalExtensions{active: active}
+}
+
+func (e *fakeTerminalExtensions) IsActive(identifier string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.active[identifier]
+}
+
+func (e *fakeTerminalExtensions) set(identifier string, active bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.active[identifier] = active
+}
+
+// fakeTerminalBoundary is the credential-isolation judge of the test surface.
+type fakeTerminalBoundary struct {
+	failure *Error
+}
+
+func (b *fakeTerminalBoundary) Judge(context.Context, TerminalBoundaryTarget) *Error {
+	return b.failure
+}
+
+type terminalTestSend struct {
+	sequence uint64
+	data     []byte
+}
+
+// fakeTerminalChannel records every delivered batch and its receipt.
+type fakeTerminalChannel struct {
+	mu           sync.Mutex
+	sends        []terminalTestSend
+	receipt      TerminalReceipt
+	sendErr      error
+	closeReceipt TerminalReceipt
+	closeErr     error
+	closes       int
+}
+
+func (c *fakeTerminalChannel) Send(_ context.Context, sequence uint64, data []byte) (TerminalReceipt, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sendErr != nil {
+		return TerminalReceipt{}, c.sendErr
+	}
+	recorded := make([]byte, len(data))
+	copy(recorded, data)
+	c.sends = append(c.sends, terminalTestSend{sequence: sequence, data: recorded})
+	return c.receipt, nil
+}
+
+func (c *fakeTerminalChannel) Close(context.Context) (TerminalReceipt, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closes++
+	return c.closeReceipt, c.closeErr
+}
+
+func (c *fakeTerminalChannel) sent() []terminalTestSend {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]terminalTestSend(nil), c.sends...)
+}
+
+// fakeTerminalExecutor opens the channel of one target and records what it was
+// asked to reach.
+type fakeTerminalExecutor struct {
+	mu        sync.Mutex
+	available *Error
+	openErr   error
+	channel   TerminalChannel
+	opens     []TerminalTarget
+}
+
+func (e *fakeTerminalExecutor) Available(context.Context) *Error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.available
+}
+
+func (e *fakeTerminalExecutor) Open(_ context.Context, target TerminalTarget, _ string) (TerminalChannel, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.opens = append(e.opens, target)
+	if e.openErr != nil {
+		return nil, e.openErr
+	}
+	return e.channel, nil
+}
+
+func (e *fakeTerminalExecutor) opened() []TerminalTarget {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]TerminalTarget(nil), e.opens...)
+}
+
+type fakeTerminalRead struct {
+	sessionID string
+	after     int64
+	limit     int
+}
+
+// fakeTerminalAudit is the in-memory trail of the test surface.
+type fakeTerminalAudit struct {
+	mu           sync.Mutex
+	events       []TerminalEvent
+	appendErr    error
+	availableErr error
+	readErr      error
+	reads        []fakeTerminalRead
+}
+
+func (a *fakeTerminalAudit) Append(_ context.Context, event TerminalEvent) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.appendErr != nil {
+		return a.appendErr
+	}
+	event.ID = int64(len(a.events) + 1)
+	a.events = append(a.events, event)
+	return nil
+}
+
+func (a *fakeTerminalAudit) Read(_ context.Context, sessionID string, after int64, limit int) ([]TerminalEvent, int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.reads = append(a.reads, fakeTerminalRead{sessionID: sessionID, after: after, limit: limit})
+	if a.readErr != nil {
+		return nil, 0, a.readErr
+	}
+	matching := make([]TerminalEvent, 0)
+	for _, event := range a.events {
+		if event.SessionID == sessionID && event.ID > after {
+			matching = append(matching, event)
+		}
+	}
+	if len(matching) == 0 {
+		return nil, 0, nil
+	}
+	page := matching
+	if limit > 0 && len(page) > limit {
+		page = page[:limit]
+	}
+	next := int64(0)
+	if len(matching) > len(page) {
+		next = page[len(page)-1].ID
+	}
+	return append([]TerminalEvent(nil), page...), next, nil
+}
+
+func (a *fakeTerminalAudit) Available(context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.availableErr
+}
+
+func (a *fakeTerminalAudit) seed(events ...TerminalEvent) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.events = append(a.events, events...)
+}
+
+func (a *fakeTerminalAudit) eventsFor(sessionID string) []TerminalEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	matched := make([]TerminalEvent, 0)
+	for _, event := range a.events {
+		if event.SessionID == sessionID {
+			matched = append(matched, event)
+		}
+	}
+	return matched
+}
+
+func (a *fakeTerminalAudit) allEvents() []TerminalEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]TerminalEvent(nil), a.events...)
+}
+
+func (a *fakeTerminalAudit) readCalls() []fakeTerminalRead {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeTerminalRead(nil), a.reads...)
+}
+
+// terminalTestServer is one control plane wired to the fake terminal seams, with
+// only the terminal routes mounted.
+type terminalTestServer struct {
+	server     *Server
+	clock      *terminalTestClock
+	console    *fakeTerminalConsole
+	audit      *fakeTerminalAudit
+	extensions *fakeTerminalExtensions
+	boundary   *fakeTerminalBoundary
+	executor   *fakeTerminalExecutor
+	channel    *fakeTerminalChannel
+	source     *fakeSource
+}
+
+func newTerminalTestServer() *terminalTestServer {
+	clock := newTerminalTestClock()
+	channel := &fakeTerminalChannel{
+		receipt:      TerminalReceipt{Result: TerminalReceiptAccepted, Output: []byte("ok")},
+		closeReceipt: TerminalReceipt{Result: TerminalReceiptAccepted},
+	}
+	executor := &fakeTerminalExecutor{channel: channel}
+	console := newFakeTerminalConsole("owner", "Owner", "console-owner")
+	extensions := newFakeTerminalExtensions(terminalTestExtension)
+	audit := &fakeTerminalAudit{}
+	boundary := &fakeTerminalBoundary{}
+	source := &fakeSource{}
+	log := slog.New(slog.DiscardHandler)
+	config := TerminalConfig{
+		Console:    console,
+		Audit:      audit,
+		Extensions: extensions,
+		Executor:   executor,
+		Boundary:   boundary,
+	}
+	server := &Server{
+		source:     source,
+		authorizer: AllowAll{},
+		now:        clock.Now,
+		log:        log,
+		terminal:   newTerminalService(config, clock.Now, log),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/terminal/sessions", server.handleTerminalCreate)
+	mux.HandleFunc("GET /api/v1/terminal/sessions/{sessionId}", server.handleTerminalStatus)
+	mux.HandleFunc("POST /api/v1/terminal/sessions/{sessionId}/renew", server.handleTerminalRenew)
+	mux.HandleFunc("POST /api/v1/terminal/sessions/{sessionId}/attach", server.handleTerminalAttach)
+	mux.HandleFunc("POST /api/v1/terminal/sessions/{sessionId}/input", server.handleTerminalInput)
+	mux.HandleFunc("DELETE /api/v1/terminal/sessions/{sessionId}", server.handleTerminalEnd)
+	mux.HandleFunc("GET /api/v1/terminal/sessions/{sessionId}/audit", server.handleTerminalAudit)
+	mux.HandleFunc("GET /api/v1/terminal/nodes", server.handleTerminalNodes)
+	server.mux = mux
+	return &terminalTestServer{
+		server:     server,
+		clock:      clock,
+		console:    console,
+		audit:      audit,
+		extensions: extensions,
+		boundary:   boundary,
+		executor:   executor,
+		channel:    channel,
+		source:     source,
+	}
+}
+
+func (ts *terminalTestServer) request(t *testing.T, method, path string, body any, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *bytes.Reader
+	if body != nil {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		reader = bytes.NewReader(payload)
+	}
+	var request *http.Request
+	if reader == nil {
+		request = httptest.NewRequest(method, path, nil)
+	} else {
+		request = httptest.NewRequest(method, path, reader)
+	}
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	recorder := httptest.NewRecorder()
+	ts.server.Handler().ServeHTTP(recorder, request)
+	return recorder
+}
+
+func (ts *terminalTestServer) addNode(name, uid string, ready bool) map[string]any {
+	node := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata":   map[string]any{"name": name, "uid": uid},
+	}
+	if ready {
+		node["status"] = map[string]any{"conditions": []any{
+			map[string]any{"type": "Ready", "status": "True"},
+		}}
+	}
+	ts.source.objects = append(ts.source.objects, observe(node))
+	return node
+}
+
+func nodeCreateRequest(name, uid string) terminalCreateRequest {
+	return terminalCreateRequest{
+		Extension:  terminalTestExtension,
+		TargetType: TerminalTargetTypeNode,
+		TargetID:   name,
+		TargetUID:  uid,
+	}
+}
+
+func (ts *terminalTestServer) create(t *testing.T, request terminalCreateRequest, headers map[string]string) (string, string, terminalCreateResponse) {
+	t.Helper()
+	if request.Extension == "" {
+		request.Extension = terminalTestExtension
+	}
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", request, headers)
+	if recorder.Code != http.StatusCreated {
+		failure := decodeTerminalError(t, recorder)
+		t.Fatalf("create = %d %v, want 201", recorder.Code, failure)
+	}
+	response := decodeTerminalCreate(t, recorder)
+	if response.SessionID == "" || response.Token == "" {
+		t.Fatalf("create answer omits session or token: %+v", response)
+	}
+	return response.SessionID, response.Token, response
+}
+
+func (ts *terminalTestServer) attach(t *testing.T, sessionID, token string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	merged := map[string]string{}
+	if token != "" {
+		merged["Authorization"] = "Bearer " + token
+	}
+	for name, value := range headers {
+		merged[name] = value
+	}
+	return ts.request(t, http.MethodPost, "/api/v1/terminal/sessions/"+sessionID+"/attach", nil, merged)
+}
+
+func (ts *terminalTestServer) input(t *testing.T, sessionID, token string, sequence uint64, data []byte, query string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	path := "/api/v1/terminal/sessions/" + sessionID + "/input"
+	if query != "" {
+		path += "?" + query
+	}
+	body := terminalInputRequest{Sequence: sequence, Data: base64.StdEncoding.EncodeToString(data)}
+	merged := map[string]string{}
+	if token != "" {
+		merged["Authorization"] = "Bearer " + token
+	}
+	for name, value := range headers {
+		merged[name] = value
+	}
+	return ts.request(t, http.MethodPost, path, body, merged)
+}
+
+func (ts *terminalTestServer) status(t *testing.T, sessionID string) *httptest.ResponseRecorder {
+	t.Helper()
+	return ts.request(t, http.MethodGet, "/api/v1/terminal/sessions/"+sessionID, nil, nil)
+}
+
+func (ts *terminalTestServer) end(t *testing.T, sessionID string) *httptest.ResponseRecorder {
+	t.Helper()
+	return ts.request(t, http.MethodDelete, "/api/v1/terminal/sessions/"+sessionID, nil, nil)
+}
+
+func (ts *terminalTestServer) session(t *testing.T, sessionID string) *terminalSession {
+	t.Helper()
+	session, ok := ts.server.terminal.registry.get(sessionID)
+	if !ok {
+		t.Fatalf("session %q is not in the registry", sessionID)
+	}
+	return session
+}
+
+func (ts *terminalTestServer) sessionState(session *terminalSession) (string, string) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.state, session.reason
+}
+
+func decodeTerminalCreate(t *testing.T, recorder *httptest.ResponseRecorder) terminalCreateResponse {
+	t.Helper()
+	var response terminalCreateResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode create answer %q: %v", recorder.Body.String(), err)
+	}
+	return response
+}
+
+func decodeTerminalView(t *testing.T, recorder *httptest.ResponseRecorder) terminalView {
+	t.Helper()
+	var view terminalView
+	if err := json.Unmarshal(recorder.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode view %q: %v", recorder.Body.String(), err)
+	}
+	return view
+}
+
+func decodeTerminalInput(t *testing.T, recorder *httptest.ResponseRecorder) terminalInputResponse {
+	t.Helper()
+	var response terminalInputResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode input answer %q: %v", recorder.Body.String(), err)
+	}
+	return response
+}
+
+func decodeTerminalAudit(t *testing.T, recorder *httptest.ResponseRecorder) terminalAuditResponse {
+	t.Helper()
+	var response terminalAuditResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode audit answer %q: %v", recorder.Body.String(), err)
+	}
+	return response
+}
+
+func decodeTerminalError(t *testing.T, recorder *httptest.ResponseRecorder) *Error {
+	t.Helper()
+	var envelope struct {
+		Error *Error `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode failure %q: %v", recorder.Body.String(), err)
+	}
+	if envelope.Error == nil {
+		t.Fatalf("answer %q carries no error envelope", recorder.Body.String())
+	}
+	return envelope.Error
+}
+
+func requireTerminalFailure(t *testing.T, recorder *httptest.ResponseRecorder, status int, code string) *Error {
+	t.Helper()
+	if recorder.Code != status {
+		t.Fatalf("status = %d, want %d (body %s)", recorder.Code, status, recorder.Body.String())
+	}
+	failure := decodeTerminalError(t, recorder)
+	if failure.Code != code {
+		t.Fatalf("code = %s, want %s (%s)", failure.Code, code, failure.Message)
+	}
+	return failure
+}
+
+func requireTerminalOK(t *testing.T, recorder *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if recorder.Code != status {
+		failure := decodeTerminalError(t, recorder)
+		t.Fatalf("status = %d, want %d (%s: %s)", recorder.Code, status, failure.Code, failure.Message)
+	}
+}
+
+// KOSD-TC-182 / KOSD-TC-188 / KOSD-AC-82: one create delivers exactly one
+// plaintext token and a connecting node view with empty Pod scope fields.
+func TestTerminalCreate__ReturnsOneTokenAndAConnectingView(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+
+	sessionID, token, created := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+
+	if created.TargetType != TerminalTargetTypeNode {
+		t.Fatalf("targetType = %q, want node", created.TargetType)
+	}
+	if created.TargetID != "node-a" || created.TargetUID != "uid-a" {
+		t.Fatalf("target identity = %q/%q", created.TargetID, created.TargetUID)
+	}
+	if created.Namespace != "" || created.Container != "" {
+		t.Fatalf("node scope = %q/%q, want empty", created.Namespace, created.Container)
+	}
+	if created.ExecutionIdentity != TerminalNodeIdentity {
+		t.Fatalf("identity = %q, want %q", created.ExecutionIdentity, TerminalNodeIdentity)
+	}
+	if created.State != TerminalStateConnecting {
+		t.Fatalf("state = %q, want connecting", created.State)
+	}
+	if created.IdleTimeoutMinutes != TerminalDefaultIdleMinutes {
+		t.Fatalf("idle = %d, want %d", created.IdleTimeoutMinutes, TerminalDefaultIdleMinutes)
+	}
+	if created.Limits.Account != TerminalAccountLimit || created.Limits.Target != TerminalTargetLimit {
+		t.Fatalf("limits = %+v", created.Limits)
+	}
+	if created.Usage.Account != 1 || created.Usage.Target != 1 {
+		t.Fatalf("usage = %+v, want 1/1", created.Usage)
+	}
+	if created.ExpiresAt.Sub(ts.clock.Now()) != TerminalTokenLifetime {
+		t.Fatalf("expiresAt = %v, want %v", created.ExpiresAt, TerminalTokenLifetime)
+	}
+
+	session := ts.session(t, sessionID)
+	session.mu.Lock()
+	storedHash := session.tokenHash
+	session.mu.Unlock()
+	if storedHash != terminalTokenDigest(token) {
+		t.Fatal("the registry did not store the delivered token's digest")
+	}
+
+	events := ts.audit.eventsFor(sessionID)
+	if len(events) != 1 || events[0].Event != TerminalEventEstablish || events[0].Result != ResultAccepted {
+		t.Fatalf("establish event = %+v", events)
+	}
+	if events[0].Actor != "owner" || events[0].Extension != terminalTestExtension {
+		t.Fatalf("establish attribution = %+v", events[0])
+	}
+}
+
+// KOSD-TC-186 / KOSD-TC-188: a repeated create for the same account, component,
+// target and container reuses the live session and delivers no second token.
+func TestTerminalCreate__ReusesALiveSessionWithoutSecondToken(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+
+	sessionID, _, first := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	if first.Token == "" {
+		t.Fatal("the first create delivered no token")
+	}
+
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	repeated := decodeTerminalCreate(t, recorder)
+	if repeated.SessionID != sessionID {
+		t.Fatalf("repeat session = %q, want %q", repeated.SessionID, sessionID)
+	}
+	if repeated.Token != "" {
+		t.Fatalf("repeat create delivered another token: %q", repeated.Token)
+	}
+	if repeated.Usage.Account != 1 || repeated.Usage.Target != 1 {
+		t.Fatalf("repeat usage = %+v, want 1/1", repeated.Usage)
+	}
+	if len(ts.server.terminal.registry.snapshot()) != 1 {
+		t.Fatalf("repeat create made %d sessions, want 1", len(ts.server.terminal.registry.snapshot()))
+	}
+}
+
+// KOSD-TC-184: a create without a console session answers 401 and creates
+// nothing.
+func TestTerminalCreate__RejectsAnUnauthenticatedCallerWith401(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	ts.console.ok = false
+
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalFailure(t, recorder, http.StatusUnauthorized, CodeTerminalUnauthenticated)
+
+	if len(ts.server.terminal.registry.snapshot()) != 0 {
+		t.Fatal("an unauthenticated create made a session")
+	}
+	if events := ts.audit.allEvents(); len(events) != 0 {
+		t.Fatalf("an unauthenticated create wrote audit events: %+v", events)
+	}
+}
+
+// KOSD-TC-188 / KOSD-C-95: the submitted target fields decide whether a create
+// reaches resolution at all; a malformed type or UID is a 400 with no session.
+func TestTerminalTargetOf__RejectsMalformedTypeAndUID(t *testing.T) {
+	validNode, failure := terminalTargetOf(terminalCreateRequest{
+		TargetType: " NODE ", TargetID: " node-a ", TargetUID: " uid-a ",
+	})
+	if failure != nil {
+		t.Fatalf("valid node: %v", failure)
+	}
+	if validNode.Type != TerminalTargetTypeNode || validNode.ID != "node-a" || validNode.UID != "uid-a" {
+		t.Fatalf("normalized target = %+v", validNode)
+	}
+
+	cases := []struct {
+		name    string
+		request terminalCreateRequest
+	}{
+		{name: "node with a namespace", request: terminalCreateRequest{TargetType: "node", TargetID: "n", TargetUID: "u", Namespace: "default"}},
+		{name: "node with a container", request: terminalCreateRequest{TargetType: "node", TargetID: "n", TargetUID: "u", Container: "shell"}},
+		{name: "pod without a namespace", request: terminalCreateRequest{TargetType: "pod", TargetID: "p", TargetUID: "u", Container: "shell"}},
+		{name: "pod without a container", request: terminalCreateRequest{TargetType: "pod", TargetID: "p", TargetUID: "u", Namespace: "default"}},
+		{name: "unknown type", request: terminalCreateRequest{TargetType: "deployment", TargetID: "d", TargetUID: "u"}},
+		{name: "empty target name", request: terminalCreateRequest{TargetType: "node", TargetID: "", TargetUID: "u"}},
+		{name: "empty uid", request: terminalCreateRequest{TargetType: "node", TargetID: "n", TargetUID: "  "}},
+		{name: "oversized uid", request: terminalCreateRequest{TargetType: "node", TargetID: "n", TargetUID: strings.Repeat("u", 129)}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if _, failure := terminalTargetOf(testCase.request); failure == nil || failure.Code != CodeInvalidField {
+				t.Fatalf("terminalTargetOf(%+v) = %v, want invalid_field", testCase.request, failure)
+			}
+		})
+	}
+
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", terminalCreateRequest{
+		Extension: terminalTestExtension, TargetType: "deployment", TargetID: "node-a", TargetUID: "uid-a",
+	}, nil)
+	requireTerminalFailure(t, recorder, http.StatusBadRequest, CodeInvalidField)
+	if len(ts.server.terminal.registry.snapshot()) != 0 {
+		t.Fatal("an invalid target made a session")
+	}
+}
+
+// KOSD-TC-184 / KOSD-C-93: target authorization, existence, readiness, executor
+// and boundary failures answer with the one failure envelope and leave no
+// session behind.
+func TestTerminalCreate__ReportsTargetFailuresInTheEnvelope(t *testing.T) {
+	cases := []struct {
+		name       string
+		prepare    func(ts *terminalTestServer)
+		request    terminalCreateRequest
+		status     int
+		code       string
+		rejectCode string
+	}{
+		{
+			name:    "absent node",
+			prepare: func(*terminalTestServer) {},
+			request: nodeCreateRequest("node-missing", "uid-missing"),
+			status:  http.StatusForbidden, code: CodeTerminalTargetUnavailable, rejectCode: ResultRejected,
+		},
+		{
+			name: "same-name replacement",
+			prepare: func(ts *terminalTestServer) {
+				ts.addNode("node-a", "uid-new", true)
+			},
+			request: nodeCreateRequest("node-a", "uid-old"),
+			status:  http.StatusForbidden, code: CodeTerminalTargetUnavailable, rejectCode: ResultRejected,
+		},
+		{
+			name: "node not ready",
+			prepare: func(ts *terminalTestServer) {
+				ts.addNode("node-a", "uid-a", false)
+			},
+			request: nodeCreateRequest("node-a", "uid-a"),
+			status:  http.StatusServiceUnavailable, code: CodeTerminalNodeUnreachable, rejectCode: ResultFailed,
+		},
+		{
+			name: "executor unavailable",
+			prepare: func(ts *terminalTestServer) {
+				ts.addNode("node-a", "uid-a", true)
+				ts.executor.available = terminalFailure(CodeTerminalExecutorUnavailable, StageConnect, "executor down")
+			},
+			request: nodeCreateRequest("node-a", "uid-a"),
+			status:  http.StatusServiceUnavailable, code: CodeTerminalExecutorUnavailable, rejectCode: ResultFailed,
+		},
+		{
+			name: "boundary missing",
+			prepare: func(ts *terminalTestServer) {
+				ts.addNode("node-a", "uid-a", true)
+				ts.server.terminal.config.Boundary = nil
+			},
+			request: nodeCreateRequest("node-a", "uid-a"),
+			status:  http.StatusServiceUnavailable, code: CodeTerminalCredentialBoundaryUnavailable, rejectCode: ResultFailed,
+		},
+		{
+			name: "target deleting",
+			prepare: func(ts *terminalTestServer) {
+				node := ts.addNode("node-a", "uid-a", true)
+				node["metadata"].(map[string]any)["deletionTimestamp"] = "2026-01-02T03:00:00Z"
+			},
+			request: nodeCreateRequest("node-a", "uid-a"),
+			status:  http.StatusConflict, code: CodeTerminalTargetEnded, rejectCode: ResultRejected,
+		},
+		{
+			name: "member cannot reach a node",
+			prepare: func(ts *terminalTestServer) {
+				ts.addNode("node-a", "uid-a", true)
+				ts.console.setSession("member", "Member", "console-member")
+			},
+			request: nodeCreateRequest("node-a", "uid-a"),
+			status:  http.StatusForbidden, code: CodeTerminalTargetUnavailable, rejectCode: ResultRejected,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			testCase.prepare(ts)
+			recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", testCase.request, nil)
+			failure := requireTerminalFailure(t, recorder, testCase.status, testCase.code)
+			if failure.Object != nil || failure.Current != nil {
+				t.Fatalf("a target refusal leaked target content: %+v", failure)
+			}
+			if len(ts.server.terminal.registry.snapshot()) != 0 {
+				t.Fatal("a refused create made a session")
+			}
+			events := ts.audit.allEvents()
+			if len(events) != 1 || events[0].Event != TerminalEventReject {
+				t.Fatalf("refusal audit = %+v, want one reject event", events)
+			}
+			if events[0].Result != testCase.rejectCode {
+				t.Fatalf("reject result = %q, want %q", events[0].Result, testCase.rejectCode)
+			}
+		})
+	}
+}
+
+// KOSD-TC-186 / KOSD-C-94: the fifth live session of one account is a 429 and
+// still visible as a rejection, while the four accepted sessions stay.
+func TestTerminalCreate__RefusesTheFifthAccountSessionWith429(t *testing.T) {
+	ts := newTerminalTestServer()
+	for index := range 5 {
+		name := "node-" + string(rune('a'+index))
+		ts.addNode(name, "uid-"+name, true)
+	}
+
+	for index := range TerminalAccountLimit {
+		name := "node-" + string(rune('a'+index))
+		ts.create(t, nodeCreateRequest(name, "uid-"+name), nil)
+	}
+	sessionIDs := make([]string, 0)
+	for _, session := range ts.server.terminal.registry.snapshot() {
+		sessionIDs = append(sessionIDs, session.id)
+	}
+	if len(sessionIDs) != TerminalAccountLimit {
+		t.Fatalf("live sessions = %d, want %d", len(sessionIDs), TerminalAccountLimit)
+	}
+
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", nodeCreateRequest("node-e", "uid-node-e"), nil)
+	requireTerminalFailure(t, recorder, http.StatusTooManyRequests, CodeTerminalSessionLimit)
+	if len(ts.server.terminal.registry.snapshot()) != TerminalAccountLimit {
+		t.Fatal("a refused limit create changed the live session count")
+	}
+	events := ts.audit.allEvents()
+	last := events[len(events)-1]
+	if last.Event != TerminalEventReject || last.Result != ResultRejected {
+		t.Fatalf("limit refusal audit = %+v", last)
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: a create with an unavailable trail is refused and
+// leaves neither a session nor an establish event.
+func TestTerminalCreate__ReportsAnUnavailableAuditTrailAndCreatesNothing(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(ts *terminalTestServer)
+	}{
+		{name: "configured trail fails", prepare: func(ts *terminalTestServer) {
+			ts.audit.availableErr = errors.New("trail down")
+		}},
+		{name: "no trail configured", prepare: func(ts *terminalTestServer) {
+			ts.server.terminal.config.Audit = nil
+		}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			ts.addNode("node-a", "uid-a", true)
+			testCase.prepare(ts)
+			recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", nodeCreateRequest("node-a", "uid-a"), nil)
+			requireTerminalFailure(t, recorder, http.StatusServiceUnavailable, CodeTerminalAuditUnavailable)
+			if len(ts.server.terminal.registry.snapshot()) != 0 {
+				t.Fatal("a create without a trail made a session")
+			}
+			if events := ts.audit.allEvents(); len(events) != 0 {
+				t.Fatalf("a create without a trail wrote events: %+v", events)
+			}
+		})
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: a session with a failed idle configuration is not
+// created and the failure names the configuration.
+func TestTerminalCreate__ReportsAnInvalidIdleSetting(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	ts.server.terminal.config.IdleTimeout = func(context.Context) (int, *Error) {
+		return 0, nil
+	}
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalFailure(t, recorder, http.StatusInternalServerError, CodeInternal)
+	if len(ts.server.terminal.registry.snapshot()) != 0 {
+		t.Fatal("an invalid idle setting made a session")
+	}
+}
+
+// KOSD-TC-183 / KOSD-TC-188: create, status, attach, input, duplicate input and
+// end observe one session through its whole lifecycle.
+func TestTerminalSessionLifecycle__RunsCreateAttachInputAndEnd(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+
+	requireTerminalOK(t, ts.status(t, sessionID), http.StatusOK)
+	if view := decodeTerminalView(t, ts.status(t, sessionID)); view.State != TerminalStateConnecting {
+		t.Fatalf("state = %q, want connecting", view.State)
+	}
+
+	// A connecting session accepts no input and delivers nothing.
+	requireTerminalFailure(t, ts.input(t, sessionID, token, 1, []byte("hello"), "", nil), http.StatusConflict, CodeConflict)
+	if sent := ts.channel.sent(); len(sent) != 0 {
+		t.Fatalf("a connecting session delivered %d batches", len(sent))
+	}
+
+	recorder := ts.attach(t, sessionID, token, nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	if view := decodeTerminalView(t, recorder); view.State != TerminalStateConnected {
+		t.Fatalf("attached state = %q, want connected", view.State)
+	}
+	if len(ts.executor.opened()) != 1 {
+		t.Fatalf("attach opened %d channels, want 1", len(ts.executor.opened()))
+	}
+
+	recorder = ts.input(t, sessionID, token, 1, []byte("id\n"), "", nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	receipt := decodeTerminalInput(t, recorder)
+	if receipt.Result != TerminalReceiptAccepted || receipt.Duplicate {
+		t.Fatalf("receipt = %+v, want accepted and not duplicate", receipt)
+	}
+	if want := base64.StdEncoding.EncodeToString([]byte("ok")); receipt.Output != want {
+		t.Fatalf("output = %q, want %q", receipt.Output, want)
+	}
+	if sent := ts.channel.sent(); len(sent) != 1 || string(sent[0].data) != "id\n" {
+		t.Fatalf("delivered batches = %+v", sent)
+	}
+
+	// The same sequence returns the first receipt without a second delivery.
+	recorder = ts.input(t, sessionID, token, 1, []byte("ignored\n"), "", nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	duplicate := decodeTerminalInput(t, recorder)
+	if !duplicate.Duplicate || duplicate.Result != TerminalReceiptAccepted {
+		t.Fatalf("duplicate receipt = %+v", duplicate)
+	}
+	if sent := ts.channel.sent(); len(sent) != 1 {
+		t.Fatalf("duplicate delivered %d batches, want 1", len(sent))
+	}
+
+	recorder = ts.end(t, sessionID)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	ended := decodeTerminalView(t, recorder)
+	if ended.State != TerminalStateClosed || ended.Reason != TerminalReasonEnded {
+		t.Fatalf("ended view = %+v", ended)
+	}
+	if ended.Usage.Account != 0 || ended.Usage.Target != 0 {
+		t.Fatalf("ended usage = %+v, want 0/0", ended.Usage)
+	}
+
+	// The token dies with the session, and a repeated end has no second effect.
+	requireTerminalFailure(t, ts.input(t, sessionID, token, 2, []byte("id\n"), "", nil), http.StatusUnauthorized, CodeTerminalUnauthenticated)
+	requireTerminalOK(t, ts.end(t, sessionID), http.StatusOK)
+
+	endEvents := 0
+	for _, event := range ts.audit.eventsFor(sessionID) {
+		if event.Event == TerminalEventEnd {
+			endEvents++
+		}
+	}
+	if endEvents != 1 {
+		t.Fatalf("end events = %d, want 1", endEvents)
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: a duplicate sequence is audited as duplicate with
+// the original receipt and never reaches the executor again.
+func TestTerminalInput__AuditsDuplicateSequenceWithoutRedelivery(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+
+	requireTerminalOK(t, ts.input(t, sessionID, token, 1, []byte("one"), "", nil), http.StatusOK)
+	requireTerminalOK(t, ts.input(t, sessionID, token, 1, []byte("two"), "", nil), http.StatusOK)
+	if sent := ts.channel.sent(); len(sent) != 1 || string(sent[0].data) != "one" {
+		t.Fatalf("delivered batches = %+v", sent)
+	}
+
+	inputEvents := 0
+	duplicates := 0
+	for _, event := range ts.audit.eventsFor(sessionID) {
+		if event.Event != TerminalEventInput {
+			continue
+		}
+		inputEvents++
+		if event.Result == TerminalReceiptDuplicate {
+			duplicates++
+			if event.Receipt != TerminalReceiptAccepted {
+				t.Fatalf("duplicate audit receipt = %q", event.Receipt)
+			}
+		}
+	}
+	if inputEvents != 2 || duplicates != 1 {
+		t.Fatalf("input events = %d, duplicate events = %d", inputEvents, duplicates)
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: a batch still in flight answers unknown without
+// delivering the batch a second time.
+func TestTerminalInput__AnswersUnknownForAnInFlightSequence(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+
+	session := ts.session(t, sessionID)
+	session.mu.Lock()
+	session.pending[7] = true
+	session.mu.Unlock()
+
+	recorder := ts.input(t, sessionID, token, 7, []byte("batch"), "", nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	answer := decodeTerminalInput(t, recorder)
+	if answer.Result != TerminalReceiptUnknown || !answer.Duplicate {
+		t.Fatalf("in-flight answer = %+v", answer)
+	}
+	if sent := ts.channel.sent(); len(sent) != 0 {
+		t.Fatalf("an in-flight duplicate delivered %d batches", len(sent))
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: one batch is bounded at 64 KiB; the boundary is
+// accepted and one byte beyond it is refused before delivery.
+func TestTerminalInput__EnforcesThe64KiBBatchBound(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+
+	atLimit := bytes.Repeat([]byte("a"), maximumTerminalInputBytes)
+	requireTerminalOK(t, ts.input(t, sessionID, token, 1, atLimit, "", nil), http.StatusOK)
+	sent := ts.channel.sent()
+	if len(sent) != 1 || len(sent[0].data) != maximumTerminalInputBytes {
+		t.Fatalf("boundary batch = %d sends with %d bytes", len(sent), len(sent[0].data))
+	}
+
+	overLimit := bytes.Repeat([]byte("b"), maximumTerminalInputBytes+1)
+	failure := requireTerminalFailure(t, ts.input(t, sessionID, token, 2, overLimit, "", nil), http.StatusBadRequest, CodeInvalidField)
+	if !strings.Contains(failure.Message, "64 KiB") {
+		t.Fatalf("oversize message = %q, want it to name the bound", failure.Message)
+	}
+	if sent := ts.channel.sent(); len(sent) != 1 {
+		t.Fatalf("an oversize batch reached the executor: %d sends", len(sent))
+	}
+}
+
+// KOSD-TC-183: malformed batches are refused with invalid_field and never
+// reach the executor.
+func TestTerminalInput__RejectsMalformedBatchesWithoutDelivery(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+
+	cases := []struct {
+		name     string
+		sequence uint64
+		data     string
+	}{
+		{name: "zero sequence", sequence: 0, data: base64.StdEncoding.EncodeToString([]byte("x"))},
+		{name: "not base64", sequence: 1, data: "%%%"},
+		{name: "empty batch", sequence: 2, data: ""},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			body := terminalInputRequest{Sequence: testCase.sequence, Data: testCase.data}
+			recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions/"+sessionID+"/input", body, map[string]string{
+				"Authorization": "Bearer " + token,
+			})
+			requireTerminalFailure(t, recorder, http.StatusBadRequest, CodeInvalidField)
+		})
+	}
+	if sent := ts.channel.sent(); len(sent) != 0 {
+		t.Fatalf("malformed batches reached the executor: %d sends", len(sent))
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: an executor failure ends the session and reports
+// applied side effects, holding the sequence's unknown receipt.
+func TestTerminalInput__EndsTheSessionWhenDeliveryFails(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+	ts.channel.sendErr = errors.New("executor lost the batch")
+
+	failure := requireTerminalFailure(t, ts.input(t, sessionID, token, 1, []byte("x"), "", nil), http.StatusServiceUnavailable, CodeTerminalExecutorUnavailable)
+	if failure.SideEffects != SideEffectsApplied || len(failure.Applied) != 1 {
+		t.Fatalf("failure side effects = %+v", failure)
+	}
+	session := ts.session(t, sessionID)
+	if state, _ := ts.sessionState(session); state != TerminalStateFailed {
+		t.Fatalf("state = %q, want failed", state)
+	}
+	session.mu.Lock()
+	receipt, found := session.receipts[1]
+	session.mu.Unlock()
+	if !found || receipt.Result != TerminalReceiptUnknown {
+		t.Fatalf("failed sequence receipt = %+v (found %v)", receipt, found)
+	}
+
+	requireTerminalOK(t, ts.status(t, sessionID), http.StatusOK)
+	if view := decodeTerminalView(t, ts.status(t, sessionID)); view.Usage.Account != 0 || view.Usage.Target != 0 {
+		t.Fatalf("failed usage = %+v, want 0/0", view.Usage)
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: a delivery whose audit record cannot be written
+// ends every live session and answers 503.
+func TestTerminalInput__EndsSessionsWhenTheAuditRecordFails(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+	ts.audit.appendErr = errors.New("trail down")
+
+	requireTerminalFailure(t, ts.input(t, sessionID, token, 1, []byte("x"), "", nil), http.StatusServiceUnavailable, CodeTerminalAuditUnavailable)
+	if sent := ts.channel.sent(); len(sent) != 1 {
+		t.Fatalf("the batch was not delivered before the audit failure: %d sends", len(sent))
+	}
+	state, _ := ts.sessionState(ts.session(t, sessionID))
+	if state != TerminalStateFailed {
+		t.Fatalf("state = %q, want failed after a failed audit record", state)
+	}
+}
+
+// KOSD-TC-188: a connected session whose channel disappeared ends as an
+// executor failure instead of silently dropping the batch.
+func TestTerminalInput__EndsASessionWithoutAChannel(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+
+	session := ts.session(t, sessionID)
+	session.mu.Lock()
+	session.channel = nil
+	session.mu.Unlock()
+
+	requireTerminalFailure(t, ts.input(t, sessionID, token, 1, []byte("x"), "", nil), http.StatusServiceUnavailable, CodeTerminalExecutorUnavailable)
+	if sent := ts.channel.sent(); len(sent) != 0 {
+		t.Fatalf("a session without a channel delivered %d batches", len(sent))
+	}
+	state, _ := ts.sessionState(session)
+	if state != TerminalStateFailed {
+		t.Fatalf("state = %q, want failed", state)
+	}
+}
+
+// KOSD-TC-186 / KOSD-C-94: an idle connected session is closed with the idle
+// reason and refuses the next batch even while its token is still valid.
+func TestTerminalInput__ClosesAnIdleSessionAndRefusesTheBatch(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.server.terminal.config.IdleTimeout = func(context.Context) (int, *Error) { return 1, nil }
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+	ts.clock.Advance(2 * time.Minute)
+
+	requireTerminalFailure(t, ts.input(t, sessionID, token, 1, []byte("x"), "", nil), http.StatusConflict, CodeConflict)
+	if sent := ts.channel.sent(); len(sent) != 0 {
+		t.Fatalf("an idle session delivered %d batches", len(sent))
+	}
+	state, reason := ts.sessionState(ts.session(t, sessionID))
+	if state != TerminalStateClosed || reason != TerminalReasonIdle {
+		t.Fatalf("idle close = %q/%q", state, reason)
+	}
+}
+
+// KOSD-TC-182 / KOSD-C-91: the token is the only credential; a foreign session,
+// account, target or origin is forbidden, and the token never falls back to a
+// cookie or another identity.
+func TestTerminalToken__RefusesForeignSessionAndBindingMismatch(t *testing.T) {
+	cases := []struct {
+		name    string
+		request func(t *testing.T, ts *terminalTestServer, sessionID, token, otherSession string) *httptest.ResponseRecorder
+		status  int
+		code    string
+	}{
+		{
+			name: "no credential",
+			request: func(t *testing.T, ts *terminalTestServer, sessionID, token, _ string) *httptest.ResponseRecorder {
+				return ts.attach(t, sessionID, "", nil)
+			},
+			status: http.StatusUnauthorized, code: CodeTerminalUnauthenticated,
+		},
+		{
+			name: "unknown token",
+			request: func(t *testing.T, ts *terminalTestServer, sessionID, _, _ string) *httptest.ResponseRecorder {
+				return ts.attach(t, sessionID, "not-a-token", nil)
+			},
+			status: http.StatusUnauthorized, code: CodeTerminalUnauthenticated,
+		},
+		{
+			name: "token on another session path",
+			request: func(t *testing.T, ts *terminalTestServer, _, token, otherSession string) *httptest.ResponseRecorder {
+				return ts.attach(t, otherSession, token, nil)
+			},
+			status: http.StatusForbidden, code: CodeTerminalForbidden,
+		},
+		{
+			name: "account query mismatch",
+			request: func(t *testing.T, ts *terminalTestServer, sessionID, token, _ string) *httptest.ResponseRecorder {
+				return ts.attach(t, sessionID, token, nil)
+			},
+			status: http.StatusForbidden, code: CodeTerminalForbidden,
+		},
+		{
+			name: "target uid query mismatch",
+			request: func(t *testing.T, ts *terminalTestServer, sessionID, token, _ string) *httptest.ResponseRecorder {
+				return ts.attach(t, sessionID, token, nil)
+			},
+			status: http.StatusForbidden, code: CodeTerminalForbidden,
+		},
+		{
+			name: "origin mismatch",
+			request: func(t *testing.T, ts *terminalTestServer, sessionID, token, _ string) *httptest.ResponseRecorder {
+				return ts.attach(t, sessionID, token, map[string]string{"Origin": "https://evil.example"})
+			},
+			status: http.StatusForbidden, code: CodeTerminalForbidden,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			ts.addNode("node-a", "uid-a", true)
+			ts.addNode("node-b", "uid-b", true)
+			sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), map[string]string{"Origin": "https://console.example"})
+			otherSession, _, _ := ts.create(t, nodeCreateRequest("node-b", "uid-b"), map[string]string{"Origin": "https://console.example"})
+
+			var recorder *httptest.ResponseRecorder
+			switch testCase.name {
+			case "account query mismatch":
+				path := "/api/v1/terminal/sessions/" + sessionID + "/attach?account=someone-else"
+				recorder = ts.request(t, http.MethodPost, path, nil, map[string]string{
+					"Authorization": "Bearer " + token, "Origin": "https://console.example",
+				})
+			case "target uid query mismatch":
+				path := "/api/v1/terminal/sessions/" + sessionID + "/attach?targetUid=uid-other"
+				recorder = ts.request(t, http.MethodPost, path, nil, map[string]string{
+					"Authorization": "Bearer " + token, "Origin": "https://console.example",
+				})
+			default:
+				recorder = testCase.request(t, ts, sessionID, token, otherSession)
+			}
+			requireTerminalFailure(t, recorder, testCase.status, testCase.code)
+		})
+	}
+
+	t.Run("lowercase bearer prefix", func(t *testing.T) {
+		ts := newTerminalTestServer()
+		ts.addNode("node-a", "uid-a", true)
+		sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+		recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions/"+sessionID+"/attach", nil, map[string]string{
+			"Authorization": "bearer " + token,
+		})
+		requireTerminalOK(t, recorder, http.StatusOK)
+	})
+}
+
+// KOSD-TC-182 / KOSD-C-91: a token dies with the console session, the
+// declaring component's uninstall, or its own five-minute lifetime, and the
+// session is closed with the matching reason.
+func TestTerminalToken__DiesWithConsoleExtensionAndExpiry(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(ts *terminalTestServer)
+		reason  string
+	}{
+		{
+			name: "console session ended",
+			prepare: func(ts *terminalTestServer) {
+				ts.console.end("console-owner")
+			},
+			reason: TerminalReasonUnauthenticated,
+		},
+		{
+			name: "component uninstalled",
+			prepare: func(ts *terminalTestServer) {
+				ts.extensions.set(terminalTestExtension, false)
+			},
+			reason: TerminalReasonUnauthenticated,
+		},
+		{
+			name: "token expired",
+			prepare: func(ts *terminalTestServer) {
+				ts.clock.Advance(TerminalTokenLifetime)
+			},
+			reason: TerminalReasonTokenExpired,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			ts.addNode("node-a", "uid-a", true)
+			sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+			testCase.prepare(ts)
+
+			requireTerminalFailure(t, ts.attach(t, sessionID, token, nil), http.StatusUnauthorized, CodeTerminalUnauthenticated)
+			state, reason := ts.sessionState(ts.session(t, sessionID))
+			if state != TerminalStateClosed || reason != testCase.reason {
+				t.Fatalf("close = %q/%q, want closed/%q", state, reason, testCase.reason)
+			}
+			if len(ts.executor.opened()) != 0 {
+				t.Fatalf("a dead token opened %d channels", len(ts.executor.opened()))
+			}
+		})
+	}
+}
+
+// KOSD-TC-182: renewing delivers a fresh token, invalidates the old one, and
+// leaves the idle clock where attach set it.
+func TestTerminalRenew__IssuesANewTokenWithoutResettingIdle(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.server.terminal.config.IdleTimeout = func(context.Context) (int, *Error) { return 1, nil }
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, original, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, original, nil), http.StatusOK)
+	ts.clock.Advance(30 * time.Second)
+
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions/"+sessionID+"/renew", nil, nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	renewed := decodeTerminalCreate(t, recorder)
+	if renewed.SessionID != sessionID {
+		t.Fatalf("renewed session = %q, want %q", renewed.SessionID, sessionID)
+	}
+	if renewed.Token == "" || renewed.Token == original {
+		t.Fatalf("renewed token = %q, want a fresh one", renewed.Token)
+	}
+	if renewed.State != TerminalStateConnected {
+		t.Fatalf("renewed state = %q, want connected", renewed.State)
+	}
+	if len(ts.audit.eventsFor(sessionID)) != 2 {
+		t.Fatalf("audit events = %+v, want establish, renew", ts.audit.eventsFor(sessionID))
+	}
+
+	requireTerminalFailure(t, ts.attach(t, sessionID, original, nil), http.StatusUnauthorized, CodeTerminalUnauthenticated)
+	requireTerminalOK(t, ts.attach(t, sessionID, renewed.Token, nil), http.StatusOK)
+
+	ts.clock.Advance(45 * time.Second)
+	requireTerminalFailure(t, ts.input(t, sessionID, renewed.Token, 1, []byte("x"), "", nil), http.StatusConflict, CodeConflict)
+	_, reason := ts.sessionState(ts.session(t, sessionID))
+	if reason != TerminalReasonIdle {
+		t.Fatalf("reason = %q, want idle; renewal must not reset the idle clock", reason)
+	}
+}
+
+// KOSD-TC-182: only the session's own account may renew, even when an Owner
+// may read the session.
+func TestTerminalRenew__RefusesAnotherAccountsSession(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, _, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	ts.console.setSession("other", "Owner", "console-other")
+
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions/"+sessionID+"/renew", nil, nil)
+	requireTerminalFailure(t, recorder, http.StatusForbidden, CodeTerminalForbidden)
+	if state, _ := ts.sessionState(ts.session(t, sessionID)); state != TerminalStateConnecting {
+		t.Fatalf("state = %q, want the session untouched", state)
+	}
+}
+
+// KOSD-TC-182: an expired token cannot renew and the session closes with the
+// token-expiry reason.
+func TestTerminalRenew__RefusesAnExpiredTokenAndClosesTheSession(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, _, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	ts.clock.Advance(TerminalTokenLifetime)
+
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions/"+sessionID+"/renew", nil, nil)
+	requireTerminalFailure(t, recorder, http.StatusUnauthorized, CodeTerminalUnauthenticated)
+	state, reason := ts.sessionState(ts.session(t, sessionID))
+	if state != TerminalStateClosed || reason != TerminalReasonTokenExpired {
+		t.Fatalf("close = %q/%q, want closed/token expired", state, reason)
+	}
+}
+
+// KOSD-TC-188: reading a session expires its token and reports the closed view
+// with the reason and the freed slot.
+func TestTerminalStatus__ExpiresATokenAndReportsItInTheView(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, _, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	ts.clock.Advance(TerminalTokenLifetime)
+
+	recorder := ts.status(t, sessionID)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	view := decodeTerminalView(t, recorder)
+	if view.State != TerminalStateClosed || view.Reason != TerminalReasonTokenExpired {
+		t.Fatalf("expired view = %+v", view)
+	}
+	if view.Usage.Account != 0 || view.Usage.Target != 0 {
+		t.Fatalf("expired usage = %+v, want 0/0", view.Usage)
+	}
+}
+
+// KOSD-TC-184 / KOSD-C-96: a member cannot read another account's session,
+// while the global Owner can read every session.
+func TestTerminalStatus__HidesAnotherAccountsSessionFromMembers(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, _, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+
+	ts.console.setSession("member", "Member", "console-member")
+	requireTerminalFailure(t, ts.status(t, sessionID), http.StatusForbidden, CodeTerminalForbidden)
+
+	ts.console.setSession("owner-two", "Owner", "console-owner-two")
+	requireTerminalOK(t, ts.status(t, sessionID), http.StatusOK)
+
+	requireTerminalFailure(t, ts.status(t, "ts-missing"), http.StatusForbidden, CodeTerminalForbidden)
+}
+
+// KOSD-TC-185 / KOSD-C-96: one audit page defaults to 50 events, an explicit
+// limit is capped at 200, and a malformed limit is invalid_field.
+func TestTerminalAudit__BoundsPagesAt50And200(t *testing.T) {
+	cases := []struct {
+		name      string
+		query     string
+		wantLimit int
+		wantAfter int64
+		invalid   bool
+	}{
+		{name: "default page", query: "", wantLimit: terminalAuditPageSize},
+		{name: "explicit limit", query: "?limit=7", wantLimit: 7},
+		{name: "limit above the cap", query: "?limit=500", wantLimit: terminalAuditMaxPage},
+		{name: "cursor resumes after the event", query: "?limit=2&cursor=5", wantLimit: 2, wantAfter: 5},
+		{name: "zero limit", query: "?limit=0", invalid: true},
+		{name: "non-numeric limit", query: "?limit=abc", invalid: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			events := make([]TerminalEvent, 0, terminalAuditMaxPage+60)
+			for index := 1; index <= terminalAuditMaxPage+60; index++ {
+				events = append(events, TerminalEvent{
+					ID: int64(index), Actor: "owner", SessionID: "ts-page",
+					Event: TerminalEventInput, Result: ResultAccepted,
+				})
+			}
+			ts.audit.seed(events...)
+
+			recorder := ts.request(t, http.MethodGet, "/api/v1/terminal/sessions/ts-page/audit"+testCase.query, nil, nil)
+			if testCase.invalid {
+				requireTerminalFailure(t, recorder, http.StatusBadRequest, CodeInvalidField)
+				return
+			}
+			requireTerminalOK(t, recorder, http.StatusOK)
+			page := decodeTerminalAudit(t, recorder)
+			if len(page.Items) != testCase.wantLimit {
+				t.Fatalf("page items = %d, want %d", len(page.Items), testCase.wantLimit)
+			}
+			if testCase.wantLimit < len(events) && page.NextCursor == "" {
+				t.Fatal("a truncated page carries no cursor")
+			}
+			reads := ts.audit.readCalls()
+			if len(reads) != 2 || reads[1].limit != testCase.wantLimit || reads[1].after != testCase.wantAfter {
+				t.Fatalf("audit reads = %+v, want a page with limit %d after %d", reads, testCase.wantLimit, testCase.wantAfter)
+			}
+		})
+	}
+}
+
+// KOSD-TC-185 / KOSD-C-96: an absent session and another account's session
+// answer alike, so a caller learns nothing about existence.
+func TestTerminalAudit__HidesAbsentAndForeignSessionsAlike(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.audit.seed(
+		TerminalEvent{ID: 1, Actor: "alice", SessionID: "ts-alice", Event: TerminalEventEstablish, Result: ResultAccepted},
+		TerminalEvent{ID: 2, Actor: "alice", SessionID: "ts-alice", Event: TerminalEventEnd, Result: ResultAccepted},
+	)
+
+	ts.console.setSession("bob", "Member", "console-bob")
+	foreign := decodeTerminalError(t, ts.request(t, http.MethodGet, "/api/v1/terminal/sessions/ts-alice/audit", nil, nil))
+	absent := decodeTerminalError(t, ts.request(t, http.MethodGet, "/api/v1/terminal/sessions/ts-nobody/audit", nil, nil))
+	if foreign.Code != CodeTerminalForbidden || absent.Code != CodeTerminalForbidden {
+		t.Fatalf("codes = %s/%s, want terminal_forbidden", foreign.Code, absent.Code)
+	}
+	if foreign.Message != absent.Message {
+		t.Fatalf("messages differ: %q vs %q, leaking existence", foreign.Message, absent.Message)
+	}
+
+	ts.console.setSession("owner", "Owner", "console-owner")
+	recorder := ts.request(t, http.MethodGet, "/api/v1/terminal/sessions/ts-alice/audit", nil, nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	if page := decodeTerminalAudit(t, recorder); len(page.Items) == 0 {
+		t.Fatal("the Owner read no audit events")
+	}
+}
+
+// KOSD-TC-185: a missing or failing trail is a 503, never an empty page.
+func TestTerminalAudit__ReportsAnUnavailableTrailAs503(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(ts *terminalTestServer)
+	}{
+		{name: "no trail configured", prepare: func(ts *terminalTestServer) {
+			ts.server.terminal.config.Audit = nil
+		}},
+		{name: "trail read fails", prepare: func(ts *terminalTestServer) {
+			ts.audit.readErr = errors.New("database down")
+		}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			testCase.prepare(ts)
+			recorder := ts.request(t, http.MethodGet, "/api/v1/terminal/sessions/ts-audit/audit", nil, nil)
+			requireTerminalFailure(t, recorder, http.StatusServiceUnavailable, CodeTerminalAuditUnavailable)
+		})
+	}
+}
+
+// KOSD-TC-184 / KOSD-C-95: the global Owner reads the node inventory with one
+// node identity per node and a stale marker from the observation time.
+func TestTerminalNodes__ListsFreshAndStaleNodesForTheOwner(t *testing.T) {
+	ts := newTerminalTestServer()
+	now := ts.clock.Now()
+	ts.source.objects = append(ts.source.objects,
+		ObservedObject{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Node",
+			"metadata": map[string]any{"name": "node-fresh", "uid": "uid-fresh"},
+		}, ObservedAt: now},
+		ObservedObject{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Node",
+			"metadata": map[string]any{"name": "node-stale", "uid": "uid-stale"},
+		}, ObservedAt: now.Add(-StaleThreshold - time.Second)},
+	)
+
+	recorder := ts.request(t, http.MethodGet, "/api/v1/terminal/nodes?extension="+terminalTestExtension, nil, nil)
+	requireTerminalOK(t, recorder, http.StatusOK)
+	var list terminalNodeList
+	if err := json.Unmarshal(recorder.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode node list: %v", err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("node items = %d, want 2", len(list.Items))
+	}
+	byName := map[string]terminalNodeTarget{}
+	for _, item := range list.Items {
+		byName[item.TargetID] = item
+		if item.TargetType != TerminalTargetTypeNode || item.Namespace != "" || item.Container != "" {
+			t.Fatalf("node item = %+v", item)
+		}
+		if len(item.ExecutionIdentities) != 1 || item.ExecutionIdentities[0] != TerminalNodeIdentity {
+			t.Fatalf("node identities = %+v", item.ExecutionIdentities)
+		}
+	}
+	fresh, found := byName["node-fresh"]
+	if !found || fresh.Stale || fresh.TargetUID != "uid-fresh" {
+		t.Fatalf("fresh node = %+v (found %v)", fresh, found)
+	}
+	stale, found := byName["node-stale"]
+	if !found || !stale.Stale || stale.TargetUID != "uid-stale" {
+		t.Fatalf("stale node = %+v (found %v)", stale, found)
+	}
+}
+
+// KOSD-TC-184 / KOSD-C-95: only the global Owner reads the inventory, and a
+// source failure is a 503 rather than an empty list.
+func TestTerminalNodes__RefusesNonOwnersInactiveComponentsAndSourceFailures(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(ts *terminalTestServer)
+		query   string
+		status  int
+		code    string
+	}{
+		{
+			name: "member",
+			prepare: func(ts *terminalTestServer) {
+				ts.console.setSession("member", "Member", "console-member")
+			},
+			query: "?extension=" + terminalTestExtension, status: http.StatusForbidden, code: CodeTerminalForbidden,
+		},
+		{
+			name: "inactive component",
+			prepare: func(ts *terminalTestServer) {
+				ts.extensions.set(terminalTestExtension, false)
+			},
+			query: "?extension=" + terminalTestExtension, status: http.StatusUnprocessableEntity, code: CodeCapabilityMissing,
+		},
+		{
+			name:    "missing extension",
+			prepare: func(*terminalTestServer) {},
+			query:   "", status: http.StatusBadRequest, code: CodeInvalidField,
+		},
+		{
+			name: "source failure",
+			prepare: func(ts *terminalTestServer) {
+				ts.source.listErr = errors.New("cluster unavailable")
+			},
+			query: "?extension=" + terminalTestExtension, status: http.StatusServiceUnavailable, code: CodeTerminalTargetSourceUnavailable,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			testCase.prepare(ts)
+			recorder := ts.request(t, http.MethodGet, "/api/v1/terminal/nodes"+testCase.query, nil, nil)
+			requireTerminalFailure(t, recorder, testCase.status, testCase.code)
+		})
+	}
+}
+
+// KOSD-TC-182 / KOSD-C-93: an attach whose executor cannot open the channel
+// reports the mapped failure and leaves the session failed.
+func TestTerminalAttach__MapsExecutorFailuresToTheEnvelope(t *testing.T) {
+	cases := []struct {
+		name    string
+		openErr error
+		status  int
+		code    string
+	}{
+		{name: "node unreachable", openErr: ErrTerminalNodeUnreachable, status: http.StatusServiceUnavailable, code: CodeTerminalNodeUnreachable},
+		{name: "target ended", openErr: ErrTerminalTargetEnded, status: http.StatusConflict, code: CodeTerminalTargetEnded},
+		{name: "credential boundary", openErr: ErrTerminalCredentialBoundary, status: http.StatusServiceUnavailable, code: CodeTerminalCredentialBoundaryUnavailable},
+		{name: "other executor failure", openErr: errors.New("executor crashed"), status: http.StatusServiceUnavailable, code: CodeTerminalExecutorUnavailable},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			ts.addNode("node-a", "uid-a", true)
+			sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+			ts.executor.openErr = testCase.openErr
+
+			requireTerminalFailure(t, ts.attach(t, sessionID, token, nil), testCase.status, testCase.code)
+			if state, _ := ts.sessionState(ts.session(t, sessionID)); state != TerminalStateFailed {
+				t.Fatalf("state = %q, want failed", state)
+			}
+		})
+	}
+}
+
+// KOSD-TC-186 / KOSD-C-94: the registry holds four slots per account and per
+// target, releases them on close, and lets a repeated live create reuse one.
+func TestTerminalRegistry__EnforcesAccountAndTargetLimits(t *testing.T) {
+	registry := newTerminalRegistry()
+	newSession := func(id, account, targetUID string) *terminalSession {
+		return &terminalSession{
+			id: id, account: account, extension: terminalTestExtension,
+			target: TerminalTarget{Type: TerminalTargetTypeNode, ID: targetUID, UID: targetUID},
+			state:  TerminalStateConnecting,
+		}
+	}
+
+	for index := range TerminalAccountLimit {
+		stored, failure := registry.insert(newSession("account-"+string(rune('a'+index)), "one-account", "target-"+string(rune('a'+index))))
+		if failure != nil || stored == nil {
+			t.Fatalf("insert %d = %v, %v", index, stored, failure)
+		}
+	}
+	if _, failure := registry.insert(newSession("account-over", "one-account", "target-other")); failure == nil || failure.Code != CodeTerminalSessionLimit {
+		t.Fatalf("fifth account session = %v, want a session-limit failure", failure)
+	}
+
+	otherRegistry := newTerminalRegistry()
+	for index := range TerminalTargetLimit {
+		stored, failure := otherRegistry.insert(newSession("target-"+string(rune('a'+index)), "account-"+string(rune('a'+index)), "shared-uid"))
+		if failure != nil || stored == nil {
+			t.Fatalf("target insert %d = %v, %v", index, stored, failure)
+		}
+	}
+	if _, failure := otherRegistry.insert(newSession("target-over", "account-over", "shared-uid")); failure == nil || failure.Code != CodeTerminalSessionLimit {
+		t.Fatalf("fifth target session = %v, want a session-limit failure", failure)
+	}
+
+	// A repeated create for the same account, component, target and container
+	// reuses the live session and takes no second slot.
+	repeated := newSession("account-repeat", "one-account", "target-b")
+	stored, failure := registry.insert(repeated)
+	if failure != nil {
+		t.Fatalf("repeated insert: %v", failure)
+	}
+	if stored == nil || stored.account != "one-account" {
+		t.Fatalf("repeated insert stored = %+v", stored)
+	}
+
+	// Closing frees the slot, so a later session may take it.
+	session, ok := registry.get("account-a")
+	if !ok {
+		t.Fatal("the first account session is missing")
+	}
+	session.mu.Lock()
+	session.state = TerminalStateClosed
+	session.mu.Unlock()
+	registry.release(session)
+	if usage, _ := registry.counts("one-account", "target-a"); usage != TerminalAccountLimit-1 {
+		t.Fatalf("account usage after release = %d", usage)
+	}
+	if _, failure := registry.insert(newSession("account-replacement", "one-account", "target-new")); failure != nil {
+		t.Fatalf("insert after release: %v", failure)
+	}
+}
+
+// KOSD-TC-186 / KOSD-C-94: the sweep closes sessions whose component stopped,
+// whose token ran out, or whose idle bound elapsed.
+func TestTerminalSweep__ClosesInactiveExpiredAndIdleSessions(t *testing.T) {
+	clock := newTerminalTestClock()
+	extensions := newFakeTerminalExtensions(terminalTestExtension)
+	audit := &fakeTerminalAudit{}
+	service := newTerminalService(TerminalConfig{
+		Console:    newFakeTerminalConsole("owner", "Owner", "console-owner"),
+		Audit:      audit,
+		Extensions: extensions,
+	}, clock.Now, slog.New(slog.DiscardHandler))
+	now := clock.Now()
+
+	sessions := []*terminalSession{
+		{
+			id: "sweep-inactive", account: "a1", extension: "uninstalled",
+			target: TerminalTarget{Type: TerminalTargetTypeNode, ID: "n1", UID: "u1"},
+			state:  TerminalStateConnecting, tokenExpires: now.Add(time.Hour),
+			receipts: map[uint64]TerminalReceipt{}, pending: map[uint64]bool{},
+		},
+		{
+			id: "sweep-expired", account: "a2", extension: terminalTestExtension,
+			target: TerminalTarget{Type: TerminalTargetTypeNode, ID: "n2", UID: "u2"},
+			state:  TerminalStateConnecting, tokenExpires: now.Add(-time.Second),
+			receipts: map[uint64]TerminalReceipt{}, pending: map[uint64]bool{},
+		},
+		{
+			id: "sweep-idle", account: "a3", extension: terminalTestExtension,
+			target: TerminalTarget{Type: TerminalTargetTypeNode, ID: "n3", UID: "u3"},
+			state:  TerminalStateConnected, idleMinutes: 1, lastActive: now.Add(-2 * time.Minute),
+			tokenExpires: now.Add(time.Hour),
+			receipts:     map[uint64]TerminalReceipt{}, pending: map[uint64]bool{},
+		},
+		{
+			id: "sweep-live", account: "a4", extension: terminalTestExtension,
+			target: TerminalTarget{Type: TerminalTargetTypeNode, ID: "n4", UID: "u4"},
+			state:  TerminalStateConnecting, idleMinutes: 10, lastActive: now,
+			tokenExpires: now.Add(time.Hour),
+			receipts:     map[uint64]TerminalReceipt{}, pending: map[uint64]bool{},
+		},
+	}
+	for _, session := range sessions {
+		if _, failure := service.registry.insert(session); failure != nil {
+			t.Fatalf("insert %s: %v", session.id, failure)
+		}
+	}
+
+	if closed := service.sweep(context.Background()); closed != 3 {
+		t.Fatalf("sweep closed %d sessions, want 3", closed)
+	}
+	if state, reason := sessions[0].state, sessions[0].reason; state != TerminalStateClosed || reason != TerminalReasonUnauthenticated {
+		t.Fatalf("inactive close = %q/%q", state, reason)
+	}
+	if state, reason := sessions[1].state, sessions[1].reason; state != TerminalStateClosed || reason != TerminalReasonTokenExpired {
+		t.Fatalf("expired close = %q/%q", state, reason)
+	}
+	if state, reason := sessions[2].state, sessions[2].reason; state != TerminalStateClosed || reason != TerminalReasonIdle {
+		t.Fatalf("idle close = %q/%q", state, reason)
+	}
+	if state, _ := sessions[3].state, sessions[3].reason; state != TerminalStateConnecting {
+		t.Fatalf("live session state = %q, want connecting", state)
+	}
+	if usage, _ := service.registry.counts("a4", "u4"); usage != 1 {
+		t.Fatalf("live session usage = %d, want 1", usage)
+	}
+}
+
+// KOSD-TC-188: shutdown ends every live session, closes its channel and frees
+// the slot; Run takes the same path when its context ends.
+func TestTerminalShutdown__EndsEveryLiveSessionAndClosesChannels(t *testing.T) {
+	clock := newTerminalTestClock()
+	service := newTerminalService(TerminalConfig{
+		Console: newFakeTerminalConsole("owner", "Owner", "console-owner"),
+		Audit:   &fakeTerminalAudit{},
+	}, clock.Now, slog.New(slog.DiscardHandler))
+	channel := &fakeTerminalChannel{closeReceipt: TerminalReceipt{Result: TerminalReceiptAccepted}}
+	session := &terminalSession{
+		id: "shutdown", account: "owner", extension: terminalTestExtension,
+		target: TerminalTarget{Type: TerminalTargetTypeNode, ID: "node-a", UID: "uid-a"},
+		state:  TerminalStateConnected, channel: channel,
+		receipts: map[uint64]TerminalReceipt{}, pending: map[uint64]bool{},
+	}
+	if _, failure := service.registry.insert(session); failure != nil {
+		t.Fatalf("insert: %v", failure)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	service.Run(ctx)
+
+	if state, reason := session.state, session.reason; state != TerminalStateClosed || reason != TerminalReasonEnded {
+		t.Fatalf("shutdown close = %q/%q", state, reason)
+	}
+	channel.mu.Lock()
+	closes := channel.closes
+	channel.mu.Unlock()
+	if closes != 1 {
+		t.Fatalf("channel closes = %d, want 1", closes)
+	}
+	if usage, _ := service.registry.counts("owner", "uid-a"); usage != 0 {
+		t.Fatalf("shutdown left usage = %d", usage)
+	}
+}
+
+// KOSD-TC-186 / KOSD-C-94: the idle setting accepts only an empty value or an
+// integer from 1 through 60.
+func TestTerminalIdleSetting__AcceptsOnlyIntegersFrom1To60(t *testing.T) {
+	cases := []struct {
+		value string
+		want  int
+		ok    bool
+	}{
+		{value: "", want: TerminalDefaultIdleMinutes, ok: true},
+		{value: "1", want: 1, ok: true},
+		{value: "10", want: 10, ok: true},
+		{value: "60", want: 60, ok: true},
+		{value: "0", ok: false},
+		{value: "61", ok: false},
+		{value: "999", ok: false},
+		{value: "-1", ok: false},
+		{value: "1.5", ok: false},
+		{value: "ten", ok: false},
+	}
+	for _, testCase := range cases {
+		minutes, ok := TerminalIdleMinutes(testCase.value)
+		if ok != testCase.ok || minutes != testCase.want {
+			t.Fatalf("TerminalIdleMinutes(%q) = %d, %v; want %d, %v", testCase.value, minutes, ok, testCase.want, testCase.ok)
+		}
+	}
+}
+
+// KOSD-TC-186 / KOSD-C-94: only the global Owner may write the idle setting,
+// and only as an integer inside the accepted range.
+func TestValidateTerminalSetting__GatesTheIdleSettingOnTheOwner(t *testing.T) {
+	if failure := ValidateTerminalSetting("other.setting", "Member", "not-a-number"); failure != nil {
+		t.Fatalf("a foreign setting was gated: %v", failure)
+	}
+	if failure := ValidateTerminalSetting(TerminalIdleSettingID, "Member", "5"); failure == nil ||
+		failure.Code != CodePermissionDenied || !failure.RequiresUserAction {
+		t.Fatalf("member write = %v, want a permission_denied failure", failure)
+	}
+	for _, value := range []string{"0", "61", "abc"} {
+		if failure := ValidateTerminalSetting(TerminalIdleSettingID, "Owner", value); failure == nil || failure.Code != CodeInvalidField {
+			t.Fatalf("owner value %q = %v, want invalid_field", value, failure)
+		}
+	}
+	if failure := ValidateTerminalSetting(TerminalIdleSettingID, "Owner", "12"); failure != nil {
+		t.Fatalf("owner value 12 = %v", failure)
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: when the establish record itself cannot be written,
+// the just-created session is ended and the create answers 503.
+func TestTerminalCreate__FailsWhenTheEstablishRecordCannotBeWritten(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	ts.audit.appendErr = errors.New("trail down")
+
+	recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions", nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalFailure(t, recorder, http.StatusServiceUnavailable, CodeTerminalAuditUnavailable)
+	sessions := ts.server.terminal.registry.snapshot()
+	if len(sessions) != 1 {
+		t.Fatalf("sessions = %d, want the unestablished session to remain closed", len(sessions))
+	}
+	if state, _ := ts.sessionState(sessions[0]); state != TerminalStateFailed {
+		t.Fatalf("failed create state = %q, want failed", state)
+	}
+}
+
+// KOSD-TC-182: renewing re-checks the component, the current authorization and
+// the trail before it issues a token.
+func TestTerminalRenew__RechecksTheComponentAndAuthorization(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(ts *terminalTestServer)
+		status  int
+		code    string
+		state   string
+	}{
+		{
+			name: "component uninstalled",
+			prepare: func(ts *terminalTestServer) {
+				ts.extensions.set(terminalTestExtension, false)
+			},
+			status: http.StatusUnauthorized, code: CodeTerminalUnauthenticated, state: TerminalStateClosed,
+		},
+		{
+			name: "authorization revoked",
+			prepare: func(ts *terminalTestServer) {
+				ts.source.objects = nil
+			},
+			status: http.StatusForbidden, code: CodeTerminalTargetUnavailable, state: TerminalStateFailed,
+		},
+		{
+			name: "trail write fails",
+			prepare: func(ts *terminalTestServer) {
+				ts.audit.appendErr = errors.New("trail down")
+			},
+			status: http.StatusServiceUnavailable, code: CodeTerminalAuditUnavailable, state: TerminalStateFailed,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			ts.addNode("node-a", "uid-a", true)
+			sessionID, _, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+			testCase.prepare(ts)
+
+			recorder := ts.request(t, http.MethodPost, "/api/v1/terminal/sessions/"+sessionID+"/renew", nil, nil)
+			requireTerminalFailure(t, recorder, testCase.status, testCase.code)
+			if state, _ := ts.sessionState(ts.session(t, sessionID)); state != testCase.state {
+				t.Fatalf("state = %q, want %q", state, testCase.state)
+			}
+		})
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: ending a session whose end record cannot be written
+// answers 503; the session is already closed and its channel released.
+func TestTerminalEnd__ReportsAnUnwrittenAuditRecord(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+	ts.audit.appendErr = errors.New("trail down")
+
+	requireTerminalFailure(t, ts.end(t, sessionID), http.StatusServiceUnavailable, CodeTerminalAuditUnavailable)
+	state, reason := ts.sessionState(ts.session(t, sessionID))
+	if state != TerminalStateClosed || reason != TerminalReasonEnded {
+		t.Fatalf("close = %q/%q, want closed/ended", state, reason)
+	}
+	ts.channel.mu.Lock()
+	closes := ts.channel.closes
+	ts.channel.mu.Unlock()
+	if closes != 1 {
+		t.Fatalf("channel closes = %d, want 1", closes)
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: an executor that cannot confirm the channel's end
+// leaves the end record's receipt unknown.
+func TestTerminalEnd__RecordsAnUnknownChannelReceipt(t *testing.T) {
+	ts := newTerminalTestServer()
+	ts.addNode("node-a", "uid-a", true)
+	sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+	requireTerminalOK(t, ts.attach(t, sessionID, token, nil), http.StatusOK)
+	ts.channel.closeReceipt = TerminalReceipt{Result: TerminalReceiptUnknown}
+
+	requireTerminalOK(t, ts.end(t, sessionID), http.StatusOK)
+	var endEvent *TerminalEvent
+	for _, event := range ts.audit.eventsFor(sessionID) {
+		if event.Event == TerminalEventEnd {
+			recorded := event
+			endEvent = &recorded
+		}
+	}
+	if endEvent == nil {
+		t.Fatal("ending wrote no end event")
+	}
+	if endEvent.Result != TerminalReceiptUnknown || endEvent.Receipt != TerminalReceiptUnknown {
+		t.Fatalf("end event = %+v, want an unknown receipt", endEvent)
+	}
+}
+
+// KOSD-TC-184 / KOSD-C-91: a request without a console seam, or a token whose
+// rebuilt console account changed, is unauthenticated.
+func TestTerminalConsoleForSession__RefusesAMissingOrChangedAccount(t *testing.T) {
+	cases := []struct {
+		name    string
+		prepare func(ts *terminalTestServer)
+	}{
+		{name: "no console seam", prepare: func(ts *terminalTestServer) {
+			ts.server.terminal.config.Console = nil
+		}},
+		{name: "console account changed", prepare: func(ts *terminalTestServer) {
+			ts.console.mu.Lock()
+			ts.console.alive = map[string]TerminalSession{
+				"console-owner": {Username: "intruder", ConsoleHash: "console-owner"},
+			}
+			ts.console.mu.Unlock()
+		}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			ts := newTerminalTestServer()
+			ts.addNode("node-a", "uid-a", true)
+			sessionID, token, _ := ts.create(t, nodeCreateRequest("node-a", "uid-a"), nil)
+			testCase.prepare(ts)
+
+			recorder := ts.attach(t, sessionID, token, nil)
+			if testCase.name == "no console seam" {
+				// The console seam is also the create gate; a token for an
+				// already-created session reaches the token-path check.
+				requireTerminalFailure(t, recorder, http.StatusUnauthorized, CodeTerminalUnauthenticated)
+				return
+			}
+			requireTerminalFailure(t, recorder, http.StatusUnauthorized, CodeTerminalUnauthenticated)
+		})
+	}
+}
+
+// KOSD-TC-182 / KOSD-C-95: an origin longer than 512 bytes is truncated before
+// it binds a session, so the stored binding is bounded.
+func TestTerminalOriginOf__TruncatesAnOversizedOrigin(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/", nil)
+	request.Header.Set("Origin", strings.Repeat("x", 600))
+	if got := terminalOriginOf(request); len(got) != 512 || got != strings.Repeat("x", 512) {
+		t.Fatalf("origin length = %d, want the 512-byte prefix", len(got))
+	}
+}
+
+// KOSD-TC-188 / KOSD-C-93 / KOSD-C-95: the target renders one reference and
+// one execution identity per kind.
+func TestTerminalTarget__RendersNodeAndPodReferences(t *testing.T) {
+	node := TerminalTarget{Type: TerminalTargetTypeNode, ID: "node-a", UID: "uid-a"}
+	if ref := node.Ref(); ref.Kind != "Node" || ref.Name != "node-a" || ref.Namespace != "" {
+		t.Fatalf("node ref = %+v", ref)
+	}
+	if identity := node.Identity(); identity != TerminalNodeIdentity {
+		t.Fatalf("node identity = %q", identity)
+	}
+	pod := TerminalTarget{Type: TerminalTargetTypePod, ID: "web", UID: "uid-p", Namespace: "shop", Container: "shell"}
+	if ref := pod.Ref(); ref.Kind != "Pod" || ref.Name != "web/shell" || ref.Namespace != "shop" {
+		t.Fatalf("pod ref = %+v", ref)
+	}
+	if identity := pod.Identity(); identity != "container:shop/web/shell" {
+		t.Fatalf("pod identity = %q", identity)
+	}
+}
+
+// KOSD-TC-183 / KOSD-C-92: recording without a configured trail fails instead
+// of silently dropping the event.
+func TestTerminalServiceAppend__RequiresATrail(t *testing.T) {
+	service := newTerminalService(TerminalConfig{}, time.Now, slog.New(slog.DiscardHandler))
+	if err := service.append(context.Background(), TerminalEvent{}); err == nil {
+		t.Fatal("append without a trail returned no error")
+	}
+}

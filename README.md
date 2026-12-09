@@ -54,82 +54,7 @@ KOS 是运行在 Kubernetes 上的 homelab 操作系统。「kosd」有两种用
 | `pkg/install/` | C-15/C-54/C-58：控制面工作负载、对象定义与权限的渲染与应用；安装窗口的写入者归属判定与审计读取、注入失败与回滚。安装、卸载、救援与自身升级流程由 `tsic404/kosadm` 交付（ADM-C-54、ADM-C-55） |
 | `pkg/maintenance/` | C-65 节点维护四步：预检（受影响的 node-local 应用与卷、预计停机时长、不可判定项）、摘除、停止与驱逐、恢复；摘除按集群维护窗口策略判窗（SETTINGS-C-72），窗口外拒绝并给出下次开窗时点；不可调度字段由 API 进程按 C-04 写入，审计记 `maintain`/`restore` 一对，驱逐只走运行内核的驱逐接口 |
 | `pkg/upgrade/` | C-55 平台升级：预检（受影响应用、停机时长、健康异常应用数、不可判定项）、摘除与驱逐的编排、以节点报告的目标版本为界恢复；无强制驱逐路径 |
-| `tests/acceptance/KOSD-TC-27/` | 读投影带观测时间，超阈值标记陈旧 |
-| `tests/acceptance/KOSD-TC-28/` | 同一写请求重复提交只产生一个对象 |
-| `tests/acceptance/KOSD-TC-29/` | 四类失败的错误包络，断线后操作仍到终态 |
-| `tests/acceptance/KOSD-TC-35/` | 计划请求无副作用，计划与执行一致 |
-| `tests/acceptance/KOSD-TC-104/` | 同一对象双版本读取的字段一致性 |
-| `tests/acceptance/KOSD-TC-105/` | 转换策略为无转换、集群无准入 webhook |
-| `tests/acceptance/KOSD-TC-25/` | `Reconciled` 的 True、False、Unknown 三值 |
-| `tests/acceptance/KOSD-TC-26/` | 重复调和无增量、超限单轮可被指标观察到 |
-| `tests/acceptance/KOSD-TC-17/` | 接管、释放与放弃 |
-| `tests/acceptance/KOSD-TC-11/` | 发现只读、接管显式与多来源并列 |
-| `tests/acceptance/KOSD-TC-18/` | 父对象调和器不写子对象 spec |
-| `tests/acceptance/KOSD-TC-19/` | 归属标记的载体 |
-| `tests/acceptance/KOSD-TC-24/` | 并发写入与角色写权限 |
-| `tests/acceptance/KOSD-TC-23/` | 定义安装到 Ready、十类对象可被发现 |
-| `tests/acceptance/KOSD-TC-45/` | 同一配置的翻译结果一致、等价配置等价 |
-| `tests/acceptance/KOSD-TC-46/` | 私有配置里的卷与入口字段被拒 |
-| `tests/acceptance/KOSD-TC-47/` | 未知注解不改变阶段、健康与下游 |
-| `tests/acceptance/KOSD-TC-54/` | 缺失能力与缺失命名空间停在 Pending，齐备后 Installing 再到 Ready |
-| `tests/acceptance/KOSD-TC-55/` | 五次重试预算、退避上限与用户重试 |
-| `tests/acceptance/KOSD-TC-56/` | 卸载阻塞可见、orphan 门槛与应用弃置清单 |
-| `tests/acceptance/UPDATER-TC-50/` | 预检通过后应用新清单，回到 Ready 并记录升级完成 |
-| `tests/acceptance/UPDATER-TC-51/` | 升级钩子非零退出时重新应用上一份清单并记录回滚 |
-| `tests/acceptance/UPDATER-TC-52/` | 声明数据格式变更的升级被拒绝，阶段与下游不变且无绕过路径 |
-| `tests/acceptance/UPDATER-TC-53/` | 外部改动强制暂停调和，错误摘要无效，三者一致后恢复 |
-| `tests/acceptance/KOSD-TC-116/` | 修正、回写、仅报告三种漂移策略与无法表达的差异 |
-| `tests/acceptance/KOSD-TC-123/` | 停止保留卷、入口与数据，启动恢复副本数，入口条件给出已暂停 |
-| `tests/acceptance/KOSD-TC-124/` | 重启重建一次、扩缩容收敛、并发停止串行或 409、四类操作审计可分 |
-| `tests/acceptance/KOSD-TC-125/` | 包默认值物化、未声明标为未限制并给出 LimitRange、覆盖只写提交字段 |
-| `tests/acceptance/KOSD-TC-126/` | 上限小于请求被拒并指出字段，工作负载与投影保持原值 |
-| `tests/acceptance/KOSD-TC-127/` | 停止期间写副本数被接受，启动按最后写入值收敛 |
-| `tests/acceptance/KOSD-TC-72/` | 自身数据库的每日导出与离线恢复 |
-| `tests/acceptance/BACKUP-TC-69/` | 应用一致性备份恢复到新实例，四项基线与源应用不变 |
-| `tests/acceptance/BACKUP-TC-70/` | 同失败域目标被预检拒绝，不产生成功记录 |
-| `tests/acceptance/BACKUP-TC-71/` | 被篡改的演练数据使演练与备份都失败并列出差异 |
-| `tests/acceptance/KOSD-TC-117/` | 登录失败同一结果、按登录名锁定与退出 |
-| `tests/acceptance/KOSD-TC-118/` | 角色变更、改口令、停用与删除前置转移 |
-| `tests/acceptance/KOSD-TC-30/` | 可见性谓词：所有者、列名与未列名成员、访客 |
-| `tests/acceptance/KOSD-TC-31/` | 角色写权限、所有者写定、跨所有者卷引用与策略选择器 |
-| `tests/acceptance/KOSD-TC-32/` | 角色与可见性不改变入口可达性 |
-| `tests/acceptance/KOSD-TC-33/` | 所有者转移：仅全局 Owner，原所有者失去管理权 |
-| `tests/acceptance/KOSD-TC-34/` | 扩展页面写操作按角色与声明授权 |
-| `tests/acceptance/KOSD-TC-36/` | 每类写操作一条审计记录，扩展同流，不可改删 |
-| `tests/acceptance/KOSD-TC-37/` | 敏感值不出投影、日志与自身数据库 |
-| `tests/acceptance/KOSD-TC-119/` | 日志按应用隔离、超限截断标位、不可见应用读不到 |
-| `tests/acceptance/KOSD-TC-120/` | 集群不可达与凭据失效给出原因；事件窗口倒序、更早不可读 |
-| `tests/acceptance/KOSD-TC-1/` | 安装与卸载产品不改变内核 kind 集合；对象类只在其 API 组 |
-| `tests/acceptance/KOSD-TC-2/` | 能力基线不变；扩展能力只在安装期间可读 |
-| `tests/acceptance/KOSD-TC-3/` | 第一方与第三方同类贡献装载、权限判定与卸载一致 |
-| `tests/acceptance/KOSD-TC-4/` | 十类声明逐项可见，组件状态就绪 |
-| `tests/acceptance/KOSD-TC-5/` | 未声明与未安装的贡献不可见，越界写入被拒绝 |
-| `tests/acceptance/KOSD-TC-6/` | 依赖缺失时无贡献生效；一个控制器失败只影响它管理的对象 |
-| `tests/acceptance/KOSD-TC-7/` | 设置项给出当前值、来源与修改入口，写入后当前值变化 |
-| `tests/acceptance/KOSD-TC-8/` | 停用后设置项消失且接口被拒，重新启用后值保留 |
-| `tests/acceptance/DASH-TC-14/` | 偏好按账号与扩展分域、跨浏览器一致、不进对象投影 |
-| `tests/acceptance/DASH-TC-15/` | 偏好的保留语义：声明保留的仍在，默认删除的为空 |
-| `tests/acceptance/KOSD-TC-106/` | 第三方产品以扩展包加入，对象类只在扩展组，页面带声明来源 |
-| `tests/acceptance/KOSD-TC-107/` | 扩展对象引用内核卷时删除受阻并列出引用者 |
-| `tests/acceptance/KOSD-TC-108/` | 扩展能力缺失停在 Pending，安装后继续，自报不构成验证 |
-| `tests/acceptance/KOSD-TC-109/` | 扩展控制器越界写入内核对象与 PVC 被拒，声明范围仍可写 |
-| `tests/acceptance/KOSD-TC-110/` | 停用撤除贡献并停控制器，对象保留，启用后恢复 |
-| `tests/acceptance/KOSD-TC-111/` | 卸载按声明保留或删除数据，保留项进遗留清单；组件、引用、应用与 Provider 依赖逐个阻塞；坏声明只阻塞自身卸载 |
-| `tests/acceptance/KOSD-TC-112/` | 目标框架版本不兼容时安装被拒绝并列出不兼容项 |
-| `tests/acceptance/KOSD-TC-113/` | 升级预检列出框架依赖者，仍有依赖时阻塞 |
-| `tests/acceptance/KOSD-TC-114/` | 文件产品与第三方同构包按声明装载、贡献逐项生效，逐项卸载后其余产品与内核集合不变 |
-| `tests/acceptance/KOSD-TC-156/` | 文件产品以扩展包装载：窗口应用与偏好域随组件出现与消失，偏好按账号隔离且在卸载时按声明清掉；内核不提供文件路径，卷的授权判定不因产品改变 |
-| `tests/acceptance/KOSD-TC-115/` | 第一方与第三方用同类贡献实现同一需求时行为一致；内核对象类与页面外壳不因产品改变，移除第一方后需求仍由第三方提供 |
-| `tests/acceptance/KOSD-TC-142/` | 资产字节与请求摘要不符时安装与升级都被拒绝并列出两个摘要，已安装版本、入口与投影不变 |
-| `tests/acceptance/KOSD-TC-170/` | 观察集内的内核对象每次变化触发一次针对该对象的调和，未声明观察的类不触发；控制器写内核对象被拒绝并点名主体与对象，自有对象写入成功 |
-| `tests/acceptance/KOSD-TC-171/` | 同一控制器对同一对象无并发轮次、期间变化合并为一轮并读到最新状态；两个控制器互不阻塞，停用其一后另一个继续 |
-| `tests/acceptance/KOSD-TC-172/` | 就绪与重新就绪各自对被管理对象逐一调和；停用期间的变化不补投；被引用对象删除保持阻塞，消失的对象仍触发一轮并读到不存在 |
-| `tests/acceptance/KOSD-TC-173/` | 观察其他扩展的对象类使声明无效且组件不就绪并列出该类；该控制器不运行，服务该类的控制器照常调和 |
-| `tests/acceptance/KOSD-TC-174/` | 进行中的轮次正常结束，停用丢弃等待与补跑轮次；重新启用只对被管理对象各调和一轮，直到新变化到达才再触发观察对象 |
-| `tests/acceptance/KOSD-TC-121/` | 维护预检列出 node-local 应用与停机时长，停止先于驱逐，可迁移应用迁出，恢复后回到 Ready 且应用 spec 不变 |
-| `tests/acceptance/KOSD-TC-122/` | 绕过控制面的 cordon 显示为计划外维护并列出受影响应用，人工撤销后归属消失，只驱逐不标记不产生归属，非 Owner 只读 |
-| `tests/acceptance/KOSD-TC-176/` | 未摘除的节点拒绝驱逐并指出节点，字段、Pod 与审计不变；摘除后同一请求被接受并留下一条驱逐记录 |
-| `tests/acceptance/KOSD-TC-177/` | 扩展控制器写不可调度字段（置位与清除）被拒绝并点名主体与对象；Member 经维护入口的发起、驱逐与恢复均被拒绝；字段与 Pod 不变、无维护或驱逐记录；Owner 经流程的摘除仍被接受并记录 |
+| `tests/integration/` | 集成套件：在真实 kube-apiserver 与 etcd 上验证跨组件性质（执行传输、内核进程、审计日志、部署进程与身份隔离）。逐用例的迁移去向与保留理由见 `TESTING.md` |
 
 ## 对象模型
 
@@ -516,15 +441,32 @@ C-54 的三种形态共用一条流程（`pkg/install`）：预检、命名空�
 ## 构建与测试
 
 ```bash
-make generate   # 重新生成 deepcopy 与 CRD，并保持与 Go 类型一致
-make verify     # 生成物无漂移 + gofmt + go vet
-make lint       # 只做 gofmt 与 go vet
-make test       # 单元测试 + 验收测试（自动下载 envtest 二进制）
-make acceptance # 只跑 tests/acceptance，输出用例名
+make generate    # 重新生成 deepcopy 与 CRD，并保持与 Go 类型一致
+make verify      # 生成物无漂移 + gofmt + go vet
+make lint        # 只做 gofmt 与 go vet
+make test        # 单元测试：api/、pkg/ 与 cmd/，不需要集群
+make cover       # 单元测试 + 语句覆盖率门禁（≥80%，低于阈值失败）
+make integration # 集成套件：envtest 真实 kube-apiserver 与 etcd，含内建二进制的进程用例
 ```
 
-验收测试使用 envtest 启动真实 kube-apiserver 与 etcd，安装 `config/crd` 后读写对象；
-环境变量 `KUBEBUILDER_ASSETS` 指向 envtest 二进制目录，`make test` 会下载并设置。
+单元测试住在被测包内（`package <pkg>` 或 `package <pkg>_test`），用 fake 客户端与内存替身
+隔离集群、网络、设备与进程，断言结果或副作用，不依赖脚本退出码。`cmd/` 两个随镜像发布的入口
+也计入单测：参数解析、必填校验与调用者令牌核实在单测里跑。集成套件在 `tests/` 下，用 envtest
+启动真实 kube-apiserver 与 etcd，安装 `config/crd` 后读写对象，并运行 `tests/integration/command-process/`
+两个构建后进程用例；环境变量 `KUBEBUILDER_ASSETS` 指向 envtest 二进制目录，`make integration`
+会下载并设置。
+
+### 覆盖率口径
+
+- 指标：Go 原生 `-coverprofile` 的**语句覆盖率**。`go test` 以语句块为计数单位，不是逐物理行计数；
+  本仓按该工具口径执行 ≥80% 的工单目标，差异在此注明。
+- 范围：`./api/... ./pkg/... ./cmd/...` 下全部非测试生产语句，包括一次都没命中的文件与两个命令入口；
+  零命中计入分母，不按包或文件豁免。
+- 比较：`make cover` 直接由 `cover.out` 求和分子/分母，按精确比例与 80% 比较，取整前判定；输出形如
+  `unit coverage: <covered>/<total> statements = xx.xx% (threshold 80%)`。
+- 排除项（逐项）：`api/*/zz_generated.deepcopy.go` 是 controller-gen 生成的深拷贝，不作为手写
+  产品源码计入；`tests/` 是集成套件与进程用例自身。命令进程用例只在集成目标执行，其命中不计入
+  单测。基线与迁移后使用同一命令、同一范围。
 
 ## 控制面制品
 
