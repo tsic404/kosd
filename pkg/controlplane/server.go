@@ -17,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/dynamic"
 
+	notification "github.com/tsic404/kos-notification/pkg/notification"
+
 	"github.com/tsic404/kosd/pkg/budget"
 	"github.com/tsic404/kosd/pkg/degrade"
 	"github.com/tsic404/kosd/pkg/endpoint"
@@ -198,6 +200,10 @@ type Config struct {
 	// Logs reads the log lines of one pod container (C-64); nil leaves the log
 	// route unserved.
 	Logs LogSource
+	// ChannelCredentials holds the credentials a notification channel
+	// configuration carries (KOSD-C-14). A nil store refuses a channel write
+	// that carries one instead of storing it in the object (NOTIFY-C-5).
+	ChannelCredentials notification.CredentialStore
 	// Maintenance drives the node maintenance steps of C-65; nil leaves the
 	// maintenance routes unserved.
 	Maintenance NodeMaintenance
@@ -236,36 +242,37 @@ type Config struct {
 // Server is the control plane API. It holds the cluster client and never hands
 // one to a caller (C-13, F9).
 type Server struct {
-	dynamic           dynamic.Interface
-	source            ObjectSource
-	readSource        ObjectSource
-	extensions        ExtensionKinds
-	extensionInstalls ExtensionInstallSource
-	extensionWriter   ExtensionWriter
-	controllers       ControllerAvailability
-	discoveries       DiscoverySources
-	authorizer        Authorizer
-	auditor           Auditor
-	actor             Actor
-	endpointFacts     endpoint.Facts
-	volumeExpansion   VolumeExpansion
-	references        *reference.Service
-	diagnostics       Diagnostics
-	catalogue         CatalogueInstall
-	componentRelease  ComponentRelease
-	logs              LogSource
-	degradation       degrade.StateSource
-	protection        Protection
-	storageCapacity   StorageCapacity
-	projectionLatency *budget.Latency
-	maintenance       NodeMaintenance
-	terminal          *terminalService
-	now               func() time.Time
-	timeout           time.Duration
-	log               *slog.Logger
-	operations        context.Context
-	stop              context.CancelFunc
-	mux               *http.ServeMux
+	dynamic            dynamic.Interface
+	source             ObjectSource
+	readSource         ObjectSource
+	extensions         ExtensionKinds
+	extensionInstalls  ExtensionInstallSource
+	extensionWriter    ExtensionWriter
+	channelCredentials notification.CredentialStore
+	controllers        ControllerAvailability
+	discoveries        DiscoverySources
+	authorizer         Authorizer
+	auditor            Auditor
+	actor              Actor
+	endpointFacts      endpoint.Facts
+	volumeExpansion    VolumeExpansion
+	references         *reference.Service
+	diagnostics        Diagnostics
+	catalogue          CatalogueInstall
+	componentRelease   ComponentRelease
+	logs               LogSource
+	degradation        degrade.StateSource
+	protection         Protection
+	storageCapacity    StorageCapacity
+	projectionLatency  *budget.Latency
+	maintenance        NodeMaintenance
+	terminal           *terminalService
+	now                func() time.Time
+	timeout            time.Duration
+	log                *slog.Logger
+	operations         context.Context
+	stop               context.CancelFunc
+	mux                *http.ServeMux
 }
 
 // New builds the API surface.
@@ -274,31 +281,32 @@ func New(config Config) (*Server, error) {
 		return nil, errors.New("controlplane: a dynamic client is required")
 	}
 	server := &Server{
-		dynamic:           config.Dynamic,
-		source:            config.Source,
-		extensions:        config.Extensions,
-		extensionInstalls: config.ExtensionInstalls,
-		extensionWriter:   config.ExtensionWriter,
-		controllers:       config.Controllers,
-		discoveries:       config.Discoveries,
-		authorizer:        config.Authorizer,
-		auditor:           config.Auditor,
-		actor:             config.Actor,
-		endpointFacts:     config.EndpointFacts,
-		volumeExpansion:   config.VolumeExpansion,
-		references:        config.References,
-		diagnostics:       config.Diagnostics,
-		catalogue:         config.Catalogue,
-		componentRelease:  config.ComponentRelease,
-		logs:              config.Logs,
-		degradation:       config.Degradation,
-		protection:        config.Protection,
-		storageCapacity:   config.StorageCapacity,
-		projectionLatency: config.ProjectionLatency,
-		maintenance:       config.Maintenance,
-		now:               config.Now,
-		timeout:           config.OperationTimeout,
-		log:               config.Log,
+		dynamic:            config.Dynamic,
+		source:             config.Source,
+		extensions:         config.Extensions,
+		extensionInstalls:  config.ExtensionInstalls,
+		extensionWriter:    config.ExtensionWriter,
+		controllers:        config.Controllers,
+		discoveries:        config.Discoveries,
+		authorizer:         config.Authorizer,
+		auditor:            config.Auditor,
+		actor:              config.Actor,
+		endpointFacts:      config.EndpointFacts,
+		volumeExpansion:    config.VolumeExpansion,
+		references:         config.References,
+		diagnostics:        config.Diagnostics,
+		catalogue:          config.Catalogue,
+		componentRelease:   config.ComponentRelease,
+		logs:               config.Logs,
+		channelCredentials: config.ChannelCredentials,
+		degradation:        config.Degradation,
+		protection:         config.Protection,
+		storageCapacity:    config.StorageCapacity,
+		projectionLatency:  config.ProjectionLatency,
+		maintenance:        config.Maintenance,
+		now:                config.Now,
+		timeout:            config.OperationTimeout,
+		log:                config.Log,
 	}
 	if server.authorizer == nil {
 		server.authorizer = AllowAll{}
@@ -647,6 +655,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
 			return
 		}
+		existing = normalizeChannelCredentialRevision(existing, current.Object)
 		if len(changes(current.Object, existing.Object.Object)) > 0 {
 			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", (&Error{
 				Code:               CodeObjectExists,
@@ -771,6 +780,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
 		return
 	}
+	object = normalizeChannelCredentialRevision(object, current.Object)
 	if len(changes(current.Object, object.Object.Object)) == 0 {
 		s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
 		writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref), Idempotent: true})
@@ -936,7 +946,19 @@ func (s *Server) operationContext(parent context.Context) (context.Context, cont
 // create writes one object. A create whose object already holds the same
 // desired state is not an error: repeating a write must converge, not fork
 // (C-12).
-func (s *Server) create(ctx context.Context, object desiredObject) *Error {
+func (s *Server) create(ctx context.Context, object desiredObject) (failure *Error) {
+	restore, failure := s.commitChannelCredential(ctx, object)
+	if failure != nil {
+		return failure
+	}
+	// A credential is written before the object so a channel never points at an
+	// unregistered secret; a refused object write puts the previous registration
+	// back instead of leaving the new one behind (NOTIFY-C-5).
+	defer func() {
+		if failure != nil {
+			s.restoreChannelCredential(ctx, object.Ref.Name, restore)
+		}
+	}()
 	if _, handled, failure := s.submitExtension(ctx, VerbCreate, object.Type, object.Ref, object.Object.Object, "", "", ""); handled {
 		return failure
 	}
@@ -953,7 +975,8 @@ func (s *Server) create(ctx context.Context, object desiredObject) *Error {
 			s.log.Warn("created object not yet readable; accepting", "object", object.Ref.String(), "error", readErr)
 			return nil
 		}
-		if len(changes(current.Object, object.Object.Object)) == 0 {
+		existing := normalizeChannelCredentialRevision(object, current.Object)
+		if len(changes(current.Object, existing.Object.Object)) == 0 {
 			return nil
 		}
 		return (&Error{
@@ -984,8 +1007,18 @@ func (s *Server) update(ctx context.Context, object desiredObject, expected stri
 // updateAt rewrites the client-owned fields of one stored object version. A
 // conflict on that version asks the caller to re-read and re-judge instead of
 // writing a stale reference decision to a newer object (C-05, C-97).
-func (s *Server) updateAt(ctx context.Context, object desiredObject, current *unstructured.Unstructured, expected string) (bool, *Error) {
+func (s *Server) updateAt(ctx context.Context, object desiredObject, current *unstructured.Unstructured, expected string) (retry bool, failure *Error) {
+	restore, failure := s.commitChannelCredential(ctx, object)
+	if failure != nil {
+		return false, failure
+	}
+	defer func() {
+		if failure != nil {
+			s.restoreChannelCredential(ctx, object.Ref.Name, restore)
+		}
+	}()
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
+	object = normalizeChannelCredentialRevision(object, current.Object)
 	updated := applyDesired(current, object.Object)
 	if expected != "" {
 		updated.SetResourceVersion(expected)
