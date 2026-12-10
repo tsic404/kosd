@@ -7,14 +7,23 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/tsic404/kosd/pkg/backup/trigger"
 )
 
 func main() {
-	if err := trigger.Run(os.Args[1:], os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "kos-backup:", err)
-		os.Exit(1)
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run executes the worker entry and returns the process exit status, so the
+// argument and failure contract is testable without exiting the test binary
+// (KOSD-C-41).
+func run(args []string, stdout, stderr io.Writer) int {
+	if err := trigger.Run(args, stdout); err != nil {
+		fmt.Fprintln(stderr, "kos-backup:", err)
+		return 1
 	}
+	return 0
 }
