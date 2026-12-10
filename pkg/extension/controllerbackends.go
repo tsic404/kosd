@@ -148,10 +148,14 @@ func registrationDocument(document controllerbackend.Document) bool {
 
 // controllerPermissionsVerified asks the API server whether the backend
 // account's effective permissions cover the declaration in every approved
-// namespace (KOSD-C-107, KOSD-C-108). A backend that declares no class is not
-// verified: there is nothing the installation could have confirmed.
+// namespace (KOSD-C-107, KOSD-C-108). The declared read scope is part of the
+// declaration, so it is verified like the managed and observed classes: a
+// read grant the installation did not write in an approved namespace is a
+// missing permission, not a detail the registration may claim as covered
+// (KOSD-C-118). A backend that declares no class is not verified: there is
+// nothing the installation could have confirmed.
 func controllerPermissionsVerified(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, namespaces []string) bool {
-	if len(backend.Manages) == 0 && len(backend.Observes) == 0 {
+	if len(backend.Manages) == 0 && len(backend.Observes) == 0 && len(backend.Reads) == 0 {
 		return false
 	}
 	for _, class := range backend.Manages {
@@ -162,6 +166,13 @@ func controllerPermissionsVerified(ctx context.Context, client dynamic.Interface
 		}
 	}
 	for _, class := range backend.Observes {
+		for _, verb := range controllerReadVerbs {
+			if !controllerPermission(ctx, client, backend, class, verb, namespaces) {
+				return false
+			}
+		}
+	}
+	for _, class := range backend.Reads {
 		for _, verb := range controllerReadVerbs {
 			if !controllerPermission(ctx, client, backend, class, verb, namespaces) {
 				return false

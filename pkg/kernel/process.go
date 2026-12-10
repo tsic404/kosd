@@ -223,6 +223,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// a stopping component never reports stopped while a round still runs
 	// (KOSD-C-111).
 	runtimeManager.inFlight = controllers.InFlight
+	// An actual withdrawal ends the dispatch interval immediately; a later
+	// probe is not the only way to notice a short withdrawal (KOSD-C-110,
+	// KOSD-C-111).
+	wireControllerRuntime(controllers, runtimeManager)
 	owner := firstOwnerName(ctx, store)
 	loops, err := newKernelLoops(loopConfig{
 		Dynamic:          dynamicClient,
@@ -685,4 +689,12 @@ func extensionWriterClient(options Options) (controlplane.ExtensionWriter, error
 			return session.Username, string(session.Role), token, true
 		},
 	}, nil
+}
+
+// wireControllerRuntime connects the runtime manager's dispatch cleanup to the
+// controller set's actual withdrawal paths. The process assembly and its
+// regression fixture both use this seam, so a missing production wiring is
+// observable.
+func wireControllerRuntime(controllers *extension.ControllerSet, manager *RuntimeManager) {
+	controllers.SetWithdrawalObserver(manager.Forget)
 }

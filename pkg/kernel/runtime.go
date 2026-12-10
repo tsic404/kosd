@@ -39,6 +39,10 @@ const (
 	ControllerRuntimeClientSecret = "kos-controller-runtimes-client"
 	// ControllerRuntimeConfigKey is the ConfigMap key carrying the JSON array.
 	ControllerRuntimeConfigKey = "controllers"
+	// DispatchSinceHeader carries the instant the kernel began dispatching the
+	// current activation to one controller backend. The backend uses it as its
+	// observation boundary (KOSD-C-110, KOSD-C-111).
+	DispatchSinceHeader = "X-KOS-Dispatch-Since"
 
 	// controllerEvidenceTTL is the longest a readiness observation may be
 	// reused. Older evidence is reported unobserved instead of assumed current
@@ -150,6 +154,7 @@ type RuntimeManager struct {
 	registrationErr error
 	certificate     *tls.Certificate
 	evidence        map[string]controllerEvidence
+	dispatchSince   map[string]time.Time
 	classes         map[schema.GroupKind]extension.ObjectClass
 }
 
@@ -189,16 +194,17 @@ type controllerTrigger struct {
 // NewRuntimeManager builds the manager. The process owns the refresh loop.
 func NewRuntimeManager(options RuntimeManagerOptions) *RuntimeManager {
 	manager := &RuntimeManager{
-		kube:        options.Kube,
-		definitions: options.Definitions,
-		resources:   options.Resources,
-		unsupported: options.Unsupported,
-		log:         options.Log,
-		clock:       options.Now,
-		httpClient:  options.HTTPClient,
-		timeout:     controllerRuntimeTimeout,
-		evidence:    map[string]controllerEvidence{},
-		classes:     map[schema.GroupKind]extension.ObjectClass{},
+		kube:          options.Kube,
+		definitions:   options.Definitions,
+		resources:     options.Resources,
+		unsupported:   options.Unsupported,
+		log:           options.Log,
+		clock:         options.Now,
+		httpClient:    options.HTTPClient,
+		timeout:       controllerRuntimeTimeout,
+		evidence:      map[string]controllerEvidence{},
+		dispatchSince: map[string]time.Time{},
+		classes:       map[schema.GroupKind]extension.ObjectClass{},
 	}
 	if manager.clock == nil {
 		manager.clock = time.Now
@@ -244,6 +250,7 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 			m.registrationsAt = now
 			m.registrationErr = nil
 			m.evidence = map[string]controllerEvidence{}
+			m.dispatchSince = map[string]time.Time{}
 		} else {
 			m.registrationErr = fmt.Errorf("read %s/%s: %w", api.SystemNamespace, ControllerRuntimeConfigMap, err)
 		}
@@ -286,12 +293,24 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 			message:  verdict.message,
 		}
 	}
+	registered := make(map[string]bool, len(registrations))
+	for _, registration := range registrations {
+		registered[controllerEvidenceKey(registration.Identifier, registration.Controller)] = true
+	}
 	m.mu.Lock()
 	m.registrations = registrations
 	m.registrationsAt = now
 	m.registrationErr = nil
 	m.certificate = certificate
 	m.evidence = evidence
+	for key := range m.dispatchSince {
+		if !registered[key] {
+			// A withdrawn backend gets a new dispatch boundary when it appears
+			// again; the gap must not inherit the old observation set
+			// (KOSD-C-110, KOSD-C-111).
+			delete(m.dispatchSince, key)
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -498,10 +517,12 @@ func (m *RuntimeManager) probeVerdict(identifier, controller string) (runtimeVer
 // keeps the declaration unavailable and its objects project Unknown
 // (KOSD-C-110).
 func (m *RuntimeManager) Dispatch(identifier string, contribution extension.Controller) (reconcile.Reconciler, bool) {
-	if m == nil || m.unsupported {
+	if m == nil {
 		return nil, false
 	}
-	if contribution.Runtime == nil || strings.TrimSpace(contribution.Runtime.Image) == "" {
+	key := controllerEvidenceKey(identifier, contribution.ID)
+	if m.unsupported || contribution.Runtime == nil || strings.TrimSpace(contribution.Runtime.Image) == "" {
+		m.clearDispatch(key)
 		return nil, false
 	}
 	verdict, registration, found := m.probeVerdict(identifier, contribution.ID)
@@ -510,6 +531,7 @@ func (m *RuntimeManager) Dispatch(identifier string, contribution extension.Cont
 	// to cover the declared scope is unavailable, so its objects keep
 	// projecting Unknown and no trigger is delivered (KOSD-C-110).
 	if !found || verdict.status != metav1.ConditionTrue || !registration.PermissionsVerified {
+		m.clearDispatch(key)
 		return nil, false
 	}
 	m.mu.Lock()
@@ -525,10 +547,12 @@ func (m *RuntimeManager) Dispatch(identifier string, contribution extension.Cont
 		client = m.httpClient
 	} else {
 		if certificate == nil {
+			m.clearDispatch(key)
 			return nil, false
 		}
 		built, err := m.clientFor(registration, *certificate)
 		if err != nil {
+			m.clearDispatch(key)
 			return nil, false
 		}
 		client = built
@@ -553,20 +577,76 @@ func (m *RuntimeManager) Dispatch(identifier string, contribution extension.Cont
 		}
 	}
 	return remoteReconciler{
-		client:   client,
-		endpoint: registration.Endpoint,
-		targets:  targets,
-		log:      m.logger(),
+		client:        client,
+		endpoint:      registration.Endpoint,
+		dispatchSince: m.dispatchBoundary(key),
+		targets:       targets,
+		log:           m.logger(),
 	}, true
+}
+
+// clearDispatch ends one controller's dispatch interval.
+func (m *RuntimeManager) clearDispatch(key string) {
+	m.mu.Lock()
+	delete(m.dispatchSince, key)
+	m.mu.Unlock()
+}
+
+// Forget ends one controller's dispatch interval after its implementation was
+// withdrawn or its component was unregistered. The next dispatch starts a new
+// interval, so a withdrawal that happens between registration refreshes cannot
+// inherit the old interval and replay the gap's events (KOSD-C-110,
+// KOSD-C-111).
+func (m *RuntimeManager) Forget(component, controller string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	matched := false
+	for _, registration := range m.registrations {
+		if registration.Component != component || registration.Controller != controller {
+			continue
+		}
+		matched = true
+		delete(m.dispatchSince, controllerEvidenceKey(registration.Identifier, registration.Controller))
+	}
+	if matched {
+		return
+	}
+	// The registration document may already have been refreshed away. The
+	// controller identity is still enough to remove its interval; clearing a
+	// same-named controller is conservative (it starts a new interval instead
+	// of replaying one).
+	suffix := "\x00" + controller
+	for key := range m.dispatchSince {
+		if strings.HasSuffix(key, suffix) {
+			delete(m.dispatchSince, key)
+		}
+	}
+}
+
+// dispatchBoundary returns the instant the current dispatch interval began and
+// starts one when the backend was not dispatching.
+func (m *RuntimeManager) dispatchBoundary(key string) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if since, known := m.dispatchSince[key]; known {
+		return since
+	}
+	since := m.clock()
+	m.dispatchSince[key] = since
+	return since
 }
 
 // remoteReconciler posts one trigger identity to the backend and maps its answer
 // to the loop's outcome (KOSD-C-109).
 type remoteReconciler struct {
-	client   *http.Client
-	endpoint string
-	targets  map[string]controllerTarget
-	log      *slog.Logger
+	client        *http.Client
+	endpoint      string
+	dispatchSince time.Time
+	targets       map[string]controllerTarget
+	log           *slog.Logger
 }
 
 // Reconcile sends the object identity. 204 completes the round, 403 means the
@@ -595,6 +675,9 @@ func (r remoteReconciler) Reconcile(ctx context.Context, request reconcile.Reque
 		return reconcile.Result{}, fmt.Errorf("build controller reconcile: %w", err)
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
+	if !r.dispatchSince.IsZero() {
+		httpRequest.Header.Set(DispatchSinceHeader, r.dispatchSince.UTC().Format(time.RFC3339Nano))
+	}
 	response, err := r.client.Do(httpRequest)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("controller reconcile %s/%s: %w", request.Namespace, request.Name, err)
