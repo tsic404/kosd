@@ -90,9 +90,11 @@ func TestInstallPass__serves_the_settled_classes_when_one_write_fails(t *testing
 			classResource:    "SystemComponentList",
 			providerResource: "ProviderList",
 			{Group: api.Group, Version: v1beta1.GroupVersion.Version, Resource: "endpoints"}: "EndpointList",
+			{Group: "", Version: "v1", Resource: "configmaps"}:                               "ConfigMapList",
 		}, component)
 	installApplyReactor(cluster, classResource)
 	installApplyReactor(cluster, providerResource)
+	installApplyReactor(cluster, schema.GroupVersionResource{Version: "v1", Resource: "configmaps"})
 	// The injected failure runs before the apply reactors, so only this
 	// component's status write is refused.
 	cluster.PrependReactor("patch", classResource.Resource, func(action clienttesting.Action) (bool, runtime.Object, error) {

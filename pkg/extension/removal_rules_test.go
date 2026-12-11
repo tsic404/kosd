@@ -274,27 +274,35 @@ func TestComponentDependents__names_only_the_edges_the_target_meets(t *testing.T
 	withSubstitute := map[string]Loaded{
 		"base": base, "consumer": consumer, "cap-consumer": capConsumer, "other": otherProvider,
 	}
+	allServing := map[string]bool{"base": true, "consumer": true, "cap-consumer": true, "other": true}
 	want := []write.Ref{{Group: api.Group, Version: version, Kind: "SystemComponent", Name: "consumer"}}
-	if got := componentDependents("base", withSubstitute); !reflect.DeepEqual(got, want) {
+	if got := componentDependents("base", withSubstitute, allServing); !reflect.DeepEqual(got, want) {
 		t.Fatalf("dependents with a substitute = %+v, want only the component edge %+v", got, want)
 	}
 
 	delete(withSubstitute, "other")
+	delete(allServing, "other")
 	want = []write.Ref{
 		{Group: api.Group, Version: version, Kind: "SystemComponent", Name: "cap-consumer"},
 		{Group: api.Group, Version: version, Kind: "SystemComponent", Name: "consumer"},
 	}
-	if got := componentDependents("base", withSubstitute); !reflect.DeepEqual(got, want) {
+	if got := componentDependents("base", withSubstitute, allServing); !reflect.DeepEqual(got, want) {
 		t.Fatalf("dependents without a substitute = %+v, want %+v", got, want)
 	}
 
 	strict := consumer
 	strict.Dependencies.Components = []ComponentRequirement{{Identifier: "demo.base", Versions: ">=2.0"}}
-	if got := componentDependents("base", map[string]Loaded{"base": base, "consumer": strict}); len(got) != 0 {
+	if got := componentDependents("base", map[string]Loaded{"base": base, "consumer": strict}, map[string]bool{"base": true}); len(got) != 0 {
 		t.Fatalf("dependents = %+v, want none for a version the requirement refuses", got)
 	}
-	if got := componentDependents("ghost", map[string]Loaded{"base": base}); len(got) != 0 {
+	if got := componentDependents("ghost", map[string]Loaded{"base": base}, map[string]bool{"base": true}); len(got) != 0 {
 		t.Fatalf("dependents of a missing target = %+v", got)
+	}
+
+	// A provider whose declaration cannot be read still carries the capability in
+	// its inventory; it is not serving it, so it is no substitute (C-28).
+	if got := componentDependents("base", withSubstitute, map[string]bool{"base": true, "consumer": true}); len(got) != 2 {
+		t.Fatalf("dependents = %+v, want the capability edge held while no substitute serves it", got)
 	}
 }
 
