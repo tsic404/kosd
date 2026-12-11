@@ -70,6 +70,13 @@ func ValidateDefinition(spec v1beta1.ApplicationDefinitionSpec) error {
 	if err := ValidateResources(spec.Resources, "spec.resources"); err != nil {
 		return &InvalidPackage{Reason: err.Error()}
 	}
+	// A declared volume default names a volume object, so an empty entry cannot
+	// be materialized into an application (C-32).
+	for _, name := range spec.Volumes {
+		if strings.TrimSpace(name) == "" {
+			return &InvalidPackage{Reason: "a declared volume carries no name"}
+		}
+	}
 	return nil
 }
 

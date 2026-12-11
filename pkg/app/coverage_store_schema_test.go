@@ -305,6 +305,7 @@ func TestValidateDefinition__ReportsEveryMalformedShape(t *testing.T) {
 	valid := v1beta1.ApplicationDefinitionSpec{
 		Template: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n",
 		Config:   []v1beta1.ConfigField{{Name: "mode", Type: TypeString}},
+		Volumes:  []string{"data"},
 	}
 	digest, err := DefinitionDigest(valid)
 	if err != nil {
@@ -371,6 +372,12 @@ func TestValidateDefinition__ReportsEveryMalformedShape(t *testing.T) {
 				spec.Package.Digest = digest
 			}
 		}, "cpu"},
+		{"volume without a name", func(spec *v1beta1.ApplicationDefinitionSpec) {
+			spec.Volumes = []string{"data", " "}
+			if digest, err := DefinitionDigest(*spec); err == nil {
+				spec.Package.Digest = digest
+			}
+		}, "no name"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

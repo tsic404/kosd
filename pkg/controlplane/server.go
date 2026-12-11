@@ -624,34 +624,29 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	// write would be refused as unauthenticated (KOSD-C-104).
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
-	actor := s.actorOfGrant(r.Context(), grant)
-	// The API is the writer of spec.owner: the seam returns the value the
-	// session may create under (C-60), and a submitted value never stands.
-	if failure := applyOwner(object.Object, grant); failure != nil {
-		writeError(w, failure)
-		return
-	}
-	if s.refuseFullStorage(w, ctx, object) {
-		return
-	}
-	if failure := s.validateApplicationWrite(ctx, object.Object); failure != nil {
-		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
-		return
-	}
-	if failure := s.materializeApplicationResources(ctx, object.Object); failure != nil {
-		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
-		return
-	}
 	current, err := s.source.Get(ctx, object.Type, object.Ref.Namespace, object.Ref.Name)
 	switch {
 	case err == nil:
 		// A repeat of the same create is not a conflict, and this path never
-		// rewrites the object, so the comparison keeps the markers the stored
-		// object already carries (C-02, C-12). It introduces no reference: the
+		// rewrites the object, so the comparison keeps the markers and the
+		// fields the first write materialized (C-02, C-12, C-32, C-67). The
+		// owner is written from this request's grant, exactly as a first write
+		// stores it: the stored value is not this session's identity, so a
+		// repeat by the same session compares equal and one that would create
+		// under another owner does not (C-60). It introduces no reference: the
 		// references it names are the ones already stored, so C-19's rule does
 		// not apply and the retry answers as the first request did.
+		actor := s.actorOfGrant(ctx, grant)
 		existing, failure := withStoredAttribution(object, current.Object)
 		if failure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+			return
+		}
+		if failure := applyOwner(existing.Object, grant); failure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+			return
+		}
+		if failure := keepStoredMaterializedFields(existing.Object, current.Object, volumeNamesOfRaw(raw)); failure != nil {
 			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
 			return
 		}
@@ -674,11 +669,55 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The object does not exist, so this request is an install: an entry the
-	// catalogue judges uninstallable is refused before anything is written
-	// (C-24, C-31). A repeat create of an existing application and every update
-	// stay outside this judgement, so a withdrawn capability does not freeze an
-	// installed object (C-33, C-34).
+	// The object does not exist, so this request is an install. The declared
+	// volume names are materialized before the write is decided: what lands is
+	// the set the ownership rule judges, in the namespace the application
+	// declares (C-32, C-59, C-60). A name the decision leaves out of this
+	// session's reach stops the write as a permission refusal, so the retained
+	// data check below only judges names the session may use (C-122).
+	added, failure := s.materializeApplicationVolumes(ctx, object.Object)
+	if failure != nil {
+		writeError(w, failure)
+		return
+	}
+	grant, failure = s.authorize(ctx, VerbCreate, object.Ref, object.Object.Object, nil)
+	if failure != nil {
+		writeError(w, failure)
+		return
+	}
+	actor := s.actorOfGrant(ctx, grant)
+	// The decision above judged the effective set; only then are the objects
+	// behind those names read for conflicts, so a refused session is never told
+	// what exists (C-59, C-122). A conflict refuses the whole install.
+	effective, failure := volumeNamesOfObject(object.Object)
+	if failure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+		return
+	}
+	if failure := s.refuseVolumeConflicts(ctx, object.Object, explicitVolumeNames(effective, added), added); failure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+		return
+	}
+	// The API is the writer of spec.owner: the seam returns the value the
+	// session may create under (C-60), and a submitted value never stands.
+	if failure := applyOwner(object.Object, grant); failure != nil {
+		writeError(w, failure)
+		return
+	}
+	if s.refuseFullStorage(w, ctx, object) {
+		return
+	}
+	if failure := s.validateApplicationWrite(ctx, object.Object); failure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+		return
+	}
+	if failure := s.materializeApplicationResources(ctx, object.Object); failure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+		return
+	}
+
+	// The catalogue judges the entry before anything is written, so a withdrawn
+	// capability does not freeze an object it never described (C-24, C-31).
 	if failure := s.validateApplicationInstall(object.Object); failure != nil {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
 		return
@@ -750,6 +789,10 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if failure := s.mergeStoredApplicationResources(ctx, object.Object.Object, current.Object); failure != nil {
+		writeError(w, failure)
+		return
+	}
+	if failure := mergeStoredApplicationVolumes(object.Object, current.Object); failure != nil {
 		writeError(w, failure)
 		return
 	}

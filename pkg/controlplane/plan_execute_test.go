@@ -3,16 +3,20 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -345,5 +349,399 @@ func TestApplyRequestRefusedByTheSeam__records_the_refusal_and_writes_nothing(t 
 	if len(trail.records) != 1 || trail.records[0].Result != ResultRejected ||
 		trail.records[0].Verb != string(VerbApply) || trail.records[0].Object.Name != "fresh" {
 		t.Fatalf("audit rows = %+v, want one rejected apply of fresh", trail.records)
+	}
+}
+
+// planVolumeMove builds one accepted application update and moves the stored
+// object under the executor, so a case can judge what the write did with a
+// change that arrived after the plan.
+func planVolumeMove(t *testing.T, move func(*unstructured.Unstructured)) (*Server, *Plan, []desiredObject, map[string]Grant, ObjectType) {
+	t.Helper()
+	ctx := context.Background()
+	stored := storedVolumeApplication([]string{"cache"})
+	stored["metadata"].(map[string]any)["resourceVersion"] = "7"
+	definition := volumeDefinition([]string{"data"})
+	source := &fakeSource{objects: []ObservedObject{observe(stored)}}
+	server := planFlowServer(t, source, nil)
+	server.dynamic = seededSetDynamic(t, stored, definition.Object)
+
+	desired := applicationVolumesObject("one", nil)
+	desired["spec"].(map[string]any)["config"] = map[string]any{"user": "next"}
+	plan, desiredObjects, grants, failure := server.buildPlan(ctx, ctx, VerbApply, SetRequest{
+		Objects: []map[string]any{desired},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Update) != 1 || plan.Update[0].Ref.Name != "one" {
+		t.Fatalf("update = %v, want the one application update", plan.Update)
+	}
+	appType := kernelTypeOf(t, "Application")
+	current, err := server.dynamic.Resource(appType.GVR()).Namespace("default").Get(ctx, "one", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the stored application: %v", err)
+	}
+	move(current)
+	if _, err := server.dynamic.Resource(appType.GVR()).Namespace("default").Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("store the concurrent change: %v", err)
+	}
+	return server, plan, desiredObjects, grants, appType
+}
+
+// storedApplicationConfig reads the config field of one written application.
+func storedApplicationConfig(t *testing.T, server *Server, appType ObjectType) (map[string]any, []string) {
+	t.Helper()
+	after, err := server.dynamic.Resource(appType.GVR()).Namespace("default").Get(context.Background(), "one", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the written application: %v", err)
+	}
+	config, _, err := unstructured.NestedMap(after.Object, "spec", "config")
+	if err != nil {
+		t.Fatalf("read the written config: %v", err)
+	}
+	volumes, _, err := unstructured.NestedStringSlice(after.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the written volume set: %v", err)
+	}
+	return config, volumes
+}
+
+// TestApplyExecution__RefusesAPlanTheStoredVolumeSetOutgrew covers C-05/C-59/
+// C-60 on the desired-set path: another writer adds a volume name after the
+// plan, so the set the write would land is not the set the decision judged. The
+// executor refuses instead of inheriting that authorization, and nothing is
+// written: the requested change is not applied and the added name stays.
+func TestApplyExecution__RefusesAPlanTheStoredVolumeSetOutgrew(t *testing.T) {
+	ctx := context.Background()
+	moved := false
+	server, plan, desiredObjects, grants, appType := planVolumeMove(t, func(current *unstructured.Unstructured) {
+		spec, _, _ := unstructured.NestedMap(current.Object, "spec")
+		spec["volumes"] = []any{"cache", "late"}
+		if err := unstructured.SetNestedMap(current.Object, spec, "spec"); err != nil {
+			t.Fatalf("write the added volume: %v", err)
+		}
+		current.SetResourceVersion("8")
+		moved = true
+	})
+	if !moved {
+		t.Fatal("the concurrent change was not made")
+	}
+
+	server.execute(ctx, plan, desiredObjects, grants)
+
+	config, volumes := storedApplicationConfig(t, server, appType)
+	if text(config["user"]) != "app" {
+		t.Fatalf("config user = %v, want the stored value: the refused write landed", config["user"])
+	}
+	if want := []string{"cache", "late"}; !slices.Equal(volumes, want) {
+		t.Fatalf("volume set = %v, want the added %v kept", volumes, want)
+	}
+}
+
+// TestApplyExecution__RefusesAPlanTheSameFieldMoved covers C-05: another writer
+// changed the same field the request writes after the plan read the object, so
+// the write is refused whole and neither copy is landed.
+func TestApplyExecution__RefusesAPlanTheSameFieldMoved(t *testing.T) {
+	ctx := context.Background()
+	server, plan, desiredObjects, grants, appType := planVolumeMove(t, func(current *unstructured.Unstructured) {
+		spec, _, _ := unstructured.NestedMap(current.Object, "spec")
+		spec["config"] = map[string]any{"user": "theirs"}
+		if err := unstructured.SetNestedMap(current.Object, spec, "spec"); err != nil {
+			t.Fatalf("write the concurrent config: %v", err)
+		}
+		current.SetResourceVersion("8")
+	})
+
+	server.execute(ctx, plan, desiredObjects, grants)
+
+	config, volumes := storedApplicationConfig(t, server, appType)
+	if text(config["user"]) != "theirs" {
+		t.Fatalf("config user = %v, want the concurrent value kept: the stale plan overwrote it", config["user"])
+	}
+	if want := []string{"cache"}; !slices.Equal(volumes, want) {
+		t.Fatalf("volume set = %v, want the stored %v kept", volumes, want)
+	}
+}
+
+// TestApplyExecution__LandsTheRequestWhenTheMoveTouchesAnotherField covers the
+// other side of C-05: a concurrent change to a field the request does not write
+// neither refuses the write nor is lost, so the requested configuration lands
+// and the other writer's field survives.
+func TestApplyExecution__LandsTheRequestWhenTheMoveTouchesAnotherField(t *testing.T) {
+	ctx := context.Background()
+	server, plan, desiredObjects, grants, appType := planVolumeMove(t, func(current *unstructured.Unstructured) {
+		spec, _, _ := unstructured.NestedMap(current.Object, "spec")
+		spec["resources"] = map[string]any{"requests": map[string]any{"cpu": "500m"}}
+		if err := unstructured.SetNestedMap(current.Object, spec, "spec"); err != nil {
+			t.Fatalf("write the concurrent resources: %v", err)
+		}
+		current.SetResourceVersion("8")
+	})
+
+	server.execute(ctx, plan, desiredObjects, grants)
+
+	config, volumes := storedApplicationConfig(t, server, appType)
+	if text(config["user"]) != "next" {
+		t.Fatalf("config user = %v, want the requested value written", config["user"])
+	}
+	after, err := server.dynamic.Resource(appType.GVR()).Namespace("default").Get(ctx, "one", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the written application: %v", err)
+	}
+	if cpu, _, _ := unstructured.NestedString(after.Object, "spec", "resources", "requests", "cpu"); cpu != "500m" {
+		t.Fatalf("concurrent cpu = %q, want the other writer's value kept", cpu)
+	}
+	if want := []string{"cache"}; !slices.Equal(volumes, want) {
+		t.Fatalf("volume set = %v, want the stored %v kept", volumes, want)
+	}
+}
+
+// TestApplyExecution__RefusesAnInstallWhoseVolumeConflictAppeared covers C-122's
+// commit-side re-judgement: the plan admitted a default volume name, a volume
+// with that name appeared before the write, so the write refuses the install
+// instead of landing it. The accepted plan does not reserve the name.
+func TestApplyExecution__RefusesAnInstallWhoseVolumeConflictAppeared(t *testing.T) {
+	ctx := context.Background()
+	definition := volumeDefinition([]string{"data"})
+	source := &fakeSource{}
+	server := planFlowServer(t, source, nil)
+	server.dynamic = seededSetDynamic(t, definition.Object)
+
+	plan, desiredObjects, grants, failure := server.buildPlan(ctx, ctx, VerbApply, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", nil)},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Create) != 1 || plan.Create[0].Ref.Name != "two" {
+		t.Fatalf("create = %v, want the application", plan.Create)
+	}
+
+	// The name the plan left free now names an existing volume.
+	source.objects = append(source.objects, observe(map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+		"spec":       map[string]any{"mobility": "cluster-movable"},
+	}))
+
+	server.execute(ctx, plan, desiredObjects, grants)
+	if objectExists(t, server.dynamic, kernelTypeOf(t, "Application"), "default", "two") {
+		t.Fatal("the write landed an install whose default volume became a conflict")
+	}
+}
+
+// installPlan builds one accepted set create that names the data volume
+// explicitly against the given owner, and answers the source so a case can move
+// the volume after the plan.
+func installPlan(t *testing.T, owner string) (*Server, *fakeSource, *Plan, []desiredObject, map[string]Grant) {
+	t.Helper()
+	ctx := context.Background()
+	volume := map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+		"spec":       map[string]any{"owner": owner, "mobility": "cluster-movable"},
+	}
+	source := &fakeSource{objects: []ObservedObject{observe(volume)}}
+	server := planFlowServer(t, source, nil)
+	server.dynamic = seededSetDynamic(t, volumeDefinition([]string{"data"}).Object)
+	plan, desiredObjects, grants, failure := server.buildPlan(ctx, ctx, VerbApply, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", []string{"data"})},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Create) != 1 || plan.Create[0].Ref.Name != "two" {
+		t.Fatalf("create = %v, want the application", plan.Create)
+	}
+	return server, source, plan, desiredObjects, grants
+}
+
+// TestApplyExecution__RefusesACreateWhoseVolumeOwnerMoved covers C-59/C-60 on
+// the accepted set write: the volume the plan's decision judged changes hands
+// before the executor writes, so the stored grant no longer describes the
+// objects and the install is refused instead of landing.
+func TestApplyExecution__RefusesACreateWhoseVolumeOwnerMoved(t *testing.T) {
+	ctx := context.Background()
+	server, source, plan, desiredObjects, grants := installPlan(t, "alice")
+
+	// Another session transfers the volume before the accepted write runs.
+	source.objects[0] = observe(map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+		"spec":       map[string]any{"owner": "bob", "mobility": "cluster-movable"},
+	})
+
+	server.execute(ctx, plan, desiredObjects, grants)
+	if objectExists(t, server.dynamic, kernelTypeOf(t, "Application"), "default", "two") {
+		t.Fatal("the write landed an install whose volume authority moved")
+	}
+}
+
+// TestApplyExecution__LandsTheCreateWhenTheVolumeAuthorityHolds covers the other
+// side: the volume still has the owner the decision judged, so the accepted write
+// lands with the requested volume set.
+func TestApplyExecution__LandsTheCreateWhenTheVolumeAuthorityHolds(t *testing.T) {
+	ctx := context.Background()
+	server, _, plan, desiredObjects, grants := installPlan(t, "alice")
+
+	server.execute(ctx, plan, desiredObjects, grants)
+	if !objectExists(t, server.dynamic, kernelTypeOf(t, "Application"), "default", "two") {
+		t.Fatal("the write skipped an install whose volume authority still holds")
+	}
+	appType := kernelTypeOf(t, "Application")
+	stored, err := server.dynamic.Resource(appType.GVR()).Namespace("default").Get(ctx, "two", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the created application: %v", err)
+	}
+	volumes, _, err := unstructured.NestedStringSlice(stored.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the created volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(volumes, want) {
+		t.Fatalf("volume set = %v, want %v", volumes, want)
+	}
+}
+
+// movingOwnerSource transfers one volume to another owner after a chosen number
+// of reads, so a case can land the transfer inside the plan's own reads.
+type movingOwnerSource struct {
+	*fakeSource
+	name  string
+	after int
+	to    string
+	reads int
+}
+
+// Get implements ObjectSource.
+func (s *movingOwnerSource) Get(ctx context.Context, objectType ObjectType, namespace, name string) (ObservedObject, error) {
+	observed, err := s.fakeSource.Get(ctx, objectType, namespace, name)
+	if err != nil || objectType.Kind != "Volume" || name != s.name {
+		return observed, err
+	}
+	// The read that lands the transfer still answers with the state it read; the
+	// stored object changes for the reads after it.
+	answer := ObservedObject{Object: runtime.DeepCopyJSON(observed.Object), ObservedAt: observed.ObservedAt}
+	s.reads++
+	if s.reads == s.after {
+		for index := range s.fakeSource.objects {
+			stored := s.fakeSource.objects[index].Object
+			if text(stored["kind"]) != "Volume" || nestedText(stored, "metadata", "name") != name {
+				continue
+			}
+			spec, _ := stored["spec"].(map[string]any)
+			spec["owner"] = s.to
+		}
+	}
+	return answer, err
+}
+
+// volumeOwnerAuthorizer judges the volume references of a write the way the
+// access policy does: the named volumes have to belong to the session.
+type volumeOwnerAuthorizer struct {
+	source  ObjectSource
+	session string
+}
+
+// Decide implements Authorizer.
+func (a volumeOwnerAuthorizer) Decide(ctx context.Context, request Request) (Grant, error) {
+	object := &unstructured.Unstructured{Object: request.Object}
+	names, failure := volumeNamesOfObject(object)
+	if failure != nil {
+		return Grant{}, errors.New("the volume set cannot be read")
+	}
+	volumeType, _ := kernelType("Volume")
+	namespace := nestedText(request.Object, "spec", "namespace")
+	for _, name := range names {
+		observed, err := a.source.Get(ctx, volumeType, namespace, name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return Grant{}, err
+		}
+		if nestedText(observed.Object, "spec", "owner") != a.session {
+			return Grant{}, errors.New("the session may not reference the volume " + name)
+		}
+	}
+	return Grant{}, nil
+}
+
+// TestPlan__RefusesAVolumeTransferInsideTheDecision covers the window between
+// the authority snapshot and the decision that judges it: a transfer that lands
+// between those reads is either seen by the decision (refused here) or kept by
+// the snapshot (refused at the write), so no plan can carry the old grant past
+// the transfer (C-59, C-60).
+func TestPlan__RefusesAVolumeTransferInsideTheDecision(t *testing.T) {
+	ctx := context.Background()
+	volume := map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+		"spec":       map[string]any{"owner": "alice", "mobility": "cluster-movable"},
+	}
+	source := &movingOwnerSource{
+		fakeSource: &fakeSource{objects: []ObservedObject{observe(volume)}},
+		name:       "data",
+		after:      2,
+		to:         "bob",
+	}
+	server := planFlowServer(t, source, func(config *Config) {
+		config.Authorizer = volumeOwnerAuthorizer{source: source, session: "alice"}
+	})
+	server.dynamic = seededSetDynamic(t, volumeDefinition([]string{"data"}).Object)
+
+	plan, desiredObjects, grants, failure := server.buildPlan(ctx, ctx, VerbApply, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", []string{"data"})},
+	})
+	if failure == nil {
+		t.Fatalf("the plan accepted a volume that changed hands inside the decision: %v", plan.Create)
+	}
+	if failure.Code != CodePermissionDenied {
+		t.Fatalf("failure = %+v, want the transfer refused as a permission answer", failure)
+	}
+	_ = grants
+	_ = desiredObjects
+	if objectExists(t, server.dynamic, kernelTypeOf(t, "Application"), "default", "two") {
+		t.Fatal("a refused plan wrote the application")
+	}
+}
+
+// TestPlan__AdmitsTheSameVolumeWhenNoTransferHappens is the control of the
+// window case: the owner the snapshot read is the owner the decision judged, so
+// the plan is accepted and its write lands.
+func TestPlan__AdmitsTheSameVolumeWhenNoTransferHappens(t *testing.T) {
+	ctx := context.Background()
+	volume := map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+		"spec":       map[string]any{"owner": "alice", "mobility": "cluster-movable"},
+	}
+	source := &movingOwnerSource{
+		fakeSource: &fakeSource{objects: []ObservedObject{observe(volume)}},
+		name:       "data",
+		after:      0,
+		to:         "bob",
+	}
+	server := planFlowServer(t, source, func(config *Config) {
+		config.Authorizer = volumeOwnerAuthorizer{source: source, session: "alice"}
+	})
+	server.dynamic = seededSetDynamic(t, volumeDefinition([]string{"data"}).Object)
+
+	plan, desiredObjects, grants, failure := server.buildPlan(ctx, ctx, VerbApply, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", []string{"data"})},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Create) != 1 {
+		t.Fatalf("create = %v, want the application", plan.Create)
+	}
+	server.execute(ctx, plan, desiredObjects, grants)
+	if !objectExists(t, server.dynamic, kernelTypeOf(t, "Application"), "default", "two") {
+		t.Fatal("the accepted plan did not write the application")
 	}
 }

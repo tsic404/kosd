@@ -22,6 +22,8 @@ type fakeSource struct {
 	objects []ObservedObject
 	listErr error
 	getErr  error
+	// getErrKind limits getErr to one class; an empty kind fails every read.
+	getErrKind string
 }
 
 // List implements ObjectSource.
@@ -44,7 +46,7 @@ func (f *fakeSource) List(_ context.Context, objectType ObjectType, namespace st
 
 // Get implements ObjectSource.
 func (f *fakeSource) Get(_ context.Context, objectType ObjectType, namespace, name string) (ObservedObject, error) {
-	if f.getErr != nil {
+	if f.getErr != nil && (f.getErrKind == "" || f.getErrKind == objectType.Kind) {
 		return ObservedObject{}, f.getErr
 	}
 	for _, object := range f.objects {
