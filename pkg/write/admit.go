@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
 )
 
@@ -208,7 +210,106 @@ func admitKernelStatus(req Request) error {
 	if req.Subject != writer {
 		return denyf(req, "status is written by %q", writer)
 	}
+	// A diagnostic write names the object it observed, so a successor at the
+	// same name does not inherit it and a component that became attributed in
+	// between does not receive the unattributed report (KOSD-C-17).
+	if req.ObservedUID != "" {
+		if req.Current == nil || string(req.Current.GetUID()) != string(req.ObservedUID) {
+			return denyf(req, "the observed object was replaced")
+		}
+		if attribution, err := markers.AttributionOf(req.Current.GetLabels()); err != nil || attribution != markers.AttributionUnmanaged {
+			return denyf(req, "the observed object is no longer unattributed")
+		}
+	}
+	if req.Object.Group == api.Group && req.Object.Kind == "SystemComponent" {
+		if attribution, err := markers.AttributionOf(labelsOf(req.Current)); err == nil && attribution == markers.AttributionUnmanaged {
+			return admitUnmanagedComponentDiagnostic(req)
+		}
+	}
 	return admitAttributed(req)
+}
+
+// admitUnmanagedComponentDiagnostic is the one status write C-17 grants on an
+// unattributed SystemComponent: the component reconciler's Reconciled condition,
+// written at the identity it observed (KOSD-C-02, KOSD-C-17). Everything else
+// about an unattributed object stays unwritable.
+func admitUnmanagedComponentDiagnostic(req Request) error {
+	if req.Verb != VerbPatch {
+		return denyf(req, "an unattributed system component accepts only a status patch")
+	}
+	if len(req.Parts) != 1 || req.Parts[0] != PartStatus {
+		return denyf(req, "an unattributed system component accepts only a status write")
+	}
+	if len(req.Fields) != 1 || req.Fields[0] != "status.conditions" {
+		return denyf(req, "an unattributed system component accepts only status.conditions")
+	}
+	if req.Current == nil || req.Current.GetDeletionTimestamp() != nil {
+		return denyf(req, "the diagnostic needs the live stored object")
+	}
+	if req.ObservedUID == "" || string(req.ObservedUID) != string(req.Current.GetUID()) {
+		return denyf(req, "the observed object was replaced")
+	}
+	if req.ObservedResourceVersion == "" || req.ObservedResourceVersion != req.Current.GetResourceVersion() {
+		return denyf(req, "the observed object moved")
+	}
+	if !onlyReconciledChanged(req.Current, req.Conditions) {
+		return denyf(req, "the diagnostic may change only the Reconciled condition")
+	}
+	if _, declined := req.Current.GetLabels()[markers.Declined]; declined {
+		return denyf(req, "a declined object accepts no diagnostic")
+	}
+	return nil
+}
+
+// onlyReconciledChanged reports whether the proposed condition list differs from
+// the stored one only in the Reconciled entry: no other condition is added,
+// removed or rewritten by the diagnostic (KOSD-C-17).
+func onlyReconciledChanged(current *unstructured.Unstructured, proposed []metav1.Condition) bool {
+	existing := conditionsOf(current)
+	proposedByType := make(map[string]metav1.Condition, len(proposed))
+	reconciled := 0
+	for _, condition := range proposed {
+		if condition.Type == api.ConditionReconciled {
+			reconciled++
+		}
+		if _, duplicate := proposedByType[condition.Type]; duplicate {
+			return false
+		}
+		proposedByType[condition.Type] = condition
+	}
+	if reconciled != 1 {
+		return false
+	}
+	for _, condition := range existing {
+		if condition.Type == api.ConditionReconciled {
+			continue
+		}
+		kept, found := proposedByType[condition.Type]
+		if !found || kept != condition {
+			return false
+		}
+	}
+	existingByType := make(map[string]metav1.Condition, len(existing))
+	for _, condition := range existing {
+		existingByType[condition.Type] = condition
+	}
+	for _, condition := range proposed {
+		if condition.Type == api.ConditionReconciled {
+			continue
+		}
+		if _, found := existingByType[condition.Type]; !found {
+			return false
+		}
+	}
+	return true
+}
+
+// labelsOf reads the labels of a stored object, nil for a create.
+func labelsOf(object *unstructured.Unstructured) map[string]string {
+	if object == nil {
+		return nil
+	}
+	return object.GetLabels()
 }
 
 // admitKernelMeta applies the finalizer rule: an object's finalizers belong to

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,8 +21,13 @@ import (
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/reference"
+	"github.com/tsic404/kosd/pkg/state"
 	"github.com/tsic404/kosd/pkg/write"
 )
+
+// UnmanagedComponentMessage explains, on the component itself, why creating it
+// installed nothing and how to recover (KOSD-C-17).
+const UnmanagedComponentMessage = "系统组件未带 managed-by 归属标记，未发起安装；请由 Owner 为原 UID 补写合法 managed-by，或经控制面资源创建入口新建组件"
 
 // Installer evaluates the live system components and writes their status: it
 // is the install pipeline of C-17 read through C-28.
@@ -147,8 +153,9 @@ func (i *Installation) ReadClasses() []ObjectClass {
 }
 
 // Install reads every live component, verifies its package, evaluates the
-// declarations and writes the resulting status. Components without an
-// attribution marker are not KOS's to write and are left alone (C-02).
+// declarations and writes the resulting status. A component without an
+// attribution marker is not installed; the pass writes the one diagnostic
+// condition KOSD-C-17 allows on it (C-02, C-17).
 func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	if i.Dynamic == nil || i.Artifacts == nil || i.Status == nil {
 		return nil, errors.New("installer needs a dynamic client, an artifact source and a status writer")
@@ -168,6 +175,16 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	read, err := i.readComponents(ctx, kept)
 	if err != nil {
 		return nil, err
+	}
+
+	// Only the install round reports an unattributed component. The read is
+	// shared with the upgrade preflight, which writes nothing; a failed report is
+	// logged with its object and cause and retried by the next round, never
+	// stalling another component (KOSD-C-17).
+	for _, object := range read.unmanaged {
+		if err := i.reportUnmanagedComponent(ctx, object); err != nil {
+			i.logger().Error("report the unattributed system component", "component", object.GetName(), "uid", object.GetUID(), "error", err)
+		}
 	}
 
 	heldContributions := make(map[string]Loaded, len(blocked)+len(releases))
@@ -313,22 +330,26 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 }
 
 // componentRead is the live system component set one pass judges: the install
-// requests, the objects their status is written through, and the component
-// names still in the install set.
+// requests, the objects their status is written through, the component names
+// still in the install set, and the unattributed components the install pass
+// reports the diagnostic on.
 type componentRead struct {
-	requests []Request
-	objects  map[string]*unstructured.Unstructured
-	live     map[string]bool
+	requests  []Request
+	objects   map[string]*unstructured.Unstructured
+	live      map[string]bool
+	unmanaged []*unstructured.Unstructured
 }
 
 // readComponents lists the system components and builds the install requests
-// from them. A component without an attribution marker is not KOS's and is left
-// out; an adopted one joins the set with no package. held names the terminating
+// from them. A component without an attribution marker is not KOS's: it is left
+// out of the install set and collected so the install pass can report the
+// diagnostic on it; an
+// adopted one joins the set with no package. held names the terminating
 // components a dependent still holds, so a gate-released deletion has already
 // left the set. The install pass and the upgrade preflight share this read so
-// neither judges a component the other cannot see (C-17, C-55). A preflight runs
-// outside an install round and holds nothing: a component being deleted has left
-// the set and is no upgrade target.
+// neither judges a component the other cannot see (C-17, C-55). The read writes
+// nothing: the install pass reports the unattributed components, and a
+// preflight, which runs outside an install round, leaves them alone.
 func (i *Installer) readComponents(ctx context.Context, held map[string]bool) (componentRead, error) {
 	resource, err := i.resource()
 	if err != nil {
@@ -356,6 +377,15 @@ func (i *Installer) readComponents(ctx context.Context, held map[string]bool) (c
 			return componentRead{}, fmt.Errorf("component %s: %w", object.GetName(), err)
 		}
 		if attribution == markers.AttributionUnmanaged {
+			// A declined object stays untouched: its diagnostic is neither added,
+			// refreshed nor cleared (KOSD-C-02).
+			if _, declined := object.GetLabels()[markers.Declined]; declined {
+				continue
+			}
+			// The object is not KOS's, so no install request is built for it.
+			// It is collected for the one diagnostic KOSD-C-17 grants, and the
+			// read itself writes nothing (C-02, C-17).
+			read.unmanaged = append(read.unmanaged, object)
 			continue
 		}
 		request := Request{
@@ -398,6 +428,35 @@ func (i *Installer) readComponents(ctx context.Context, held map[string]bool) (c
 		read.objects[request.Name] = object
 	}
 	return read, nil
+}
+
+// reportUnmanagedComponent writes the one diagnostic KOSD-C-17 grants on an
+// unattributed SystemComponent: a Reconciled=False blocker, on the object the
+// caller observed, that says why creating it installed nothing and how to
+// recover (KOSD-C-02, KOSD-C-07, KOSD-C-17). The write touches only
+// status.conditions; phase, health, the other conditions and every business
+// field stay as they are, and an unchanged condition is not written again.
+func (i *Installer) reportUnmanagedComponent(ctx context.Context, object *unstructured.Unstructured) error {
+	existing := existingConditions(object)
+	conditions := state.Set(append([]metav1.Condition(nil), existing...),
+		state.Blocked(object.GetGeneration(), ReasonUnmanagedComponent, UnmanagedComponentMessage))
+	if slices.Equal(conditions, existing) {
+		return nil
+	}
+	document := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": api.Group + "/" + v1beta1.GroupVersion.Version,
+		"kind":       "SystemComponent",
+		"metadata": map[string]any{
+			"name":            object.GetName(),
+			"uid":             string(object.GetUID()),
+			"resourceVersion": object.GetResourceVersion(),
+		},
+		"status": map[string]any{"conditions": conditionsValue(conditions)},
+	}}
+	if _, err := i.Status.PatchStatusObserved(ctx, write.SubjectBackupReconciler, write.Session{}, document); err != nil {
+		return fmt.Errorf("write the unattributed condition: %w", err)
+	}
+	return nil
 }
 
 // retainPreferences records the declared fate of every active extension's
