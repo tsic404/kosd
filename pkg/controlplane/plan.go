@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -178,11 +179,38 @@ func (s *Server) buildPlan(ctx context.Context, judge context.Context, verb Verb
 				return nil, nil, nil, internal(StagePlan, "读取对象 "+object.Ref.String()+" 失败").about(object.Ref)
 			}
 			// A create under the set path is judged like a single-object create
-			// (C-12, C-59); the API writes the owner the seam returns (C-60).
+			// (C-12, C-59). The role decision comes first, on the fields the
+			// caller submitted: a session that may not write here learns that
+			// before any field of the package is validated, so the set path
+			// does not answer 400 where the single-object path answers 403
+			// (C-59). Materialization then lands the declared volume names, and
+			// the decision made on that final object is the one that stands, so
+			// the ownership rule judges the set that will be persisted in the
+			// namespace the application declares (C-32, C-60). The API writes
+			// the owner that decision returned.
 			item, failure := s.decide(judge, verb, object.Ref, object.Object.Object, nil)
 			if failure != nil {
 				return nil, nil, nil, s.refused(ctx, judge, item, object.Ref, verb, string(verb), failure)
 			}
+			added, failure := s.materializeApplicationVolumes(ctx, object.Object)
+			if failure != nil {
+				return nil, nil, nil, failure
+			}
+			item, failure = s.decide(judge, verb, object.Ref, object.Object.Object, nil)
+			if failure != nil {
+				return nil, nil, nil, s.refused(ctx, judge, item, object.Ref, verb, string(verb), failure)
+			}
+			// The decision judged the effective set; the objects behind those
+			// names are read only now, so a session that may not use them is
+			// refused as such instead of being told what exists (C-59, C-122).
+			effective, failure := volumeNamesOfObject(object.Object)
+			if failure != nil {
+				return nil, nil, nil, failure
+			}
+			if failure := s.refuseVolumeConflicts(ctx, object.Object, explicitVolumeNames(effective, added), added); failure != nil {
+				return nil, nil, nil, failure
+			}
+			object.materialized = added
 			// Only a create is an install: the entry judgement is skipped for
 			// objects the plan rewrites, exactly as the single-object update path
 			// does (C-24, C-33).
@@ -217,6 +245,14 @@ func (s *Server) buildPlan(ctx context.Context, judge context.Context, verb Verb
 				plan.Warnings = append(plan.Warnings, *warning)
 			}
 			continue
+		}
+		// Volumes are added by a set write, never removed: a replay of the
+		// manifest that installed the application keeps the set the installation
+		// materialized instead of dropping it (C-12, C-34). The merged set is
+		// what the write is decided on, so the references that land are the ones
+		// the ownership rule judged (C-59, C-60).
+		if failure := mergeStoredApplicationVolumes(object.Object, current.Object); failure != nil {
+			return nil, nil, nil, failure
 		}
 		item, failure := s.decide(judge, verb, object.Ref, object.Object.Object, current.Object)
 		if failure != nil {
@@ -602,6 +638,17 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 		grant := grants[planned.Ref.String()]
 		actor := s.actorOfGrant(ctx, grant)
 		if object.Type.IsKernel() {
+			// C-122's admission is judged again at the write: an accepted
+			// install does not land on a name that became a conflict since the
+			// plan read it, and an unreadable source still refuses the write.
+			effective, failure := volumeNamesOfObject(object.Object)
+			if failure == nil {
+				failure = s.refuseVolumeConflicts(ctx, object.Object, explicitVolumeNames(effective, object.materialized), object.materialized)
+			}
+			if failure != nil {
+				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
+				continue
+			}
 			if failure := s.judgeReferences(ctx, object.Object, nil); failure != nil {
 				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
 				continue
@@ -649,7 +696,54 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue
 		}
-		if _, failure := s.updateAt(ctx, object, current, ""); failure != nil {
+		// The stored set is re-read here, so a volume another writer added after
+		// the plan stays on the object instead of being replaced (C-05, C-12).
+		// That merge can name a volume the plan's decision never judged, and a
+		// version constraint protects only what moved after this read, so a
+		// final set that differs from the decided one is a stale plan: the
+		// write is refused and the caller replans, which judges the union
+		// (C-59, C-60). A change this merge does not touch still lands with the
+		// version just read.
+		decided, failure := volumeNamesOfObject(object.Object)
+		if failure != nil {
+			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+			continue
+		}
+		if failure := mergeStoredApplicationVolumes(object.Object, current.Object); failure != nil {
+			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+			continue
+		}
+		effective, failure := volumeNamesOfObject(object.Object)
+		if failure != nil {
+			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+			continue
+		}
+		if !slices.Equal(decided, effective) {
+			s.recordFailure(ctx, object, current.GetUID(), (&Error{
+				Code:      CodeConflict,
+				Message:   "对象 " + object.Ref.String() + " 在计划后新增了未经判定的卷引用，需重新计划",
+				Stage:     StageApply,
+				Retryable: true,
+			}).about(object.Ref))
+			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+			continue
+		}
+		// C-05: a field this request writes that another writer changed after
+		// the plan read the object is a conflict. The request is refused whole
+		// instead of overwriting that change; a disjoint change is carried into
+		// the write instead of being lost.
+		if object.stored != nil {
+			if path, shared := firstSharedChange(object.stored.Object, object.Object.Object, current.Object); shared {
+				s.recordFailure(ctx, object, current.GetUID(), stalePlanConflict(object, path))
+				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
+				continue
+			}
+			object = mergeConcurrentFields(object, current)
+		}
+		if _, failure := s.updateAt(ctx, object, current, current.GetResourceVersion()); failure != nil {
 			s.recordFailure(ctx, object, current.GetUID(), failure)
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue

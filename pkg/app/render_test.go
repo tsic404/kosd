@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
 )
@@ -240,5 +242,49 @@ func TestValidateDefinitionRejectsADigestMismatch(t *testing.T) {
 	spec.Package.Digest = app.DigestPrefix + strings.Repeat("0", 64)
 	if err := app.ValidateDefinition(spec); err == nil {
 		t.Fatal("a definition whose digest does not match its content was accepted")
+	}
+}
+
+// TestRender__ResolvesADeclaredVolumeToItsClaimName covers KOSD-TC-223's
+// render-side observable: the workload references the claim the declared volume
+// resolves to, and a binding a migration moved changes that reference (C-38,
+// C-40).
+func TestRender__ResolvesADeclaredVolumeToItsClaimName(t *testing.T) {
+	template := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Name }}
+  namespace: {{ .Namespace }}
+spec:
+  template:
+    spec:
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ index .Volumes "data" }}
+`
+	spec := v1beta1.ApplicationDefinitionSpec{Template: template}
+	claimName := func(t *testing.T, claims map[string]string) string {
+		t.Helper()
+		rendered, err := app.Render(spec, app.RenderInput{Name: "web", Namespace: "apps", Volumes: claims})
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if len(rendered) != 1 {
+			t.Fatalf("rendered %d objects, want one", len(rendered))
+		}
+		volumes, _, err := unstructured.NestedSlice(rendered[0].Object, "spec", "template", "spec", "volumes")
+		if err != nil || len(volumes) != 1 {
+			t.Fatalf("volumes = %v, %v; want one", volumes, err)
+		}
+		entry, _ := volumes[0].(map[string]any)
+		claim, _, _ := unstructured.NestedString(entry, "persistentVolumeClaim", "claimName")
+		return claim
+	}
+	if got := claimName(t, map[string]string{"data": "data"}); got != "data" {
+		t.Fatalf("claim name = %q, want the declared volume name", got)
+	}
+	if got := claimName(t, map[string]string{"data": "data-moved"}); got != "data-moved" {
+		t.Fatalf("claim name = %q, want the moved binding", got)
 	}
 }

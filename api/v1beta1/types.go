@@ -463,6 +463,11 @@ type ApplicationDefinitionSpec struct {
 	// materialized into an application at installation (C-67).
 	// +optional
 	Resources *ResourceRequirements `json:"resources,omitempty"`
+	// Volumes declares the volume names the definition materializes into an
+	// application at installation; each entry names a volume object in the
+	// application's declared namespace (C-32).
+	// +optional
+	Volumes []string `json:"volumes,omitempty"`
 }
 
 // PackageIdentity is the identity of a packaged artifact (C-32).
