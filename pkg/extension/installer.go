@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
+	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -153,10 +155,59 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	if i.Dynamic == nil || i.Artifacts == nil || i.Status == nil {
 		return nil, errors.New("installer needs a dynamic client, an artifact source and a status writer")
 	}
+	// Record the installation facts of the live components before the gate
+	// judges any deletion: a component whose record cannot be written is not a
+	// live substitute, and a component without a record is not served (C-102).
+	// This read ignores the gate's held set, so it sees every live component.
+	live, err := i.readComponents(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	// The inventory each component carries before this pass writes anything is
+	// the only state a rollback can restore: a snapshot taken after the
+	// pre-registration would restore the pre-registration itself (C-102).
+	previousRecords, snapshotErrors := i.readInventories(ctx, live.requests)
+	for index := range live.requests {
+		// A component whose standing record cannot be read cannot be taken back:
+		// it is not recorded and not served this round, so nothing it would have
+		// written can escape a rollback (C-102).
+		if failure, failed := snapshotErrors[live.requests[index].Name]; failed {
+			live.requests[index].RecordError = failure
+		}
+	}
+	recordErrors := i.recordInstallations(ctx, live.requests)
+	for name, failure := range snapshotErrors {
+		if _, known := recordErrors[name]; !known {
+			recordErrors[name] = failure
+		}
+	}
+	for index := range live.requests {
+		if failure, failed := recordErrors[live.requests[index].Name]; failed {
+			live.requests[index].RecordError = failure
+		}
+	}
+	// The served facts are written before anything is published: a component
+	// whose record cannot be written is not in service, so it is neither a
+	// provider nor a substitute for a capability this round (C-28, C-102). Only
+	// the components this pass actually serves are recorded, providers before
+	// their dependents, so a failure never leaves a downstream fact behind. The
+	// records standing before the pass are kept, because this first evaluation
+	// cannot see a held instance the gate may prefer over a live candidate.
+	_, serving, err := i.serve(ctx, live, live.requests, nil)
+	if err != nil {
+		return nil, err
+	}
 	// The gate runs first: a component whose deletion nothing blocks leaves the
 	// install set in this same pass, and one a dependent holds stays installed
 	// with the blocked condition already on it (C-17, C-48).
-	gate := &Gate{Dynamic: i.Dynamic, Resources: i.Resources, Status: i.Status, Artifacts: i.Artifacts, References: i.References}
+	gate := &Gate{
+		Dynamic:    i.Dynamic,
+		Resources:  i.Resources,
+		Status:     i.Status,
+		Artifacts:  i.Artifacts,
+		References: i.References,
+		Serving:    serving,
+	}
 	blocked, releases, err := gate.Reconcile(ctx)
 	if err != nil {
 		return nil, err
@@ -169,6 +220,39 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The first read and the first evaluation only cover the live components, so
+	// the snapshot above misses a deleting instance the gate keeps. Its inventory
+	// is read here, before the second evaluation records it, so a rollback can
+	// restore what the pass is about to write for it (C-102).
+	added := make([]Request, 0, len(read.requests))
+	for _, request := range read.requests {
+		if _, known := previousRecords[request.Name]; !known {
+			added = append(added, request)
+		}
+	}
+	if len(added) > 0 {
+		keptBefore, keptErrors := i.readInventories(ctx, added)
+		for name, before := range keptBefore {
+			previousRecords[name] = before
+		}
+		for name, failure := range keptErrors {
+			if _, known := recordErrors[name]; !known {
+				recordErrors[name] = failure
+			}
+			for index := range read.requests {
+				if read.requests[index].Name == name {
+					read.requests[index].RecordError = failure
+				}
+			}
+		}
+	}
+	// The second read builds fresh requests; keep the record outcome the gate
+	// already judged by, so the assessment excludes the same components.
+	for index := range read.requests {
+		if failure, failed := recordErrors[read.requests[index].Name]; failed {
+			read.requests[index].RecordError = failure
+		}
+	}
 
 	heldContributions := make(map[string]Loaded, len(blocked)+len(releases))
 	for _, held := range blocked {
@@ -177,6 +261,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		}
 	}
 	requests := read.requests
+	var writeErrors []error
 	var released *Release
 	for index := range releases {
 		if releases[index].Held != nil {
@@ -186,9 +271,16 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	if len(releases) > 0 {
 		released = &releases[0]
 	}
-	assessment := EvaluateHeld(requests, i.frameworks(), heldContributions)
-	if err := i.withholdUnservedClasses(ctx, &assessment); err != nil {
+	// The final set is recorded before it is published: a component the gate
+	// keeps is served here too, so every instance in the projection has the fact
+	// that names it and a failed write removes it from the projection instead of
+	// publishing it unrecorded (C-28, C-102).
+	assessment, _, err := i.serve(ctx, read, requests, heldContributions)
+	if err != nil {
 		return nil, err
+	}
+	if rollbackErr := i.rollbackUnpublished(ctx, previousRecords, assessment); rollbackErr != nil {
+		return nil, rollbackErr
 	}
 	i.applyControllerReadiness(ctx, &assessment)
 	// The projection after the release: the candidate's registered
@@ -201,7 +293,26 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 				remaining[name] = loaded
 			}
 		}
-		releasedAssessment = EvaluateHeld(requests, i.frameworks(), remaining)
+		// The process releases the old instance before this projection is
+		// published, so the components that only become eligible now must record
+		// their facts first: a released projection is recorded like any other
+		// (C-102).
+		releasedSnapshot, releasedSnapshotErrors := i.readInventories(ctx, requests)
+		_ = releasedSnapshot
+		for name, failure := range releasedSnapshotErrors {
+			if _, known := recordErrors[name]; !known {
+				recordErrors[name] = failure
+			}
+			for index := range requests {
+				if requests[index].Name == name {
+					requests[index].RecordError = failure
+				}
+			}
+		}
+		releasedAssessment, err = i.serveAssessment(ctx, read, requests, remaining, EvaluateHeld(requests, i.frameworks(), remaining))
+		if err != nil {
+			return nil, err
+		}
 	}
 	withdrawn := make(map[string]bool, len(requests))
 	for _, request := range requests {
@@ -217,7 +328,6 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// restarted it from the same first component every round once the client's
 	// request budget ran out mid-pass, which is the starvation the install
 	// channel must not have (C-28).
-	var writeErrors []error
 	for _, result := range assessment.Components {
 		object := read.objects[result.Name]
 		if object == nil {
@@ -226,22 +336,6 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		status := StatusFor(result, existingConditions(object))
 		if err := i.writeStatus(ctx, result.Name, status, object); err != nil {
 			writeErrors = append(writeErrors, err)
-		}
-		if result.HasVerifiedPackage {
-			// The inventory is the kernel's own registration, kept so a later
-			// unreadable declaration can still answer its dependency edges and
-			// name the data it must retain (C-102).
-			registered := Registered{
-				Identifier:    result.Identifier,
-				Contributions: result.Contributions,
-				Retention:     result.Retention,
-			}
-			if err := writeRegistered(ctx, i.Status, object.GetUID(), registered); err != nil {
-				// The inventory is the kernel's record for a later unreadable
-				// release; a failed write is retried by the next pass and must
-				// not stop the install that is serving the component now.
-				i.logger().Error("record contribution inventory", "component", result.Name, "error", err)
-			}
 		}
 		if result.HasVerifiedPackage && result.HasMetDependencies && isContributing(result) {
 			if err := i.registerProvider(ctx, result, object); err != nil {
@@ -287,6 +381,11 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		// immediately before this callback, so a referrer that arrived after the
 		// action was submitted still keeps the component and its contributions
 		// (C-101, C-102).
+		// publishedRelease records that the callback already handed the released
+		// projection out: an error after that point leaves the released facts
+		// online, so they may not be taken back as if nothing was published
+		// (C-102).
+		publishedRelease := false
 		withdraw := func() error {
 			if i.Publish == nil {
 				return errors.New("installer cannot withdraw a released component without a projection")
@@ -295,17 +394,57 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 				i.Controllers.SetEnabled(released.Name, false)
 			}
 			i.Publish(releasedAssessment.Registry)
+			publishedRelease = true
 			return gate.FinishRelease(ctx, released.Component)
 		}
 		judged, blocking, err := gate.CommitRelease(ctx, released.Component, withdraw)
 		if err != nil {
-			return nil, err
+			// The release did not finish. Before the callback the released
+			// projection never left the pass, so no record of it may stay; after
+			// the callback that projection is online and only the records it does
+			// not serve are taken back (C-102).
+			online := Assessment{}
+			if publishedRelease {
+				online = releasedAssessment
+			}
+			writeErrors = append(writeErrors, i.rollbackUnpublished(ctx, previousRecords, online))
+			return nil, errors.Join(append(writeErrors, err)...)
 		}
 		if !judged || len(blocking) > 0 {
+			// The release did not run, so the projection it would have published
+			// is not served: the facts written for it are taken back, and the
+			// components it would have made eligible keep the records they had
+			// (C-102).
+			// Every record this pass wrote outside the projection it returns is
+			// taken back to the inventory that stood before the pass: the released
+			// projection was recorded but never published, so nothing may keep a
+			// fact or a class handover that only it would have served (C-102).
+			// A rollback that could not finish leaves records that the returned
+			// projection does not serve, so the pass fails instead of handing out
+			// a projection that disagrees with what is stored (C-102).
+			if rollbackErr := i.rollbackUnpublished(ctx, previousRecords, assessment); rollbackErr != nil {
+				writeErrors = append(writeErrors, rollbackErr)
+				return nil, errors.Join(writeErrors...)
+			}
 			if err := gate.NoteReleaseBlocked(ctx, released.Component, blocking, released.Cause); err != nil {
 				return nil, err
 			}
 			return &Installation{components: assessment.Components, registry: assessment.Registry, declared: assessment.DeclaredObjectClasses}, errors.Join(writeErrors...)
+		}
+		// The retained pass recorded components the released projection leaves
+		// out (a registration that failed on the second evaluation, an instance
+		// the release withdraws), so those facts are taken back before the
+		// released projection is handed out. The released instance is not
+		// restored: the release cleared its inventory on purpose (C-102).
+		remaining := make(map[string]inventoryBefore, len(previousRecords))
+		for name, before := range previousRecords {
+			if name != released.Name {
+				remaining[name] = before
+			}
+		}
+		if rollbackErr := i.rollbackUnpublished(ctx, remaining, releasedAssessment); rollbackErr != nil {
+			writeErrors = append(writeErrors, rollbackErr)
+			return nil, errors.Join(writeErrors...)
 		}
 		return &Installation{components: releasedAssessment.Components, registry: releasedAssessment.Registry, declared: releasedAssessment.DeclaredObjectClasses}, errors.Join(writeErrors...)
 	}
@@ -791,4 +930,452 @@ func sameJSON(left, right any) bool {
 		return false
 	}
 	return string(leftEncoded) == string(rightEncoded)
+}
+
+// serve evaluates one component set and records the served facts of everything
+// it publishes, providers before their dependents (C-28, C-102). The two happen
+// together because either alone can lie: a projection without the fact that
+// names it is an instance the release cannot attribute, and a fact without the
+// projection claims service the round did not provide. A component whose fact
+// cannot be written leaves the served set for this round, because the next
+// evaluation no longer admits it, and the projection is rebuilt from that
+// reduced set before it is published.
+func (i *Installer) serve(ctx context.Context, read componentRead, requests []Request, held map[string]Loaded) (Assessment, map[string]bool, error) {
+	assessment, err := i.serveAssessment(ctx, read, requests, held, EvaluateHeld(requests, i.frameworks(), held))
+	if err != nil {
+		return Assessment{}, nil, err
+	}
+	serving := make(map[string]bool, len(assessment.Components))
+	for _, result := range assessment.Components {
+		serving[result.Name] = result.HasVerifiedPackage && result.HasMetDependencies && isContributing(result)
+	}
+	return assessment, serving, nil
+}
+
+// serveAssessment records the served facts of one evaluated set and returns the
+// set the write outcomes leave: a component whose fact cannot be written leaves
+// the set, the projection is rebuilt and the remaining facts are recorded again
+// (C-28, C-102). Both the pass and the projection a release publishes run
+// through it, so neither can publish an instance it did not record.
+func (i *Installer) serveAssessment(ctx context.Context, read componentRead, requests []Request, held map[string]Loaded, assessment Assessment) (Assessment, error) {
+	for round := 0; ; round++ {
+		if err := i.withholdUnservedClasses(ctx, &assessment); err != nil {
+			return Assessment{}, err
+		}
+		failures := i.recordServed(ctx, read, assessment)
+		if len(failures) == 0 || round >= len(requests) {
+			break
+		}
+		for index := range requests {
+			if failure, failed := failures[requests[index].Name]; failed {
+				requests[index].RecordError = failure
+			}
+		}
+		assessment = EvaluateHeld(requests, i.frameworks(), held)
+	}
+	return assessment, nil
+}
+
+// readInventories reads the inventory standing before the pass for every
+// component it may record, so a fact written for a component the final set does
+// not publish can be taken back (C-102).
+func (i *Installer) readInventories(ctx context.Context, requests []Request) (map[string]inventoryBefore, map[string]error) {
+	previous := make(map[string]inventoryBefore, len(requests))
+	failures := make(map[string]error)
+	for _, request := range requests {
+		registered, found, err := readRegistered(ctx, i.Dynamic, types.UID(request.UID))
+		if err != nil {
+			// Without the standing record this pass could not restore what it
+			// overwrote, so the component stays out of service this round.
+			failures[request.Name] = err
+			continue
+		}
+		previous[request.Name] = inventoryBefore{registered: registered, found: found, uid: types.UID(request.UID)}
+	}
+	return previous, failures
+}
+
+// restoreRegistered writes one component's inventory exactly as it stood before
+// the pass. It bypasses the rule that keeps a served record from being
+// downgraded, because the point here is to take back a served fact the round
+// wrote for a component it did not publish (C-102).
+func restoreRegistered(ctx context.Context, writer *write.Writer, uid types.UID, registered Registered) error {
+	if writer == nil || uid == "" {
+		return nil
+	}
+	stored, current, found, err := readRegisteredObject(ctx, writer.Dynamic, uid)
+	if err != nil {
+		return err
+	}
+	if found && attributionOf(stored) != markers.AttributionManaged {
+		// The record cannot be rewritten; leaving it is the closest state to the
+		// one it carried before the pass (C-02).
+		return nil
+	}
+	if found && reflect.DeepEqual(current, registered) {
+		return nil
+	}
+	encoded, err := json.Marshal(registered)
+	if err != nil {
+		return fmt.Errorf("encode the contribution inventory: %w", err)
+	}
+	document := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      ContributionName(uid),
+			"namespace": api.SystemNamespace,
+			"labels":    map[string]any{ContributionLabel: string(uid)},
+		},
+		"data": map[string]any{ContributionKey: string(encoded)},
+	}}
+	if _, err := writer.Apply(ctx, write.SubjectInstaller, write.Session{}, write.PartObject, document); err != nil {
+		return fmt.Errorf("restore the contribution inventory: %w", err)
+	}
+	return nil
+}
+
+// inventoryBefore is the record one component carried before the pass wrote it.
+type inventoryBefore struct {
+	registered Registered
+	found      bool
+	uid        types.UID
+}
+
+// rollbackUnpublished takes back the served facts of every component the final
+// set does not publish. The first evaluation cannot see a held instance the gate
+// keeps, so a candidate it served may lose its identifier to that instance and
+// must not keep a record of service it never gave: the record standing before
+// the pass is restored, and a record the pass created is removed (C-102).
+func (i *Installer) rollbackUnpublished(ctx context.Context, previous map[string]inventoryBefore, published Assessment) error {
+	var failures []error
+	kept := make(map[string]bool, len(published.Components))
+	for _, result := range published.Components {
+		// Only a component this round serves publishes a fact; one the final set
+		// leaves out (a duplicate, a missing dependency, a failed record) may not
+		// keep a record of service it did not give.
+		kept[result.Name] = result.HasVerifiedPackage && result.HasMetDependencies && isContributing(result)
+	}
+	expected := make(map[string]Registered, len(published.Components))
+	for _, result := range published.Components {
+		if !kept[result.Name] {
+			continue
+		}
+		expected[result.Name] = Registered{
+			Identifier:    result.Identifier,
+			Contributions: result.Contributions,
+			Dependencies:  result.Dependencies,
+			Retention:     result.Retention,
+			Served:        true,
+			Digest:        result.Digest,
+		}
+	}
+	for name, before := range previous {
+		if want, publishedNow := expected[name]; publishedNow {
+			// A component the round still publishes keeps the facts this
+			// projection serves: another projection's handover of its classes is
+			// not what it serves now, and an older inventory is not either
+			// (C-102).
+			current, found, err := readRegistered(ctx, i.Dynamic, before.uid)
+			if err == nil && found && sameRegisteredFacts(current, want) {
+				continue
+			}
+			if err := writeRegistered(ctx, i.Status, before.uid, want); err != nil {
+				failures = append(failures, fmt.Errorf("rewrite the contribution inventory of %s: %w", name, err))
+			}
+			continue
+		}
+		if before.found {
+			if err := restoreRegistered(ctx, i.Status, before.uid, before.registered); err != nil && !errors.Is(err, errInventoryUnmanaged) {
+				failures = append(failures, fmt.Errorf("restore the contribution inventory of %s: %w", name, err))
+			}
+			continue
+		}
+		if err := clearRegistered(ctx, i.Dynamic, i.Status, before.uid); err != nil {
+			failures = append(failures, fmt.Errorf("drop the unpublished inventory of %s: %w", name, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// recordServed writes the served facts of one evaluated set and returns the
+// components whose write failed. A component is recorded only after every
+// dependency this round records is already recorded: a dependency that fails
+// removes its dependents from service, so writing them first would leave a
+// served fact for a component the same round then stops serving (C-28, C-102).
+func (i *Installer) recordServed(ctx context.Context, read componentRead, assessment Assessment) map[string]error {
+	pending := make(map[string]ComponentResult, len(assessment.Components))
+	order := make([]string, 0, len(assessment.Components))
+	for _, result := range assessment.Components {
+		// Only a component whose contributions this round actually activated is
+		// served: a terminating one a dependent holds keeps its contributions
+		// through its record, and one whose dependencies never met served
+		// nothing to record (C-28, C-102).
+		if !result.HasVerifiedPackage || !result.HasMetDependencies || !isContributing(result) || read.objects[result.Name] == nil {
+			continue
+		}
+		pending[result.Name] = result
+		order = append(order, result.Name)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	sort.Strings(order)
+	byIdentifier := make(map[string]string, len(pending))
+	byCapability := make(map[string][]string, len(pending))
+	for name, result := range pending {
+		if result.Identifier != "" {
+			byIdentifier[result.Identifier] = name
+		}
+		for _, capability := range result.Contributions.Capabilities.Items {
+			byCapability[capability.Name] = append(byCapability[capability.Name], name)
+		}
+	}
+	recorded := make(map[string]bool, len(pending))
+	failures := make(map[string]error)
+	// skipped names the components this round will not record because a
+	// dependency of theirs is not recorded: their dependents are skipped too, so
+	// a failure is never mistaken for a cycle and written anyway (C-28).
+	skipped := make(map[string]bool, len(pending))
+	waiting := order
+	for len(waiting) > 0 {
+		next := make([]string, 0, len(waiting))
+		for _, name := range waiting {
+			obstructed, blocked := servedDependencyState(pending[name], pending, byIdentifier, byCapability, recorded, failures, skipped)
+			if blocked {
+				// The dependency failed, and the reduced set removes this
+				// component with it: recording it now would outlive the service.
+				skipped[name] = true
+				continue
+			}
+			if obstructed {
+				next = append(next, name)
+				continue
+			}
+			if err := i.recordServedFacts(ctx, read.objects[name], pending[name]); err != nil {
+				failures[name] = err
+				continue
+			}
+			recorded[name] = true
+		}
+		if len(next) == len(waiting) {
+			// Every remaining component waits on another one here. A real cycle
+			// leaves no order, but one that also waits on a provider that failed
+			// has nothing to serve: only the components whose whole closure is
+			// inside this waiting set are recorded by name (C-28).
+			hopeless := hopelessComponents(next, pending, byIdentifier, byCapability, failures, skipped)
+			for _, name := range next {
+				if hopeless[name] {
+					continue
+				}
+				if err := i.recordServedFacts(ctx, read.objects[name], pending[name]); err != nil {
+					failures[name] = err
+					continue
+				}
+				recorded[name] = true
+				// A component recorded here can unblock the ones that waited on
+				// it only in the next round; this round keeps them unrecorded.
+			}
+			break
+		}
+		waiting = next
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	return failures
+}
+
+// hopelessComponents names the components in one waiting set whose dependency
+// closure reaches a provider that failed or was skipped. They are not a cycle
+// with nothing else to wait for: writing them by name would give them a served
+// fact for a service their chain never provided (C-28).
+func hopelessComponents(waiting []string, pending map[string]ComponentResult, byIdentifier map[string]string, byCapability map[string][]string, failures map[string]error, skipped map[string]bool) map[string]bool {
+	inSet := make(map[string]bool, len(waiting))
+	for _, name := range waiting {
+		inSet[name] = true
+	}
+	hopeless := make(map[string]bool, len(waiting))
+	var reaches func(name string, seen map[string]bool) bool
+	reaches = func(name string, seen map[string]bool) bool {
+		if seen[name] {
+			return false
+		}
+		seen[name] = true
+		result := pending[name]
+		for _, requirement := range result.Dependencies.Components {
+			dependency, known := byIdentifier[requirement.Identifier]
+			if !known {
+				continue
+			}
+			if failures[dependency] != nil || skipped[dependency] {
+				return true
+			}
+			if reaches(dependency, seen) {
+				return true
+			}
+		}
+		for _, requirement := range result.Dependencies.Capabilities {
+			for _, provider := range byCapability[requirement.Name] {
+				if provider == name {
+					continue
+				}
+				if !contributesRequirement(Loaded{Identifier: pending[provider].Identifier, Contributions: pending[provider].Contributions}, requirement) {
+					continue
+				}
+				// A provider that already failed or was skipped anywhere in the
+				// round cannot serve this requirement, whether or not it is part
+				// of the waiting set (C-28).
+				if failures[provider] != nil || skipped[provider] {
+					return true
+				}
+				if !inSet[provider] {
+					continue
+				}
+				if reaches(provider, seen) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, name := range waiting {
+		hopeless[name] = reaches(name, map[string]bool{})
+	}
+	return hopeless
+}
+
+// servedDependencyState reports whether one component's served fact must wait
+// (obstructed) or must not be written at all (blocked) because a dependency of
+// it is recorded in this same round. A dependency outside the set being
+// recorded is answered by history and does not order this write.
+func servedDependencyState(result ComponentResult, pending map[string]ComponentResult, byIdentifier map[string]string, byCapability map[string][]string, recorded map[string]bool, failures map[string]error, skipped map[string]bool) (bool, bool) {
+	check := func(dependency string) (bool, bool) {
+		if _, inRound := pending[dependency]; !inRound {
+			return false, false
+		}
+		if _, failed := failures[dependency]; failed {
+			return true, true
+		}
+		if skipped[dependency] {
+			// Its own dependency is missing, so it will not serve either: this
+			// component cannot be recorded ahead of a service it never gets.
+			return true, true
+		}
+		return !recorded[dependency], false
+	}
+	obstructed := false
+	for _, requirement := range result.Dependencies.Components {
+		dependency, known := byIdentifier[requirement.Identifier]
+		if !known {
+			continue
+		}
+		wait, blocked := check(dependency)
+		if blocked {
+			return true, true
+		}
+		obstructed = obstructed || wait
+	}
+	for _, requirement := range result.Dependencies.Capabilities {
+		// Only the providers that satisfy the declared version can carry this
+		// requirement: another version of the same capability says nothing about
+		// whether it is met (C-28).
+		satisfying := make([]string, 0, len(byCapability[requirement.Name]))
+		for _, provider := range byCapability[requirement.Name] {
+			if provider == result.Name {
+				continue
+			}
+			if contributesRequirement(Loaded{Identifier: pending[provider].Identifier, Contributions: pending[provider].Contributions}, requirement) {
+				satisfying = append(satisfying, provider)
+			}
+		}
+		if len(satisfying) == 0 {
+			continue
+		}
+		servedHere := false
+		waitingHere := false
+		failedHere := false
+		for _, provider := range satisfying {
+			switch {
+			case recorded[provider]:
+				servedHere = true
+			case failures[provider] != nil || skipped[provider]:
+				failedHere = true
+			default:
+				waitingHere = true
+			}
+		}
+		switch {
+		case servedHere:
+			// A satisfying provider is recorded already, so another one failing
+			// this round does not decide this component.
+		case waitingHere:
+			// Another satisfying provider may still be recorded: wait for it.
+			obstructed = true
+		case failedHere:
+			return true, true
+		}
+	}
+	return obstructed, false
+}
+
+// recordServedFacts writes one component's served facts: the effective
+// contributions, the dependencies it registered, the digest it was served from
+// and the served flag that keeps a later release from attributing more
+// (C-102). An unchanged record is not rewritten.
+func (i *Installer) recordServedFacts(ctx context.Context, object *unstructured.Unstructured, result ComponentResult) error {
+	registered := Registered{
+		Identifier:    result.Identifier,
+		Contributions: result.Contributions,
+		Dependencies:  result.Dependencies,
+		Retention:     result.Retention,
+		Served:        true,
+		Digest:        result.Digest,
+	}
+	return writeRegistered(ctx, i.Status, object.GetUID(), registered)
+}
+
+// recordInstallations writes the pre-registration of every package that
+// verifies, and the installation epoch that bounds provable history. It runs
+// before the assessment serves anything, so an installation the kernel cannot
+// record never becomes a component the release has to attribute data to
+// (C-102). A package that fails to verify is left to the assessment, which
+// reports it on the component.
+func (i *Installer) recordInstallations(ctx context.Context, requests []Request) map[string]error {
+	// The epoch is the first moment this kernel recorded installations before
+	// serving them. A component created before it has no provable history, so a
+	// missing served record cannot prove it never served (C-102).
+	if _, _, err := ensureInstallationEpoch(ctx, i.Status); err != nil {
+		i.logger().Error("record the installation epoch", "error", err)
+	}
+	failures := make(map[string]error)
+	for index := range requests {
+		request := &requests[index]
+		if request.IsAdopted || request.Package == nil || request.FetchError != nil || request.RecordError != nil {
+			continue
+		}
+		artifact, err := request.Package.Verify()
+		if err != nil {
+			continue
+		}
+		loaded, err := artifact.Declaration.Load()
+		if err != nil {
+			continue
+		}
+		registered := Registered{
+			Identifier:    loaded.Identifier,
+			Contributions: loaded.Contributions,
+			Dependencies:  loaded.Dependencies,
+			Retention:     loaded.Retention,
+			Digest:        artifact.Digest,
+		}
+		if err := writeRegistered(ctx, i.Status, types.UID(request.UID), registered); err != nil {
+			// A record that cannot carry this round's facts keeps the component
+			// out of service instead of serving under a record naming something
+			// else; a record that already matches is not a failure (C-02, C-102).
+			request.RecordError = err
+			failures[request.Name] = err
+		}
+	}
+	return failures
 }

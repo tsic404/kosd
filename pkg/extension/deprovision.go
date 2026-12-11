@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,6 +40,16 @@ const (
 	// ReasonDeclarationUnreadable is the reason of an uninstall held by a
 	// structurally broken extension declaration (C-29).
 	ReasonDeclarationUnreadable = "DeclarationUnreadable"
+	// ReasonInstallationRecordMissing is the reason of an uninstall whose
+	// component served a verified package but left no registered inventory.
+	// The withdrawal has no recorded facts to settle, so it waits rather than
+	// claim the installation registered nothing (C-102).
+	ReasonInstallationRecordMissing = "InstallationRecordMissing"
+	// ReasonInstallationHistoryUnknown is the reason of an uninstall held
+	// because the installation boundary is unreadable or the component is not
+	// provably younger than it. Unlike the missing-record reason it is re-read
+	// every round, so a repaired boundary releases what it proves (C-102).
+	ReasonInstallationHistoryUnknown = "InstallationHistoryUnknown"
 )
 
 // Gate holds a deleting system component open while another object depends on
@@ -64,6 +76,17 @@ type Gate struct {
 	// the component (C-101, C-102). A nil value settles nothing and runs the
 	// release once the dependency scan is clear.
 	References ReferenceRelease
+	// Served answers the projection this kernel published, so the control plane
+	// judges a substitute against what is actually served rather than a record
+	// alone. A nil function leaves the judgement on the record; a function that
+	// has published nothing yet reports no serving component (C-28, C-101).
+	Served func() *Registry
+	// Serving names the live components whose contributions the current install
+	// pass actually serves: verified, recorded and contributing. A component
+	// whose served facts could not be written is not serving, so it is no
+	// substitute for a capability this round (C-28, C-102). The control plane
+	// leaves it nil and the gate reads the recorded facts instead.
+	Serving map[string]bool
 }
 
 // ReferenceRelease settles the pending writes of one component and runs its
@@ -153,22 +176,48 @@ func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, []Release, error) {
 			// (C-48). The component leaves the install set like any uninstall.
 			continue
 		}
+		if peers := declarationSet.unresolvedExcept(component.GetName()); len(peers) > 0 {
+			// Another live component has neither a readable declaration nor a
+			// recorded edge set, so it may name this component and the kernel
+			// cannot tell. The deletion waits while the rest of the round
+			// proceeds, and the peers are named so the block is actionable
+			// (C-28). A readable target keeps its declaration and version in
+			// service: only a target whose own declaration cannot be read is
+			// restored from its served record (C-102).
+			var held *Loaded
+			if _, broken := declarationSet.unreadable[component.GetName()]; broken {
+				registered, hasInventory, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+				if err != nil {
+					return nil, nil, err
+				}
+				if hasInventory && registered.ServedFacts() {
+					loaded := registered.Loaded()
+					held = &loaded
+				}
+			}
+			if err := g.blockUnreadablePeers(ctx, component, peers); err != nil {
+				return nil, nil, err
+			}
+			blocked = append(blocked, Blocked{Name: component.GetName(), Held: held})
+			continue
+		}
 		if cause, broken := declarationSet.unreadable[component.GetName()]; broken {
 			// The edges an unreadable declaration can no longer answer are read
-			// from the inventory its last readable declaration registered, so a
-			// known dependent still blocks the release (C-102). The same
-			// inventory keeps the component's contributions in service while the
-			// gate holds it.
+			// from the record its last readable declaration registered, so a
+			// known dependent still blocks the release (C-102). Only a record
+			// that recorded served facts keeps the component's contributions in
+			// service while the gate holds it.
 			registered, hasInventory, err := readRegistered(ctx, g.Dynamic, component.GetUID())
 			if err != nil {
 				return nil, nil, err
 			}
+			served := hasInventory && registered.ServedFacts()
 			var held *Loaded
-			if hasInventory {
+			if served {
 				loaded := registered.Loaded()
 				held = &loaded
 			}
-			refs, err := g.unreadableDependents(ctx, component.GetName(), declarationSet.readable, registered, hasInventory)
+			refs, err := g.unreadableDependents(ctx, component.GetName(), declarationSet.edges, declarationSet.serving, registered, hasInventory)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -184,37 +233,70 @@ func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, []Release, error) {
 			if err != nil {
 				return nil, nil, err
 			}
+			reason, message := ReasonDeclarationUnreadable, "卸载无法判定：扩展声明不可读："+cause.Error()
+			// History the kernel cannot prove is not "never served": a component
+			// created before the installation epoch, or one whose status still
+			// records a served package, may hold data the empty manifest would
+			// omit (C-102). The reason stays on the component, so a later round
+			// still reads the distinction after the pass rewrote the status.
+			// Two different reasons keep the release closed, and only one of them
+			// is a fact about this component. A status that once recorded a
+			// verified package is the component's own evidence, so it stays
+			// closed after the pass rewrites the status. A boundary that could not
+			// be read, or a component created at or before it, is unknown for
+			// this round only: re-reading a repaired boundary must let a provably
+			// never-served component finish, or a past outage would keep every
+			// release closed forever (C-102). Only a component created strictly
+			// after the boundary has a provable history; an equal timestamp is
+			// unknown, because the epoch has second precision.
+			componentMissing := !served && (installedRecorded(component) || blockedReason(component) == ReasonInstallationRecordMissing)
+			historyUnknown := !served && (!declarationSet.epochKnown || !component.GetCreationTimestamp().Time.After(declarationSet.epoch))
+			recordMissing := componentMissing || historyUnknown
+			switch {
+			case componentMissing:
+				reason = ReasonInstallationRecordMissing
+				message = "卸载无法判定：组件可能曾在未登记安装事实的内核上投产，已登记的贡献与保留数据无法核对"
+			case historyUnknown:
+				reason = ReasonInstallationHistoryUnknown
+				message = "卸载无法判定：组件创建于内核开始登记安装事实之前或该边界不可读，已登记的贡献与保留数据无法核对"
+			}
 			if !requested {
 				// Without the action the structural hold stays, however long
 				// the component has been deleting (C-102).
-				if err := g.blockUnreadable(ctx, component, cause); err != nil {
+				if err := g.blockUnreadableCause(ctx, component, reason, message); err != nil {
 					return nil, nil, err
 				}
 				blocked = append(blocked, Blocked{Name: component.GetName(), Held: held})
 				continue
 			}
-			if !hasInventory {
-				// The release needs the registered facts it can no longer read
-				// from the package; without them it stays closed (C-102).
-				if err := g.blockUnreadable(ctx, component, cause); err != nil {
+			if recordMissing {
+				// The action was accepted, but there is no recorded fact to
+				// settle: the release stays closed rather than under-record the
+				// data it cannot attribute (C-102).
+				if err := g.blockUnreadableCause(ctx, component, reason, message); err != nil {
 					return nil, nil, err
 				}
-				blocked = append(blocked, Blocked{Name: component.GetName()})
+				blocked = append(blocked, Blocked{Name: component.GetName(), Held: held})
 				continue
 			}
 			// One release per pass keeps the withdrawal's projection exact: the
 			// other ready components stay held with their registered inventory.
 			if len(releases) > 0 {
-				if err := g.blockUnreadable(ctx, component, cause); err != nil {
+				if err := g.blockUnreadableCause(ctx, component, reason, message); err != nil {
 					return nil, nil, err
 				}
 				blocked = append(blocked, Blocked{Name: component.GetName(), Held: held})
 				continue
 			}
+			// A component that never verified a package has no contribution to
+			// withdraw and no data it can attribute, so the accepted action has
+			// nothing left to settle and the finalizer goes (KOSD-C-102).
+			// Keeping it closed would leave the release without the terminal
+			// state the contract replaces the manual finalizer patch with.
 			releases = append(releases, Release{Name: component.GetName(), Component: component, Held: held, Cause: cause})
 			continue
 		}
-		refs, err := g.componentDependents(ctx, component.GetName(), declarationSet.readable)
+		refs, err := g.componentDependents(ctx, component.GetName(), declarationSet.edges, declarationSet.serving)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -238,7 +320,7 @@ func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, []Release, error) {
 // from the inventory its last readable declaration registered: without it the
 // edges a dependent names cannot be matched, and the release would run while a
 // known dependent still relies on the component (C-102).
-func (g *Gate) unreadableDependents(ctx context.Context, name string, declarations map[string]Loaded, registered Registered, found bool) ([]write.Ref, error) {
+func (g *Gate) unreadableDependents(ctx context.Context, name string, declarations map[string]Loaded, serving map[string]bool, registered Registered, found bool) ([]write.Ref, error) {
 	if !found {
 		return nil, nil
 	}
@@ -247,7 +329,7 @@ func (g *Gate) unreadableDependents(ctx context.Context, name string, declaratio
 		merged[other] = declaration
 	}
 	merged[name] = registered.Loaded()
-	return g.componentDependents(ctx, name, merged)
+	return g.componentDependents(ctx, name, merged, serving)
 }
 
 // releaseRequested reports whether the one-shot release record exists for the
@@ -333,7 +415,10 @@ func (g *Gate) FinishRelease(ctx context.Context, component *unstructured.Unstru
 		return err
 	}
 	residuals := make([]Residual, 0)
-	if found {
+	// Only a served record may attribute data. A pre-registration carries the
+	// declared classes of a component that never contributed, so enumerating
+	// them would write another component's objects into this manifest (C-102).
+	if found && registered.ServedFacts() {
 		residuals, err = retainedData(ctx, g.Dynamic, registered.Contributions.ObjectClasses)
 		if err != nil {
 			return err
@@ -403,11 +488,19 @@ func (g *Gate) JudgeRelease(ctx context.Context, name string) (controlplane.Comp
 	if err != nil {
 		return controlplane.ComponentReleaseVerdict{}, err
 	}
-	refs, err := g.unreadableDependents(ctx, name, declarationSet.readable, registered, hasInventory)
+	refs, err := g.unreadableDependents(ctx, name, declarationSet.edges, declarationSet.serving, registered, hasInventory)
 	if err != nil {
 		return controlplane.ComponentReleaseVerdict{}, err
 	}
 	refs = orderedRefs(append(dependentsOf(endpoints)[name], refs...))
+	// A live component whose edges no record answers may depend on the target:
+	// releasing would run while a known dependent cannot be named (C-28).
+	for _, peer := range declarationSet.unresolvedExcept(name) {
+		refs = append(refs, write.Ref{
+			Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: "SystemComponent", Name: peer,
+		})
+	}
+	refs = orderedRefs(refs)
 	if len(refs) > 0 {
 		dependents := make([]controlplane.ObjectRef, 0, len(refs))
 		for _, ref := range refs {
@@ -424,23 +517,91 @@ func (g *Gate) JudgeRelease(ctx context.Context, name string) (controlplane.Comp
 }
 
 // declarationSet is what the gate could read from the live components: the
-// loaded declarations and the permanent parse/load errors that block only their
-// own deleting component.
+// loaded declarations, the permanent parse/load errors that block only their
+// own deleting component, and the registered facts that answer the edges of a
+// component whose declaration cannot be read.
 type declarationSet struct {
 	readable   map[string]Loaded
 	unreadable map[string]error
+	// edges answers the dependency scan for every live component one record
+	// still describes: a readable declaration, or the inventory whose edges
+	// were recorded (C-102). An inventory from before the edges were recorded
+	// answers no edge, so its component stays unresolved instead.
+	edges map[string]Loaded
+	// serving names the components whose contributions this round actually
+	// serves. A registered inventory is not a serving component: its classes and
+	// capabilities are not served while its declaration cannot be read (C-28).
+	serving map[string]bool
+	// unresolved names the live components whose edges no record answers. A
+	// deletion cannot be judged while one of them exists, because it may name
+	// the target as a dependency and the kernel cannot tell (C-28).
+	unresolved map[string]bool
+	// epoch is the moment this kernel began recording installations before
+	// serving them, and epochKnown reports that the record could be read. A
+	// component created before it, or one read while the boundary is unknown,
+	// has no provable history (C-102).
+	epoch      time.Time
+	epochKnown bool
+}
+
+// unresolvedExcept returns the live components other than the target whose
+// edges no record answers, ordered so the same set always renders the same
+// message.
+func (d declarationSet) unresolvedExcept(name string) []string {
+	peers := make([]string, 0, len(d.unresolved))
+	for other := range d.unresolved {
+		if other == name {
+			continue
+		}
+		peers = append(peers, other)
+	}
+	sort.Strings(peers)
+	return peers
+}
+
+// recordUnreadable keeps one component's unreadable declaration against itself
+// and adds what its inventory still answers to the dependency scan. A live
+// component with neither a readable declaration nor a recorded edge set is
+// marked unresolved: its edges are unknown, so no other deletion is judged
+// blind (C-28). A deleting component contributes no such peer, because it is
+// leaving the install set and its own uninstall is judged in its own branch
+// (C-29).
+func (s declarationSet) recordUnreadable(ctx context.Context, client dynamic.Interface, component *unstructured.Unstructured, cause error) {
+	s.unreadable[component.GetName()] = cause
+	if component.GetDeletionTimestamp() != nil {
+		return
+	}
+	registered, found, err := readRegistered(ctx, client, component.GetUID())
+	if err != nil || !found || !registered.EdgesRecorded {
+		// An inventory written before edges were recorded cannot tell "no edge"
+		// from "not recorded", so the component stays unresolved (C-28).
+		s.unresolved[component.GetName()] = true
+		return
+	}
+	s.edges[component.GetName()] = registered.Loaded()
 }
 
 // declarations reads the declaration of every live component that names a
-// package. A fetch failure is transient, so the whole round retries; a package
-// that parses or loads into no usable declaration is structurally broken and is
-// recorded against its component, whose own deletion then waits while every
-// other component proceeds (C-29). Without a deletion no declaration is needed.
+// package. A package that cannot be fetched, parsed or loaded is recorded
+// against its own component, whose deletion then waits while every other
+// component proceeds (C-29, KOSD-C-102): one unreadable package must not decide
+// the status of the whole install set (C-28). Without a deletion no declaration
+// is needed.
 func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unstructured) (declarationSet, error) {
+	// An unreadable or malformed epoch leaves the boundary unknown for every
+	// component: the deletion stays closed with the missing-record reason while
+	// the rest of the round proceeds (C-28, C-102).
+	epoch, epochKnown, _ := readInstallationEpoch(ctx, g.Dynamic)
 	set := declarationSet{
 		readable:   make(map[string]Loaded, len(components)),
 		unreadable: make(map[string]error),
+		edges:      make(map[string]Loaded, len(components)),
+		serving:    make(map[string]bool, len(components)),
+		unresolved: make(map[string]bool),
+		epoch:      epoch,
+		epochKnown: epochKnown,
 	}
+	claims := make(map[string]claim, len(components))
 	if !hasDeletion(components) {
 		return set, nil
 	}
@@ -457,7 +618,7 @@ func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unst
 		}
 		reference, _, err := unstructured.NestedString(component.Object, "spec", "package", "reference")
 		if err != nil {
-			set.unreadable[component.GetName()] = fmt.Errorf("read spec.package.reference: %w", err)
+			set.recordUnreadable(ctx, g.Dynamic, component, fmt.Errorf("read spec.package.reference: %w", err))
 			continue
 		}
 		if reference == "" {
@@ -465,21 +626,173 @@ func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unst
 		}
 		content, err := g.Artifacts.Fetch(ctx, reference)
 		if err != nil {
-			return declarationSet{}, fmt.Errorf("component %s: read package %q: %w", component.GetName(), reference, err)
+			// The package is unreadable for this component alone: aborting here
+			// withheld every other component's status for as long as one bad
+			// reference existed (C-28). Its deletion shows the cause and waits
+			// for the one-shot release of KOSD-C-102.
+			set.recordUnreadable(ctx, g.Dynamic, component, fmt.Errorf("read package %q: %w", reference, err))
+			continue
 		}
-		artifact, err := Read(content)
+		declared, _, err := unstructured.NestedString(component.Object, "spec", "package", "digest")
 		if err != nil {
-			set.unreadable[component.GetName()] = err
+			set.recordUnreadable(ctx, g.Dynamic, component, fmt.Errorf("read spec.package.digest: %w", err))
+			continue
+		}
+		// The bytes on disk must be the package the spec names: a record that
+		// names the same digest proves what the component once declared, never
+		// what it would serve now (C-28, C-102).
+		artifact, err := Package{Reference: reference, Digest: declared, Content: content}.Verify()
+		if err != nil {
+			set.recordUnreadable(ctx, g.Dynamic, component, err)
 			continue
 		}
 		loaded, err := artifact.Declaration.Load()
 		if err != nil {
-			set.unreadable[component.GetName()] = err
+			set.recordUnreadable(ctx, g.Dynamic, component, err)
 			continue
 		}
 		set.readable[component.GetName()] = loaded
+		set.edges[component.GetName()] = loaded
+		// A readable declaration is a candidate, not yet a serving component: it
+		// counts as a substitute only once this pass proves it serves (C-28).
+		set.serving[component.GetName()] = g.serves(ctx, component, loaded)
+		if component.GetDeletionTimestamp() != nil && !hasFinalizer(component, ComponentFinalizer) {
+			// A deleting instance the gate cannot hold does not keep the
+			// identifier, even when its declaration is still readable (C-48).
+			continue
+		}
+		claims[component.GetName()] = claim{identifier: loaded.Identifier, created: component.GetCreationTimestamp().Time}
+	}
+	// A live candidate whose identifier is claimed by an older live instance is
+	// not in service: the evaluation prefers the older instance and the candidate
+	// loses the identifier, so releasing a deletion on it would publish a
+	// substitute that the same round withdraws (C-28, C-102).
+	// A deleting, unreadable instance the gate restores from its record keeps the
+	// identifier it registered: a live candidate with the same identifier and a
+	// later creation is not the instance this round serves (C-28, C-102).
+	for name := range set.unreadable {
+		for _, component := range components {
+			if component.GetName() != name || component.GetDeletionTimestamp() == nil {
+				continue
+			}
+			if !hasFinalizer(component, ComponentFinalizer) {
+				// Without the KOS finalizer the gate cannot hold this instance, so
+				// its history does not keep a live candidate out of service (C-48).
+				continue
+			}
+			registered, found, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+			if err != nil || !found || !registered.ServedFacts() {
+				// A pre-registration is not a history of service: it does not keep
+				// the identifier once a real substitute serves it (C-102).
+				continue
+			}
+			claims[name] = claim{identifier: registered.Loaded().Identifier, created: component.GetCreationTimestamp().Time}
+		}
+	}
+	winner := make(map[string]string, len(claims))
+	for name, heldClaim := range claims {
+		if heldClaim.identifier == "" {
+			continue
+		}
+		best, known := winner[heldClaim.identifier]
+		if !known {
+			winner[heldClaim.identifier] = name
+			continue
+		}
+		other := claims[best]
+		if heldClaim.created.Before(other.created) || (heldClaim.created.Equal(other.created) && name < best) {
+			winner[heldClaim.identifier] = name
+		}
+	}
+	for name, heldClaim := range claims {
+		if heldClaim.identifier != "" && winner[heldClaim.identifier] != name {
+			set.serving[name] = false
+		}
 	}
 	return set, nil
+}
+
+// claim is one component's right to an extension identifier, taken from its
+// readable declaration or the record it registered.
+type claim struct {
+	identifier string
+	created    time.Time
+}
+
+// serves reports whether one readable component really serves this round. The
+// install pass answers from its own assessment of the live set; the control
+// plane has no such table, so the recorded facts decide there: the record must
+// prove service and name the digest the spec currently declares, because a
+// pre-registration, a record of another package and an old inventory cannot
+// stand in for the target (C-101, C-102).
+func (g *Gate) serves(ctx context.Context, component *unstructured.Unstructured, loaded Loaded) bool {
+	name := component.GetName()
+	if g.Serving != nil {
+		return g.Serving[name]
+	}
+	// A disable that already took effect withdrew every contribution, so the
+	// record of an earlier service no longer describes this cluster (C-28).
+	if phase, _, err := unstructured.NestedString(component.Object, "status", "phase"); err == nil && phase == PhaseDisabled {
+		return false
+	}
+	declared, _, err := unstructured.NestedString(component.Object, "spec", "package", "digest")
+	if err != nil || declared == "" {
+		return false
+	}
+	registered, found, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+	if err != nil || !found {
+		return false
+	}
+	if !registered.ServedFacts() || registered.Digest != declared {
+		return false
+	}
+	if g.Served != nil {
+		// The projection is what this kernel serves, and it belongs to one
+		// install instance: another component carrying the same identifier has
+		// its own UID, and its classes are not this one's (C-28, C-101).
+		registry := g.Served()
+		if registry == nil || !registry.IsActive(loaded.Identifier) {
+			return false
+		}
+		classes := 0
+		for _, class := range loaded.Contributions.ObjectClasses {
+			classes++
+			install, found := registry.InstallOf(class.Group, class.Kind)
+			if !found || install.UID != string(component.GetUID()) {
+				continue
+			}
+			// The instance must serve the package this component declares now: an
+			// older build of the same instance does not stand in for it (C-102).
+			if install.Declaration == "" || install.Declaration != declared {
+				continue
+			}
+			return true
+		}
+		if classes > 0 {
+			return false
+		}
+		// A declaration with no object class carries capabilities only, so the
+		// capability that makes it a substitute has to be served by the
+		// projection, not merely an identifier the registry marks active (C-28).
+		// The capability has to be served by this instance: the target's own
+		// capability in the projection is not the candidate's (C-28).
+		for _, capability := range loaded.Contributions.Capabilities.Items {
+			for _, owner := range registry.CapabilityServedBy(capability.Name, capability.Version) {
+				if owner.UID != string(component.GetUID()) {
+					continue
+				}
+				// The projected instance must serve the package declared now: a
+				// build it served before, or one whose package the projection
+				// does not name, does not stand in for this one (C-102).
+				if owner.Digest == "" || owner.Digest != declared {
+					continue
+				}
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // hasDeletion reports whether any live component carries a deletion timestamp.
@@ -495,8 +808,8 @@ func hasDeletion(components []*unstructured.Unstructured) bool {
 // componentDependents returns every edge that keeps one component installed:
 // dependent components, extension objects referencing its classes, and the
 // applications and Providers that require its capabilities (C-28, C-29).
-func (g *Gate) componentDependents(ctx context.Context, name string, declarations map[string]Loaded) ([]write.Ref, error) {
-	refs := componentDependents(name, declarations)
+func (g *Gate) componentDependents(ctx context.Context, name string, declarations map[string]Loaded, serving map[string]bool) ([]write.Ref, error) {
+	refs := componentDependents(name, declarations, serving)
 	target, known := declarations[name]
 	if !known {
 		return refs, nil
@@ -679,6 +992,14 @@ func (g *Gate) clearBlocked(ctx context.Context, component *unstructured.Unstruc
 // own declaration cannot be parsed or loaded. The error is permanent until the
 // package changes, so it holds this deletion and lets the round continue (C-29).
 func (g *Gate) blockUnreadable(ctx context.Context, component *unstructured.Unstructured, cause error) error {
+	return g.blockUnreadableCause(ctx, component, ReasonDeclarationUnreadable,
+		"卸载无法判定：扩展声明不可读："+cause.Error())
+}
+
+// blockUnreadableCause writes the blocked condition with the reason and message
+// the round judged, so a missing installation record and an unreadable
+// declaration stay distinguishable on the component (C-102).
+func (g *Gate) blockUnreadableCause(ctx context.Context, component *unstructured.Unstructured, reason, message string) error {
 	status, err := statusOf(component)
 	if err != nil {
 		return err
@@ -687,10 +1008,61 @@ func (g *Gate) blockUnreadable(ctx context.Context, component *unstructured.Unst
 	if err != nil {
 		return fmt.Errorf("component %s: %w", component.GetName(), err)
 	}
-	condition := state.Condition(ConditionDeprovisionBlocked, metav1.ConditionTrue, component.GetGeneration(),
-		ReasonDeclarationUnreadable, "卸载无法判定：扩展声明不可读："+cause.Error())
+	condition := state.Condition(ConditionDeprovisionBlocked, metav1.ConditionTrue, component.GetGeneration(), reason, message)
 	status["conditions"] = conditionsValue(state.Set(conditions, condition))
 	return g.applyStatus(ctx, component, status)
+}
+
+// blockUnreadablePeers holds a deletion whose dependents cannot be enumerated
+// because other live components have neither a readable declaration nor a
+// registered inventory. The peers are named, so the block is actionable
+// (C-28).
+func (g *Gate) blockUnreadablePeers(ctx context.Context, component *unstructured.Unstructured, peers []string) error {
+	return g.blockUnreadableCause(ctx, component, ReasonDeclarationUnreadable,
+		"卸载无法判定：依赖者无法枚举，"+strings.Join(peers, "、")+" 的声明不可读且无登记清单")
+}
+
+// installedRecorded reports whether the stored status says a package verified,
+// which is the kernel's own statement that it served this component. The gate
+// runs before the pass rewrites the status, so the first round after a package
+// becomes unreadable still reads the installation's record (C-102).
+func installedRecorded(component *unstructured.Unstructured) bool {
+	conditions, err := storedConditions(component)
+	if err != nil {
+		return false
+	}
+	for _, condition := range conditions {
+		if condition.Type == ConditionPackageVerified && condition.Status == metav1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
+
+// blockedReason returns the stored DeprovisionBlocked reason. A component whose
+// own status once recorded a served package keeps that evidence after the pass
+// rewrites the status, because the fact is about the installation, not about
+// this round (C-102).
+func blockedReason(component *unstructured.Unstructured) string {
+	conditions, err := storedConditions(component)
+	if err != nil {
+		return ""
+	}
+	for _, condition := range conditions {
+		if condition.Type == ConditionDeprovisionBlocked && condition.Status == metav1.ConditionTrue {
+			return condition.Reason
+		}
+	}
+	return ""
+}
+
+// storedConditions decodes the conditions of one component's stored status.
+func storedConditions(component *unstructured.Unstructured) ([]metav1.Condition, error) {
+	status, err := statusOf(component)
+	if err != nil {
+		return nil, err
+	}
+	return conditionsFrom(status["conditions"])
 }
 
 // statusOf reads the stored status map; an object without one starts empty, so

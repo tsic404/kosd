@@ -79,9 +79,10 @@ func TestGateReconcile__releases_one_unreadable_component_per_pass(t *testing.T)
 	}
 }
 
-// KOSD-TC-111 / KOSD-C-102: a release stays closed when the package is
-// unreadable and no inventory records the facts it would withdraw.
-func TestGateReconcile__holds_an_unreadable_release_without_its_inventory(t *testing.T) {
+// KOSD-TC-111 / KOSD-C-102: a component that never registered an inventory has
+// nothing to withdraw, so its accepted release reaches the terminal state
+// instead of waiting for facts that never existed.
+func TestGateReconcile__releases_an_unreadable_component_without_its_inventory(t *testing.T) {
 	artifacts := MemoryArtifacts{}
 	content, digest, err := Pack(Declaration{}, nil)
 	if err != nil {
@@ -96,15 +97,17 @@ func TestGateReconcile__holds_an_unreadable_release_without_its_inventory(t *tes
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if len(releases) != 0 || len(blocked) != 1 || blocked[0].Name != "broken" {
-		t.Fatalf("releases = %+v, blocked = %+v, want the release kept closed", releases, blocked)
+	if len(blocked) != 0 || len(releases) != 1 || releases[0].Name != "broken" {
+		t.Fatalf("releases = %+v, blocked = %+v, want the release to run", releases, blocked)
 	}
-	if blocked[0].Held != nil {
-		t.Fatalf("held inventory = %+v, want none recorded", blocked[0].Held)
+	if releases[0].Held != nil {
+		t.Fatalf("held inventory = %+v, want none recorded", releases[0].Held)
 	}
-	condition := gateCondition(gateConditions(t, client, "broken"), ConditionDeprovisionBlocked)
-	if condition == nil || condition.Reason != ReasonDeclarationUnreadable {
-		t.Fatalf("condition = %+v, want the unreadable declaration named", condition)
+	if err := gate.FinishRelease(context.Background(), releases[0].Component); err != nil {
+		t.Fatalf("finish the release: %v", err)
+	}
+	if stored := gateStoredComponent(t, client, "broken"); hasFinalizer(stored, ComponentFinalizer) {
+		t.Fatal("the released component kept the finalizer that made the deletion hang")
 	}
 }
 

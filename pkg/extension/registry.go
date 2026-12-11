@@ -35,7 +35,10 @@ type Registry struct {
 	identifiers map[string]bool
 	declaredBy  map[GroupKind]string
 	installs    map[GroupKind]ClassInstall
-	writers     map[GroupKind][]write.Role
+	// capabilityOwners maps one served capability to the install instance that
+	// carries it, so a surface can tell whose package serves it (C-18, C-28).
+	capabilityOwners map[string][]ServedCapability
+	writers          map[GroupKind][]write.Role
 	// reads maps an extension identifier to the read permissions it declares
 	// (KOSD-C-85).
 	reads map[string][]access.DeclaredRead
@@ -326,6 +329,29 @@ func (r *Registry) Capabilities() []Capability {
 	return append(capabilities, r.capabilities...)
 }
 
+// capabilityKey names one capability version.
+func capabilityKey(name, version string) string {
+	return name + "\x00" + version
+}
+
+// ServedCapability names the install instance one served capability belongs to
+// and the package digest it was served from.
+type ServedCapability struct {
+	UID    string
+	Digest string
+}
+
+// CapabilityServedBy lists the install instances that serve one capability, so a
+// caller can tell an instance's own contribution apart from another's and from
+// the kernel baseline (C-28). Several instances may serve the same capability
+// version at once.
+func (r *Registry) CapabilityServedBy(name, version string) []ServedCapability {
+	if r == nil {
+		return nil
+	}
+	return r.capabilityOwners[capabilityKey(name, version)]
+}
+
 // Capability resolves one catalogue entry by name and version.
 func (r *Registry) Capability(name, version string) (Capability, bool) {
 	if r == nil {
@@ -444,15 +470,16 @@ type activated struct {
 // component after conflicts.
 func buildRegistry(components []activated) (*Registry, map[string]Contributions, map[string][]ClassProblem) {
 	registry := &Registry{
-		classes:        map[GroupKind]ObjectClass{},
-		preferenceKeys: map[string][]string{},
-		identifiers:    map[string]bool{},
-		declaredBy:     map[GroupKind]string{},
-		installs:       map[GroupKind]ClassInstall{},
-		writers:        map[GroupKind][]write.Role{},
-		reads:          map[string][]access.DeclaredRead{},
-		appOrigins:     map[string]map[string]string{},
-		appInstances:   map[string]map[string]string{},
+		classes:          map[GroupKind]ObjectClass{},
+		preferenceKeys:   map[string][]string{},
+		identifiers:      map[string]bool{},
+		declaredBy:       map[GroupKind]string{},
+		installs:         map[GroupKind]ClassInstall{},
+		capabilityOwners: map[string][]ServedCapability{},
+		writers:          map[GroupKind][]write.Role{},
+		reads:            map[string][]access.DeclaredRead{},
+		appOrigins:       map[string]map[string]string{},
+		appInstances:     map[string]map[string]string{},
 	}
 	conflicts := map[string][]ClassProblem{}
 	effective := make(map[string]Contributions, len(components))
@@ -572,6 +599,10 @@ func buildRegistry(components []activated) (*Registry, map[string]Contributions,
 		entry.CatalogueSources = keptSources
 		effective[component.name] = entry
 		registry.capabilities = append(registry.capabilities, entry.Capabilities.Items...)
+		for _, capability := range entry.Capabilities.Items {
+			key := capabilityKey(capability.Name, capability.Version)
+			registry.capabilityOwners[key] = append(registry.capabilityOwners[key], ServedCapability{UID: component.uid, Digest: component.digest})
+		}
 		registry.pages = append(registry.pages, entry.Pages...)
 		registry.settings = append(registry.settings, entry.Settings...)
 		registry.sources = append(registry.sources, keptSources...)
