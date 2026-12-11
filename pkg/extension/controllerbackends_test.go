@@ -94,8 +94,15 @@ func controllerDeclaration(identifier string) Declaration {
 // SystemComponent that names it.
 func controllerBackendComponent(t *testing.T, name string, artifacts MemoryArtifacts) *unstructured.Unstructured {
 	t.Helper()
+	return controllerBackendComponentOf(t, name, controllerDeclaration("example."+name), artifacts)
+}
+
+// controllerBackendComponentOf stores one verified package with the supplied
+// declaration and returns the SystemComponent that names it.
+func controllerBackendComponentOf(t *testing.T, name string, declaration Declaration, artifacts MemoryArtifacts) *unstructured.Unstructured {
+	t.Helper()
 	reference := "test://" + name
-	content, digest, err := Pack(controllerDeclaration("example."+name), nil)
+	content, digest, err := Pack(declaration, nil)
 	if err != nil {
 		t.Fatalf("pack %s: %v", name, err)
 	}
@@ -111,6 +118,18 @@ func controllerBackendComponent(t *testing.T, name string, artifacts MemoryArtif
 		"spec":   map[string]any{"package": map[string]any{"reference": reference, "digest": digest}},
 		"status": map[string]any{"phase": PhaseReady},
 	}}
+}
+
+// controllerReadDeclaration is one extension whose contribution declares the
+// kernel's event class as a read, the way the delivery controller declares the
+// event window it matches (KOSD-C-118).
+func controllerReadDeclaration(identifier string) Declaration {
+	declaration := controllerDeclaration(identifier)
+	declaration.Permissions = []Permission{{
+		Contribution: "widget",
+		ReadScope:    ReadScope{Groups: []string{""}, Kinds: []GroupKind{{Kind: "Event"}}},
+	}}
+	return declaration
 }
 
 // controllerBackendOptions is one round's installation identity.
@@ -372,6 +391,95 @@ func TestReconcileControllerBackends__registers_a_denied_account_unverified(t *t
 	}
 }
 
+// eventReadReactor answers the permission questions of one round: it denies
+// only events/list in the approved application namespace when denyList is set,
+// allows every other question, and records what was asked.
+func eventReadReactor(denyList bool, questions *[]map[string]string) clienttesting.ReactionFunc {
+	return func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create, ok := action.(clienttesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		review, ok := create.GetObject().(*unstructured.Unstructured)
+		if !ok {
+			return false, nil, nil
+		}
+		resource, _, _ := unstructured.NestedString(review.Object, "spec", "resourceAttributes", "resource")
+		verb, _, _ := unstructured.NestedString(review.Object, "spec", "resourceAttributes", "verb")
+		namespace, _, _ := unstructured.NestedString(review.Object, "spec", "resourceAttributes", "namespace")
+		user, _, _ := unstructured.NestedString(review.Object, "spec", "user")
+		*questions = append(*questions, map[string]string{
+			"resource": resource, "verb": verb, "namespace": namespace, "user": user,
+		})
+		answered := review.DeepCopy()
+		allowed := !(denyList && resource == "events" && verb == "list" && namespace == "team-a")
+		answered.Object["status"] = map[string]any{"allowed": allowed}
+		return true, answered, nil
+	}
+}
+
+// askedEventList asserts the round asked the backend's own account about
+// listing events in the approved application namespace, so a pass cannot come
+// from asking a different identity or scope (KOSD-C-118).
+func askedEventList(t *testing.T, questions []map[string]string) {
+	t.Helper()
+	for _, question := range questions {
+		if question["resource"] != "events" || question["verb"] != "list" || question["namespace"] != "team-a" {
+			continue
+		}
+		if question["user"] != "system:serviceaccount:kos-system:kos-notification-controller" {
+			t.Fatalf("the read question asked as %q, want the backend's own account", question["user"])
+		}
+		return
+	}
+	t.Fatalf("the round never asked about events/list in the approved namespace: %v", questions)
+}
+
+// TestReconcileControllerBackends__registers_a_denied_event_list_read_unverified
+// pins KOSD-C-118 in the production round: a package declaring the kernel's
+// event class reads it through the installation's grants, and when the backend
+// account may not list those events in an approved namespace the registration
+// records the backend unverified instead of claiming coverage (KOSD-C-107,
+// KOSD-C-108).
+func TestReconcileControllerBackends__registers_a_denied_event_list_read_unverified(t *testing.T) {
+	artifacts := MemoryArtifacts{}
+	component := controllerBackendComponentOf(t, "kos-notification",
+		controllerReadDeclaration("example.kos-notification"), artifacts)
+	client := controllerBackendClient(component)
+	var questions []map[string]string
+	client.PrependReactor("create", "subjectaccessreviews", eventReadReactor(true, &questions))
+	if err := ReconcileControllerBackends(context.Background(), client, controllerBackendOptions(artifacts)); err != nil {
+		t.Fatalf("round: %v", err)
+	}
+	entries := registrations(t, client, "kos-system")
+	if len(entries) != 1 || entries[0]["permissionsVerified"] != false {
+		t.Fatalf("registrations = %v, want the backend unverified when its declared events/list is denied", entries)
+	}
+	askedEventList(t, questions)
+}
+
+// TestReconcileControllerBackends__registers_a_granted_event_list_read_verified
+// pins the passing half of the same round: with every permission answered the
+// same declaration reads back verified, so the unverified result above comes
+// from the denial of events/list and not from reading the class at all
+// (KOSD-C-107, KOSD-C-118).
+func TestReconcileControllerBackends__registers_a_granted_event_list_read_verified(t *testing.T) {
+	artifacts := MemoryArtifacts{}
+	component := controllerBackendComponentOf(t, "kos-notification",
+		controllerReadDeclaration("example.kos-notification"), artifacts)
+	client := controllerBackendClient(component)
+	var questions []map[string]string
+	client.PrependReactor("create", "subjectaccessreviews", eventReadReactor(false, &questions))
+	if err := ReconcileControllerBackends(context.Background(), client, controllerBackendOptions(artifacts)); err != nil {
+		t.Fatalf("round: %v", err)
+	}
+	entries := registrations(t, client, "kos-system")
+	if len(entries) != 1 || entries[0]["permissionsVerified"] != true {
+		t.Fatalf("registrations = %v, want the backend verified when every declared read is granted", entries)
+	}
+	askedEventList(t, questions)
+}
+
 // TestReconcileControllerBackends__revokes_this_instances_backends pins
 // KOSD-C-111 and KOSD-C-115: withdrawal removes the same installation's
 // backends, including objects the install command created before the loop
@@ -543,6 +651,7 @@ func readScopeLoaded() Loaded {
 					{Group: "widgets.example.test", Kind: "Widget"},
 					{Group: "widgets.example.test", Kind: "Gadget"},
 					{Kind: "Event"},
+					{Group: api.Group, Kind: "Application"},
 					{Kind: "Ingress"},
 					{Group: "other.test", Kind: "Widget"},
 				},
@@ -567,6 +676,7 @@ func TestControllerBackendsOf__carries_the_declared_read_scope(t *testing.T) {
 		"widgets.example.test/Widget": {Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Namespaced: true},
 		"widgets.example.test/Gadget": {Group: "widgets.example.test", Kind: "Gadget", Resource: "gadgets", Namespaced: true},
 		"/Event":                      {Kind: "Event", Resource: "events", Namespaced: true},
+		"kos.tsic.top/Application":    {Group: api.Group, Kind: "Application", Resource: "applications", Namespaced: true},
 	} {
 		got, ok := reads[key]
 		if !ok {
@@ -576,7 +686,7 @@ func TestControllerBackendsOf__carries_the_declared_read_scope(t *testing.T) {
 			t.Fatalf("read class %s = %+v, want %+v", key, got, want)
 		}
 	}
-	if len(reads) != 3 {
+	if len(reads) != 4 {
 		t.Fatalf("reads = %v, want only the resolvable classes", reads)
 	}
 }

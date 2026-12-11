@@ -674,3 +674,204 @@ func TestProcessFailsWhenTheCredentialEntryCannotServe(t *testing.T) {
 		t.Fatalf("serve error = %v, want the credential entry failure", err)
 	}
 }
+
+// startRuntimeHeaderServer is a private HTTPS backend that records the
+// dispatch-boundary header on each reconcile trigger.
+func startRuntimeHeaderServer(t *testing.T, pki runtimePKI, headers chan<- string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/readyz":
+			w.WriteHeader(http.StatusNoContent)
+		case "/reconcile":
+			headers <- r.Header.Get(DispatchSinceHeader)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.server},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    pki.pool,
+		MinVersion:   tls.VersionTLS12,
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server
+}
+
+// updateRuntimeRegistrations replaces the registration document of one fake
+// installation seam.
+func updateRuntimeRegistrations(t *testing.T, kube *k8sfake.Clientset, registrations []ControllerRegistration) {
+	t.Helper()
+	raw, err := json.Marshal(registrations)
+	if err != nil {
+		t.Fatalf("encode registrations: %v", err)
+	}
+	configMap, err := kube.CoreV1().ConfigMaps(api.SystemNamespace).Get(context.Background(), ControllerRuntimeConfigMap, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the registration document: %v", err)
+	}
+	configMap.Data[ControllerRuntimeConfigKey] = string(raw)
+	if _, err := kube.CoreV1().ConfigMaps(api.SystemNamespace).Update(context.Background(), configMap, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update the registration document: %v", err)
+	}
+}
+
+// TestRuntimeManagerDispatchSinceChangesOnlyAfterADispatchGap pins the
+// boundary the backend consumes: it is stable while the kernel dispatches,
+// disappears when the kernel stops (here because permissions are not
+// verified), and starts a new instant when dispatch resumes (KOSD-C-110,
+// KOSD-C-111).
+func TestRuntimeManagerDispatchSinceChangesOnlyAfterADispatchGap(t *testing.T) {
+	ctx := context.Background()
+	pki := newRuntimePKI(t)
+	headers := make(chan string, 8)
+	server := startRuntimeHeaderServer(t, pki, headers)
+	now := time.Now().UTC().Truncate(time.Second)
+	registration := runtimeRegistration(server.URL, pki)
+	registration.ObservedAt = now.Format(time.RFC3339)
+	kube := runtimeKube(t, pki, server.URL, []ControllerRegistration{registration})
+	manager := runtimeManager(kube, nil, false, func() time.Time { return now })
+	manager.Refresh(ctx)
+	component := runtimeComponent()
+	controller := component.Contributions.Controllers[0]
+	request := reconcile.Request{Kind: "Widget", Namespace: "apps", Name: "one"}
+	dispatch := func() string {
+		t.Helper()
+		reconciler, ok := manager.Dispatch("demo.widgets", controller)
+		if !ok {
+			t.Fatal("the kernel did not dispatch a ready, permission-verified backend")
+		}
+		if _, err := reconciler.Reconcile(ctx, request); err != nil {
+			t.Fatalf("send the trigger: %v", err)
+		}
+		select {
+		case header := <-headers:
+			return header
+		case <-time.After(time.Second):
+			t.Fatal("the backend received no trigger")
+			return ""
+		}
+	}
+
+	first := dispatch()
+	now = now.Add(30 * time.Second)
+	manager.Refresh(ctx)
+	if second := dispatch(); second != first {
+		t.Fatalf("the dispatch boundary moved while dispatching: %q -> %q", first, second)
+	}
+
+	registration.PermissionsVerified = false
+	updateRuntimeRegistrations(t, kube, []ControllerRegistration{registration})
+	now = now.Add(30 * time.Second)
+	manager.Refresh(ctx)
+	if _, ok := manager.Dispatch("demo.widgets", controller); ok {
+		t.Fatal("a backend without permission evidence was dispatched")
+	}
+
+	registration.PermissionsVerified = true
+	updateRuntimeRegistrations(t, kube, []ControllerRegistration{registration})
+	now = now.Add(30 * time.Second)
+	manager.Refresh(ctx)
+	resumed := dispatch()
+	if resumed == first {
+		t.Fatalf("the dispatch boundary did not move after the gap: %q", resumed)
+	}
+	firstAt, err := time.Parse(time.RFC3339Nano, first)
+	if err != nil {
+		t.Fatalf("parse the first boundary: %v", err)
+	}
+	resumedAt, err := time.Parse(time.RFC3339Nano, resumed)
+	if err != nil {
+		t.Fatalf("parse the resumed boundary: %v", err)
+	}
+	if !resumedAt.After(firstAt) {
+		t.Fatalf("the resumed boundary %s is not after the first %s", resumedAt, firstAt)
+	}
+}
+
+// TestKernelLoopsWithdrawal__recovered_reconciler_reports_a_new_dispatch_boundary
+// drives the production install pass and controller set: the same registration
+// and listener survive an actual Withdraw and recovery, and only the reconciler
+// registered after recovery emits the next trigger. The assertion is on the
+// header that reconciler sends, so removing the production withdrawal cleanup
+// makes the old boundary observable (KOSD-C-110, KOSD-C-111).
+func TestKernelLoopsWithdrawal__recovered_reconciler_reports_a_new_dispatch_boundary(t *testing.T) {
+	ctx := context.Background()
+	pki := newRuntimePKI(t)
+	headers := make(chan string, 8)
+	server := startRuntimeHeaderServer(t, pki, headers)
+	now := time.Now().UTC().Truncate(time.Second)
+	registration := runtimeRegistration(server.URL, pki)
+	registration.ObservedAt = now.Format(time.RFC3339)
+	kube := runtimeKube(t, pki, server.URL, []ControllerRegistration{registration})
+	manager := runtimeManager(kube, nil, false, func() time.Time { return now })
+	manager.Refresh(ctx)
+	component := runtimeComponent()
+	controllers := extension.NewControllerSet(1)
+	wireControllerRuntime(controllers, manager)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go controllers.Run(runCtx)
+	loops := &kernelLoops{
+		config: loopConfig{
+			Controllers:      controllers,
+			ControllerSource: manager.Dispatch,
+			Logger:           slog.New(slog.DiscardHandler),
+		},
+		hosted: map[string]string{},
+	}
+	active := extension.ComponentResult{
+		Name:          component.Name,
+		Identifier:    component.Identifier,
+		Phase:         extension.PhaseReady,
+		Contributions: component.Contributions,
+	}
+	loops.syncControllers([]extension.ComponentResult{active})
+	controllers.SyncManagedClass(runtimeWidgetGroup, "Widget", []extension.ObjectSnapshot{{
+		Namespace: "apps", Name: "one",
+	}})
+	first := waitRuntimeHeader(t, headers)
+
+	// The actual install pass withdraws the implementation; no request is
+	// sent directly to the manager and no placeholder reconciler is used.
+	terminating := active
+	terminating.Phase = extension.PhaseTerminating
+	loops.syncControllers([]extension.ComponentResult{terminating})
+	now = now.Add(30 * time.Second)
+	loops.syncControllers([]extension.ComponentResult{active})
+	controllers.SyncManagedClass(runtimeWidgetGroup, "Widget", []extension.ObjectSnapshot{{
+		Namespace: "apps", Name: "one",
+	}})
+	recovered := waitRuntimeHeader(t, headers)
+	if recovered == first {
+		t.Fatalf("the recovered reconciler reused the old dispatch boundary: %q", recovered)
+	}
+
+	// Unregister is the second actual withdrawal path: the install pass no
+	// longer lists the component, then lists it again.
+	loops.syncControllers(nil)
+	now = now.Add(30 * time.Second)
+	loops.syncControllers([]extension.ComponentResult{active})
+	controllers.SyncManagedClass(runtimeWidgetGroup, "Widget", []extension.ObjectSnapshot{{
+		Namespace: "apps", Name: "one",
+	}})
+	unregistered := waitRuntimeHeader(t, headers)
+	if unregistered == recovered {
+		t.Fatalf("the reconciler after Unregister reused the old dispatch boundary: %q", unregistered)
+	}
+}
+
+// waitRuntimeHeader waits for one trigger header from the test backend.
+func waitRuntimeHeader(t *testing.T, headers <-chan string) string {
+	t.Helper()
+	select {
+	case header := <-headers:
+		return header
+	case <-time.After(2 * time.Second):
+		t.Fatal("the backend received no trigger from the registered reconciler")
+		return ""
+	}
+}
