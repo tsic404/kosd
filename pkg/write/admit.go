@@ -7,6 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
 )
 
@@ -208,7 +209,66 @@ func admitKernelStatus(req Request) error {
 	if req.Subject != writer {
 		return denyf(req, "status is written by %q", writer)
 	}
+	// A diagnostic write names the object it observed, so a successor at the
+	// same name does not inherit it and a component that became attributed in
+	// between does not receive the unattributed report (KOSD-C-17).
+	if req.ObservedUID != "" {
+		if req.Current == nil || string(req.Current.GetUID()) != string(req.ObservedUID) {
+			return denyf(req, "the observed object was replaced")
+		}
+		if attribution, err := markers.AttributionOf(req.Current.GetLabels()); err != nil || attribution != markers.AttributionUnmanaged {
+			return denyf(req, "the observed object is no longer unattributed")
+		}
+	}
+	if req.Object.Group == api.Group && req.Object.Kind == "SystemComponent" {
+		if attribution, err := markers.AttributionOf(labelsOf(req.Current)); err == nil && attribution == markers.AttributionUnmanaged {
+			return admitUnmanagedComponentDiagnostic(req)
+		}
+	}
 	return admitAttributed(req)
+}
+
+// admitUnmanagedComponentDiagnostic is the one status write C-17 grants on an
+// unattributed SystemComponent: the component reconciler's Reconciled condition,
+// written at the identity it observed (KOSD-C-02, KOSD-C-17). Everything else
+// about an unattributed object stays unwritable.
+func admitUnmanagedComponentDiagnostic(req Request) error {
+	if req.Verb != VerbApply {
+		return denyf(req, "an unattributed system component accepts only a status apply")
+	}
+	if len(req.Parts) != 1 || req.Parts[0] != PartStatus {
+		return denyf(req, "an unattributed system component accepts only a status write")
+	}
+	if len(req.Fields) != 1 || req.Fields[0] != "status.conditions" {
+		return denyf(req, "an unattributed system component accepts only status.conditions")
+	}
+	if req.Current == nil || req.Current.GetDeletionTimestamp() != nil {
+		return denyf(req, "the diagnostic needs the live stored object")
+	}
+	if req.ObservedUID == "" || string(req.ObservedUID) != string(req.Current.GetUID()) {
+		return denyf(req, "the observed object was replaced")
+	}
+	if req.ObservedResourceVersion == "" || req.ObservedResourceVersion != req.Current.GetResourceVersion() {
+		return denyf(req, "the observed object moved")
+	}
+	// The applied config carries the Reconciled entry alone: the conditions are a
+	// map list keyed by type, so the apply owns that entry's fields and leaves
+	// every other condition, phase and health untouched (KOSD-C-02).
+	if len(req.Conditions) != 1 || req.Conditions[0].Type != api.ConditionReconciled {
+		return denyf(req, "the diagnostic applies only the Reconciled condition")
+	}
+	if _, declined := req.Current.GetLabels()[markers.Declined]; declined {
+		return denyf(req, "a declined object accepts no diagnostic")
+	}
+	return nil
+}
+
+// labelsOf reads the labels of a stored object, nil for a create.
+func labelsOf(object *unstructured.Unstructured) map[string]string {
+	if object == nil {
+		return nil
+	}
+	return object.GetLabels()
 }
 
 // admitKernelMeta applies the finalizer rule: an object's finalizers belong to

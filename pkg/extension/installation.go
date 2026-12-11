@@ -67,7 +67,10 @@ const (
 	ReasonDisabled              = "Disabled"
 	ReasonInstalled             = "Installed"
 	ReasonTerminating           = "Terminating"
-	ReasonDisableBlocked        = "DisableBlocked"
+	// ReasonUnmanagedComponent reports a component the reconciler cannot install
+	// because it carries no attribution marker (KOSD-C-02, KOSD-C-17).
+	ReasonUnmanagedComponent = "UnmanagedComponent"
+	ReasonDisableBlocked     = "DisableBlocked"
 	// ControllerReady reasons (KOSD-C-110). Ready is the only True value; every
 	// other reason names why the backend cannot serve, or why that cannot be
 	// verified.

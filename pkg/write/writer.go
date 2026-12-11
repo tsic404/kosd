@@ -2,6 +2,7 @@ package write
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 
@@ -127,6 +128,59 @@ func (w *Writer) create(ctx context.Context, subject Subject, session Session, c
 // current object (C-05).
 func (w *Writer) Apply(ctx context.Context, subject Subject, session Session, part Part, document *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	return w.apply(ctx, subject, session, "", part, document, false)
+}
+
+// conditionsOf reads the status condition list of an object.
+func conditionsOf(object *unstructured.Unstructured) []metav1.Condition {
+	raw, found, err := unstructured.NestedSlice(object.Object, "status", "conditions")
+	if err != nil || !found {
+		return nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var conditions []metav1.Condition
+	if err := json.Unmarshal(encoded, &conditions); err != nil {
+		return nil
+	}
+	return conditions
+}
+
+// ApplyStatusObserved applies the status.conditions entries of a document at the
+// object identity the caller observed. The document names metadata.uid and
+// metadata.resourceVersion, which admission compares with the live object, so a
+// report built before a replacement, an attribution change or a generation
+// change does not land (KOSD-C-02, KOSD-C-17).
+//
+// The write is a server-side apply under the same field manager the install
+// status uses, so a component that becomes attributed is installed by the next
+// pass and its normal status replaces the diagnostic: a merge patch would own
+// those fields under the update operation, which the install's apply can never
+// take over without forcing (ADR-056, KOSD-TC-uat-06).
+func (w *Writer) ApplyStatusObserved(ctx context.Context, subject Subject, session Session, document *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	ref := RefOf(document)
+	current, err := w.current(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	request := Request{
+		Subject:                 subject,
+		Session:                 session,
+		Object:                  ref,
+		Verb:                    VerbApply,
+		Parts:                   []Part{PartStatus},
+		Fields:                  fieldsOf(document),
+		Current:                 current,
+		ObservedUID:             document.GetUID(),
+		ObservedResourceVersion: document.GetResourceVersion(),
+		Conditions:              conditionsOf(document),
+		Scope:                   w.Scope,
+	}
+	if err := Admit(request); err != nil {
+		return nil, err
+	}
+	return w.applyDocument(ctx, ref, PartStatus, document, false, manager(subject, session))
 }
 
 // ApplyForce writes one part and takes over the fields it carries even when

@@ -16,6 +16,8 @@ import (
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+
+	"github.com/tsic404/kosd/api"
 )
 
 // auditLine encodes one audit event the way the API server writes it.
@@ -303,5 +305,85 @@ func TestDiscoveryKinds__ignoresResourcesWithoutANameOrKind(t *testing.T) {
 	}
 	if _, ok := kinds("apps/v1", ""); ok {
 		t.Fatal("a resource without a name resolved")
+	}
+}
+
+// quietAudit returns one audit event on its first read and records the window
+// each read asked for, so a test can see the quiet window reset.
+type quietAudit struct {
+	events []AuditEvent
+	first  bool
+	sent   time.Time
+	froms  []time.Time
+}
+
+// Events implements AuditSource.
+func (a *quietAudit) Events(_ context.Context, from, to time.Time) ([]AuditEvent, error) {
+	a.froms = append(a.froms, from)
+	if a.first {
+		return nil, nil
+	}
+	a.first = true
+	event := a.events[0]
+	event.At = time.Now()
+	a.sent = event.At
+	return []AuditEvent{event}, nil
+}
+
+// TestAuditLog__collectsTheComponentStatusPatch pins the C-15 evidence for the
+// C-17 diagnostic: a real audit record naming the control-plane requester and
+// the status subresource is collected, judged inside the whitelist, and counted
+// as a KOS write by the quiet window (KOSD-AC-105).
+func TestAuditLog__collectsTheComponentStatusPatch(t *testing.T) {
+	controller := "system:serviceaccount:kos-system:kos-control-plane"
+	at := time.Now().UTC()
+	path := filepath.Join(t.TempDir(), "audit.log")
+	line := auditLine(t, auditEventRecord("ResponseComplete", "patch", controller, api.Group, "v1beta1", "systemcomponents", "", "stray", "status", at))
+	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+		t.Fatalf("write the audit log: %v", err)
+	}
+	kinds := func(_ string, resource string) (schema.GroupKind, bool) {
+		if resource != "systemcomponents" {
+			return schema.GroupKind{}, false
+		}
+		return schema.GroupKind{Group: api.Group, Kind: "SystemComponent"}, true
+	}
+	log := &AuditLog{Path: path, Kinds: kinds}
+	events, err := log.Events(context.Background(), at.Add(-time.Minute), at.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("read the audit log: %v", err)
+	}
+	if len(events) != 1 || events[0].Verb != "patch" || events[0].User != controller {
+		t.Fatalf("events = %+v, want the control plane's status patch", events)
+	}
+	if events[0].Object.Group != api.Group || events[0].Object.Kind != "SystemComponent" || events[0].Object.Name != "stray" {
+		t.Fatalf("object = %+v, want the system component the patch touched", events[0].Object)
+	}
+	verdict := Judgement{
+		Before:    snapshotOf(map[ObjectKey]ObjectState{}),
+		After:     snapshotOf(map[ObjectKey]ObjectState{}),
+		Events:    events,
+		Subjects:  []string{controller},
+		Namespace: "kos-system",
+	}.Verdict()
+	if !verdict.Measured || !verdict.Passed {
+		t.Fatalf("verdict = %+v, want a measured window with the status patch whitelisted", verdict)
+	}
+
+	source := &quietAudit{events: events}
+	if err := WaitQuiet(context.Background(), source, []string{controller}, 30*time.Millisecond); err != nil {
+		t.Fatalf("quiet window: %v", err)
+	}
+	if source.sent.IsZero() || len(source.froms) < 2 {
+		t.Fatalf("quiet reads = %v (sent %v), want a read after the status patch", source.froms, source.sent)
+	}
+	counted := false
+	for _, from := range source.froms {
+		if !from.Before(source.sent) {
+			counted = true
+		}
+	}
+	if !counted {
+		t.Fatalf("the quiet window never resumed after the status patch: froms %v, sent %v", source.froms, source.sent)
 	}
 }

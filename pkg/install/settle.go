@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/state"
 )
@@ -69,7 +70,7 @@ func settled(ctx context.Context, client dynamic.Interface, discoveryClient disc
 				continue
 			}
 			reconciled := state.ReconciledOf(conditions)
-			if reconciled.Status != metav1.ConditionTrue {
+			if reconciled.Status != metav1.ConditionTrue && !unmanagedComponentDiagnostic(resource, item, reconciled) {
 				return fmt.Sprintf("%s %s is %s=%s", resource.Kind, item.GetName(), api.ConditionReconciled, reconciled.Status), nil
 			}
 			// A non-Reconciled condition that is false reports an unsettled or
@@ -86,6 +87,23 @@ func settled(ctx context.Context, client dynamic.Interface, discoveryClient disc
 		return reason, err
 	}
 	return pendingClaims(ctx, client, discoveryClient)
+}
+
+// unmanagedComponentDiagnostic reports the one condition the closeout ignores: a
+// Reconciled=False / UnmanagedComponent blocker on a SystemComponent that is
+// still unattributed. The exception follows the object's current attribution, so
+// a component that became managed, was adopted or cannot be attributed still
+// holds the window; the history of the condition does not matter while the
+// object stays unmanaged (KOSD-C-15, KOSD-C-17).
+func unmanagedComponentDiagnostic(resource objectResource, item *unstructured.Unstructured, reconciled metav1.Condition) bool {
+	if resource.GVR.Group != api.Group || resource.Kind != "SystemComponent" {
+		return false
+	}
+	if reconciled.Status != metav1.ConditionFalse || reconciled.Reason != extension.ReasonUnmanagedComponent {
+		return false
+	}
+	attribution, err := markers.AttributionOf(item.GetLabels())
+	return err == nil && attribution == markers.AttributionUnmanaged
 }
 
 // objectResource is one discovered resource with the kind its objects carry.
