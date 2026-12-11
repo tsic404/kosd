@@ -1,6 +1,6 @@
 # 控制面工作负载与它需要的权限。它与 pkg/install 渲染的结果一致：同一镜像、单副本、Recreate。
-# 对象定义在 config/crd，先应用它再应用本文件：
-#   kubectl apply -f config/crd/ -f config/deploy/
+# 对象定义在 config/crd。本文件引用的 kos-credential-server 与 kos-credential-client-ca Secret
+# 由安装创建，完整安装走 kosadm install；直接应用本文件会在缺少这两个 Secret 时无法启动。
 #
 # 控制面数据库放在命名空间的声明 kos-control-plane-data 上，由集群默认存储类供给；节点本地
 # 后端会把 Pod 固定到数据所在节点。Pod 重建后进程从同一数据库继续，账号、会话、偏好与审计
