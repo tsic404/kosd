@@ -67,6 +67,7 @@ KOS 不再写它；放弃写入 `declined`，对象留在 unmanaged，不再被�
 | `PUT` | `/api/v1/resources/{kind}/{name}` | 更新客户端所有的字段；需 `If-Match` 或 `metadata.resourceVersion` |
 | `DELETE` | `/api/v1/resources/{kind}/{name}` | 删除；需 `If-Match` |
 | `GET` | `/api/v1/apps` | 已安装组件的窗口应用投影：扩展、组件、阶段、摘要与 `App` 清单；已登录角色可读，无写路径（C-59、C-73） |
+| `GET` | `/api/v1/programs` | 已安装程序的启动投影：会话可见、首次就绪的实例，含稳定引用、名称、命名空间、阶段与已发布 HTTP(S) 入口（C-119）；读失败按 C-12 说明原因 |
 | `POST` | `/api/v1/plan-requests` | 三类差异、摘要与警告；不写任何对象 |
 | `POST` | `/api/v1/apply-requests` | 接受期望对象集后执行；进度从对象本身读取 |
 | `POST` | `/api/v1/action-requests` | 应用动作 `retry`/`orphan`/`confirm`/`restart`/`reinstall`/`stop`/`start`/`scale`；系统组件动作 `release`（KOSD-C-102）；202 已接受 + 动作记录引用 |
@@ -79,6 +80,7 @@ KOS 不再写它；放弃写入 `declined`，对象留在 unmanaged，不再被�
 
 - 系统组件的 `release` 一次性释放删除中且声明不可读的组件；组件未删除、声明可读或仍有依赖者时按三种可区分的原因拒绝，依赖者随错误列出。释放记录不写组件 spec，重复提交收敛到同一记录。
 - 读投影每项带 `observedAt` 与 `stale`；陈旧阈值是 `controlplane.StaleThreshold`（2 分钟），所有来源共用。确知发现来源时，投影的 `sources` 列出全部上报的适配器标识。
+- `GET /api/v1/programs` 只列首次就绪的实例；升级、回滚与卸载中的实例保留原阶段，卸载完成后随对象消失。每个实例的 Web 入口分 `Unpublished`（无已发布 HTTP(S) 入口）、`Unavailable`（入口已发布但目标应用不服务、应用暂停或证书未就绪）与 `Reachable`；目标应用 `Failed`、`health` 为 `Unavailable` 或 `Unknown` 时入口不可访问，入口可见性不代替入口自身的认证。
 - `GET /api/v1/logs/{namespace}/{name}` 的 `pod` 查询参数把读取收窄到该 Pod 的容器：同应用其他 Pod 的行不出现，窗口、行数上限与可见性判定不变。单 Pod 删除在审计流中记 `delete-pod`，与 `stop`/`start`/`restart`/`scale` 可区分。
 - 写请求返回 202 与对象引用，不返回已完成；工作在接受后继续，客户端断线不影响推进。
 - 同一写请求重复提交收敛到同一对象；已存在且期望状态不同时报 `object_exists`。
