@@ -6,8 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
@@ -1436,5 +1438,110 @@ func TestForcedWritesNeedTheAllocatedSubject(t *testing.T) {
 	}
 	if err := Admit(deleteRequest); err == nil {
 		t.Fatal("a delete was admitted as a forced write")
+	}
+}
+
+// TestUnmanagedComponentDiagnosticAdmission pins the one status write KOSD-C-17
+// grants on an unattributed SystemComponent: the component reconciler's
+// Reconciled condition, at the observed identity and version, changing no other
+// condition and no other status field. Every other subject, kind, verb, field,
+// condition change and stale observation is refused.
+func TestUnmanagedComponentDiagnosticAdmission(t *testing.T) {
+	unmanaged := func() *unstructured.Unstructured {
+		object := stored("SystemComponent", nil)
+		object.SetUID("uid-stray")
+		object.SetResourceVersion("7")
+		object.Object["status"] = map[string]any{
+			"phase":  "Ready",
+			"health": map[string]any{"state": "Healthy"},
+			"conditions": []any{map[string]any{
+				"type": "Dependencies", "status": "True",
+			}},
+		}
+		return object
+	}
+	proposed := func() []metav1.Condition {
+		return []metav1.Condition{
+			{Type: "Dependencies", Status: metav1.ConditionTrue},
+			{Type: api.ConditionReconciled, Status: metav1.ConditionFalse, Reason: "UnmanagedComponent"},
+		}
+	}
+	diagnostic := func() Request {
+		return Request{
+			Subject:                 SubjectBackupReconciler,
+			Object:                  Ref{Group: api.Group, Version: "v1beta1", Kind: "SystemComponent", Name: "one"},
+			Verb:                    VerbPatch,
+			Parts:                   []Part{PartStatus},
+			Fields:                  []string{"status.conditions"},
+			Current:                 unmanaged(),
+			ObservedUID:             types.UID("uid-stray"),
+			ObservedResourceVersion: "7",
+			Conditions:              proposed(),
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*Request)
+		want   bool
+	}{
+		{name: "the component reconciler reports the condition", mutate: func(*Request) {}, want: true},
+		{name: "another subject reports it", mutate: func(req *Request) { req.Subject = SubjectApplicationReconciler }},
+		{name: "another kind carries the same shape", mutate: func(req *Request) {
+			req.Object.Kind = "Application"
+			req.Current = stored("Application", nil)
+			req.Current.SetUID("uid-stray")
+			req.Current.SetResourceVersion("7")
+			req.Current.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Dependencies", "status": "True"}}}
+		}},
+		{name: "a non-status write", mutate: func(req *Request) { req.Parts = []Part{PartObject} }},
+		{name: "an extra status field", mutate: func(req *Request) { req.Fields = []string{"status.conditions", "status.phase"} }},
+		{name: "a replaced object", mutate: func(req *Request) { req.Current.SetUID("uid-other") }},
+		{name: "an unobserved write", mutate: func(req *Request) { req.ObservedUID = "" }},
+		{name: "a stale version", mutate: func(req *Request) { req.ObservedResourceVersion = "6" }},
+		{name: "an unversioned write", mutate: func(req *Request) { req.ObservedResourceVersion = "" }},
+		{name: "a declined object", mutate: func(req *Request) {
+			req.Current.SetLabels(map[string]string{markers.Declined: "true"})
+		}},
+		{name: "a terminating object", mutate: func(req *Request) {
+			now := metav1.Now()
+			req.Current.SetDeletionTimestamp(&now)
+		}},
+		{name: "an object that became managed", mutate: func(req *Request) {
+			req.Current.SetLabels(map[string]string{markers.ManagedBy: "kosd"})
+		}},
+		{name: "a rewritten other condition", mutate: func(req *Request) {
+			req.Conditions = []metav1.Condition{
+				{Type: "Dependencies", Status: metav1.ConditionFalse},
+				{Type: api.ConditionReconciled, Status: metav1.ConditionFalse, Reason: "UnmanagedComponent"},
+			}
+		}},
+		{name: "a removed other condition", mutate: func(req *Request) {
+			req.Conditions = []metav1.Condition{
+				{Type: api.ConditionReconciled, Status: metav1.ConditionFalse, Reason: "UnmanagedComponent"},
+			}
+		}},
+		{name: "an added other condition", mutate: func(req *Request) {
+			req.Conditions = append(proposed(), metav1.Condition{Type: "PackageVerified", Status: metav1.ConditionTrue})
+		}},
+		{name: "no Reconciled entry", mutate: func(req *Request) {
+			req.Conditions = []metav1.Condition{{Type: "Dependencies", Status: metav1.ConditionTrue}}
+		}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			request := diagnostic()
+			testCase.mutate(&request)
+			err := Admit(request)
+			if testCase.want {
+				if err != nil {
+					t.Fatalf("write refused: %v", err)
+				}
+				return
+			}
+			var denied *Denied
+			if !errors.As(err, &denied) {
+				t.Fatalf("write was not refused: %v", err)
+			}
+		})
 	}
 }

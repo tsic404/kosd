@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
@@ -182,6 +184,8 @@ const (
 	VerbCreate Verb = "create"
 	// VerbApply writes fields of an existing object.
 	VerbApply Verb = "apply"
+	// VerbPatch changes fields of an existing object without owning the rest.
+	VerbPatch Verb = "patch"
 	// VerbDelete removes an object.
 	VerbDelete Verb = "delete"
 )
@@ -207,6 +211,20 @@ type Request struct {
 	Markers []MarkerWrite
 	// Current is the stored object, nil when the write creates it.
 	Current *unstructured.Unstructured
+	// ObservedUID is the identity the caller observed before building the
+	// document. A diagnostic write C-17 grants on an unattributed object sets
+	// it so admission refuses a target that was replaced in between; other
+	// writes leave it empty.
+	ObservedUID types.UID
+	// ObservedResourceVersion is the stored version the caller observed. The
+	// diagnostic patch carries it as a storage precondition; admission checks it
+	// against the object it reads, and the API server rejects it when the object
+	// moved in between.
+	ObservedResourceVersion string
+	// Conditions is the status condition list a patch proposes, for the C-17
+	// diagnostic boundary: only the Reconciled entry may differ from the stored
+	// list.
+	Conditions []metav1.Condition
 	// Labels is the label set the submitted document carries. Record rows are
 	// recognized by label, so the allocation can name one record kind without
 	// granting a subject every object of its class (C-04).

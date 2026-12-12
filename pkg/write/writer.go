@@ -2,6 +2,7 @@ package write
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 
@@ -127,6 +128,65 @@ func (w *Writer) create(ctx context.Context, subject Subject, session Session, c
 // current object (C-05).
 func (w *Writer) Apply(ctx context.Context, subject Subject, session Session, part Part, document *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	return w.apply(ctx, subject, session, "", part, document, false)
+}
+
+// conditionsOf reads the status condition list of an object.
+func conditionsOf(object *unstructured.Unstructured) []metav1.Condition {
+	raw, found, err := unstructured.NestedSlice(object.Object, "status", "conditions")
+	if err != nil || !found {
+		return nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var conditions []metav1.Condition
+	if err := json.Unmarshal(encoded, &conditions); err != nil {
+		return nil
+	}
+	return conditions
+}
+
+// PatchStatusObserved writes a status.conditions patch at the object identity
+// the caller observed. The document names metadata.uid and
+// metadata.resourceVersion, which the API server checks as preconditions, so a
+// report built before a replacement, an attribution change or a generation
+// change does not land (KOSD-C-02, KOSD-C-17).
+func (w *Writer) PatchStatusObserved(ctx context.Context, subject Subject, session Session, document *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	ref := RefOf(document)
+	current, err := w.current(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	request := Request{
+		Subject:                 subject,
+		Session:                 session,
+		Object:                  ref,
+		Verb:                    VerbPatch,
+		Parts:                   []Part{PartStatus},
+		Fields:                  fieldsOf(document),
+		Current:                 current,
+		ObservedUID:             document.GetUID(),
+		ObservedResourceVersion: document.GetResourceVersion(),
+		Conditions:              conditionsOf(document),
+		Scope:                   w.Scope,
+	}
+	if err := Admit(request); err != nil {
+		return nil, err
+	}
+	resource, err := w.resource(ref)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(document.Object)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := resource.Patch(ctx, ref.Name, types.MergePatchType, data, metav1.PatchOptions{FieldManager: manager(subject, session)}, "status")
+	if err != nil {
+		return nil, w.mapError(ctx, ref, err)
+	}
+	return stored, nil
 }
 
 // ApplyForce writes one part and takes over the fields it carries even when

@@ -83,19 +83,24 @@ func TestRenderPermissions__keepsClusterWritesReadOnlyExceptTheReferenceGate(t *
 		groups := stringsOf(rule["apiGroups"])
 		resources := stringsOf(rule["resources"])
 		verbs := stringsOf(rule["verbs"])
-		if isReferenceGateRule(groups, resources) {
-			if !containsString(verbs, "create") || !containsString(verbs, "update") {
-				t.Fatalf("reference gate verbs = %v, want the admission configuration writes", verbs)
-			}
-			continue
-		}
+		// Containment would let a rule that mixes the kernel group with another
+		// group or an extra verb pass as the kernel rule (C-04).
 		if containsString(groups, api.Group) {
+			if len(groups) != 1 || groups[0] != api.Group ||
+				len(resources) != 1 || resources[0] != "*" ||
+				len(verbs) != 1 || verbs[0] != "*" {
+				t.Fatalf("rule over %v writes %v on %v; the kernel rule carries only the kernel objects", groups, verbs, resources)
+			}
 			continue
 		}
-		for _, verb := range verbs {
-			if verb != "get" && verb != "list" && verb != "watch" {
-				t.Fatalf("cluster role grants %q on %v; cluster-scoped writes belong to the install path", verb, groups)
+		if isReferenceGateRule(groups, resources) {
+			if !isReferenceGateVerbs(verbs) {
+				t.Fatalf("reference gate verbs = %v, want exactly the admission configuration lifecycle", verbs)
 			}
+			continue
+		}
+		if !isReadOnlyVerbs(verbs) {
+			t.Fatalf("cluster role rule on %v has verbs %v, want exactly get, list and watch", groups, verbs)
 		}
 		if containsString(groups, "") && containsString(resources, "events") {
 			readEvents = true
