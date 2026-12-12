@@ -272,8 +272,10 @@ func clearRegistration(ctx context.Context, client dynamic.Interface, resources 
 }
 
 // componentDependents lists the live components whose dependency edges name
-// the target component (C-28, C-29).
-func componentDependents(targetName string, declarations map[string]Loaded) []write.Ref {
+// the target component (C-28, C-29). declarations answers the edges; serving
+// names the components whose contributions are actually served this round, so
+// a registered inventory never counts as a live substitute.
+func componentDependents(targetName string, declarations map[string]Loaded, serving map[string]bool) []write.Ref {
 	target, ok := declarations[targetName]
 	if !ok {
 		return nil
@@ -283,7 +285,7 @@ func componentDependents(targetName string, declarations map[string]Loaded) []wr
 		if name == targetName {
 			continue
 		}
-		if !declarationDependsOn(target, declaration, declarations, targetName) {
+		if !declarationDependsOn(target, declaration, declarations, serving, targetName) {
 			continue
 		}
 		dependents = append(dependents, componentRef(name))
@@ -293,8 +295,9 @@ func componentDependents(targetName string, declarations map[string]Loaded) []wr
 }
 
 // declarationDependsOn reports whether one declaration has an edge the target
-// meets. A capability edge is covered when another live component serves it.
-func declarationDependsOn(target, other Loaded, declarations map[string]Loaded, targetName string) bool {
+// meets. A capability edge is covered only when another component that is
+// serving this round provides it.
+func declarationDependsOn(target, other Loaded, declarations map[string]Loaded, serving map[string]bool, targetName string) bool {
 	for _, requirement := range other.Dependencies.Components {
 		if requirement.Identifier != target.Identifier {
 			continue
@@ -308,7 +311,7 @@ func declarationDependsOn(target, other Loaded, declarations map[string]Loaded, 
 		if !contributesRequirement(target, requirement) {
 			continue
 		}
-		if !capabilityServedElsewhere(requirement, declarations, targetName) {
+		if !capabilityServedElsewhere(requirement, declarations, serving, targetName) {
 			return true
 		}
 	}
@@ -329,11 +332,13 @@ func contributesRequirement(declaration Loaded, requirement CapabilityRequiremen
 	return false
 }
 
-// capabilityServedElsewhere reports whether another live component serves one
-// capability requirement.
-func capabilityServedElsewhere(requirement CapabilityRequirement, declarations map[string]Loaded, excluded string) bool {
+// capabilityServedElsewhere reports whether another component serves one
+// capability requirement in this round. An inventory is not a substitute: the
+// component that registered it is not serving while its declaration cannot be
+// read (C-28).
+func capabilityServedElsewhere(requirement CapabilityRequirement, declarations map[string]Loaded, serving map[string]bool, excluded string) bool {
 	for name, declaration := range declarations {
-		if name == excluded {
+		if name == excluded || !serving[name] {
 			continue
 		}
 		if contributesRequirement(declaration, requirement) {

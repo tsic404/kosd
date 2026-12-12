@@ -52,21 +52,22 @@ const (
 
 // Reasons a component condition or a blocked reconcile carries.
 const (
-	ReasonAdopted               = "Adopted"
-	ReasonVerified              = "Verified"
-	ReasonDigestMismatch        = "DigestMismatch"
-	ReasonPackageMissing        = "PackageMissing"
-	ReasonPackageUnavailable    = "PackageUnavailable"
-	ReasonInvalidDeclaration    = "InvalidDeclaration"
-	ReasonDuplicateIdentifier   = "DuplicateIdentifier"
-	ReasonIncompatibleFramework = "IncompatibleFramework"
-	ReasonDependencyMissing     = "DependencyMissing"
-	ReasonContributionFailed    = "ContributionFailed"
-	ReasonLoaded                = "Loaded"
-	ReasonMet                   = "Met"
-	ReasonDisabled              = "Disabled"
-	ReasonInstalled             = "Installed"
-	ReasonTerminating           = "Terminating"
+	ReasonAdopted                = "Adopted"
+	ReasonVerified               = "Verified"
+	ReasonDigestMismatch         = "DigestMismatch"
+	ReasonPackageMissing         = "PackageMissing"
+	ReasonPackageUnavailable     = "PackageUnavailable"
+	ReasonInstallationUnrecorded = "InstallationUnrecorded"
+	ReasonInvalidDeclaration     = "InvalidDeclaration"
+	ReasonDuplicateIdentifier    = "DuplicateIdentifier"
+	ReasonIncompatibleFramework  = "IncompatibleFramework"
+	ReasonDependencyMissing      = "DependencyMissing"
+	ReasonContributionFailed     = "ContributionFailed"
+	ReasonLoaded                 = "Loaded"
+	ReasonMet                    = "Met"
+	ReasonDisabled               = "Disabled"
+	ReasonInstalled              = "Installed"
+	ReasonTerminating            = "Terminating"
 	// ReasonUnmanagedComponent reports a component the reconciler cannot install
 	// because it carries no attribution marker (KOSD-C-02, KOSD-C-17).
 	ReasonUnmanagedComponent = "UnmanagedComponent"
@@ -116,6 +117,10 @@ type Request struct {
 	Package *Package
 	// FetchError explains why the artifact could not be read.
 	FetchError error
+	// RecordError explains why this installation's inventory could not be
+	// written. The kernel serves a component only once its record exists, so a
+	// missing record never coexists with a served component (C-102).
+	RecordError error
 }
 
 // ComponentResult is what the install pipeline concluded about one component.
@@ -153,6 +158,10 @@ type ComponentResult struct {
 	// Retention is the declared fate of each withdrawn contribution's data
 	// (C-18, C-29).
 	Retention []Retention
+	// Dependencies are the edges the declaration named. The install pass
+	// registers them, so a later unreadable package still answers the
+	// dependency scan (C-28, C-102).
+	Dependencies Dependencies
 	// Reason and Message explain a phase other than Ready.
 	Reason  string
 	Message string
@@ -227,6 +236,7 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 			result.Identifier = loaded.Identifier
 			result.Version = loaded.Version
 			result.FrameworkVersion = loaded.FrameworkVersion
+			result.Dependencies = loaded.Dependencies
 			if owner, taken := identifiers[loaded.Identifier]; taken {
 				unavailable(result, ReasonDuplicateIdentifier, "标识 "+loaded.Identifier+" 已由组件 "+owner+" 安装")
 				continue
@@ -241,6 +251,13 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 		}
 		if request.FetchError != nil {
 			unavailable(result, ReasonPackageUnavailable, "扩展包不可读取："+request.FetchError.Error())
+			continue
+		}
+		if request.RecordError != nil {
+			// The kernel serves an installation only after recording it, so an
+			// unwritable inventory keeps the component out of service instead of
+			// letting it act without a record (C-102). The next pass retries.
+			unavailable(result, ReasonInstallationUnrecorded, "安装事实无法登记，组件本轮不生效："+request.RecordError.Error())
 			continue
 		}
 		if request.Package == nil || request.Package.Reference == "" {
@@ -272,6 +289,7 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 		result.Identifier = loaded.Identifier
 		result.Version = loaded.Version
 		result.FrameworkVersion = loaded.FrameworkVersion
+		result.Dependencies = loaded.Dependencies
 		if ok, incompatible := compatibleFramework(loaded.FrameworkVersion, frameworks); !ok {
 			result.Incompatible = incompatible
 			result.Phase = PhaseIncompatible

@@ -124,8 +124,19 @@ func installApplyReactor(client *dynamicfake.FakeDynamicClient, gvr schema.Group
 				}
 			}
 		} else {
+			// The API server keeps the attribution marker a manager does not
+			// repeat (write.keepsAttribution), which the fake has no managed
+			// fields to model: merge the labels the patch names so a record the
+			// kernel created stays writable, as it does against a real server.
 			if labels := applied.GetLabels(); len(labels) > 0 {
-				merged.SetLabels(labels)
+				mergedLabels := merged.GetLabels()
+				if mergedLabels == nil {
+					mergedLabels = map[string]string{}
+				}
+				for key, value := range labels {
+					mergedLabels[key] = value
+				}
+				merged.SetLabels(mergedLabels)
 			}
 			spec, found, err := unstructured.NestedMap(applied.Object, "spec")
 			if err != nil {
@@ -187,9 +198,11 @@ func TestInstallPassPublishesTheReferenceConfigurationAfterThePassEnds(t *testin
 			classResource:    "SystemComponentList",
 			providerResource: "ProviderList",
 			endpointResource: "EndpointList",
+			{Group: "", Version: "v1", Resource: "configmaps"}: "ConfigMapList",
 		}, component)
 	installApplyReactor(cluster, classResource)
 	installApplyReactor(cluster, providerResource)
+	installApplyReactor(cluster, schema.GroupVersionResource{Version: "v1", Resource: "configmaps"})
 	kubeClient := kubefake.NewSimpleClientset()
 	admission := contextHonouringKube{
 		Interface:      kubeClient,

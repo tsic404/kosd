@@ -293,6 +293,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 			Resources: resources,
 			Status:    kernelWriter,
 			Artifacts: artifacts,
+			// The release judge consults the projection this process publishes,
+			// so a substitute is judged against what is served now rather than a
+			// record of what it once registered (C-28, C-101).
+			Served: projection.Registry,
 		},
 		Authorizer:  authorizer,
 		Auditor:     trail,
