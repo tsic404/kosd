@@ -228,6 +228,14 @@ spec:
                   Template is the one-way translation template; it is a pure function of
                   the application and its config (C-32).
                 type: string
+              volumes:
+                description: |-
+                  Volumes declares the volume names the definition materializes into an
+                  application at installation; each entry names a volume object in the
+                  application's declared namespace (C-32).
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true
@@ -446,6 +454,14 @@ spec:
                   Template is the one-way translation template; it is a pure function of
                   the application and its config (C-32).
                 type: string
+              volumes:
+                description: |-
+                  Volumes declares the volume names the definition materializes into an
+                  application at installation; each entry names a volume object in the
+                  application's declared namespace (C-32).
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true

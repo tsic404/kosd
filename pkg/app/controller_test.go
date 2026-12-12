@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -436,6 +438,32 @@ func TestVolumeBindingsUsesTheConfiguredGrace(t *testing.T) {
 	}
 }
 
+// TestClaimNames__KeepsTheVolumeNameUntilAMigrationRebindsTheClaim covers
+// KOSD-TC-223's render-side observable: a declared volume renders against a
+// claim of its own name, and only a binding a migration wrote moves it (C-38,
+// C-40).
+func TestClaimNames__KeepsTheVolumeNameUntilAMigrationRebindsTheClaim(t *testing.T) {
+	store := &roundStore{objects: map[string]*unstructured.Unstructured{
+		"Volume|apps|data": {Object: map[string]any{
+			"apiVersion": "kos.tsic.top/v1beta1",
+			"kind":       "Volume",
+			"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+			"status":     map[string]any{"boundClaim": "data-moved"},
+		}},
+	}}
+	application := &v1beta1.Application{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec:       v1beta1.ApplicationSpec{Namespace: "apps", Volumes: []string{"data", "logs"}},
+	}
+	claims, err := NewController(store, Options{}).claimNames(context.Background(), application)
+	if err != nil {
+		t.Fatalf("resolve the claims: %v", err)
+	}
+	if claims["data"] != "data-moved" || claims["logs"] != "logs" {
+		t.Fatalf("claims = %v, want data following its binding and logs on its own name", claims)
+	}
+}
+
 // roundStore serves the application, its action records and the objects a round
 // reads, and keeps the status the round writes.
 type roundStore struct {
@@ -443,6 +471,9 @@ type roundStore struct {
 	objects map[string]*unstructured.Unstructured
 	records []unstructured.Unstructured
 	status  *v1beta1.ApplicationStatus
+	// applies keeps every downstream document a round submitted, so a case can
+	// judge the shape the controller actually wrote.
+	applies []*unstructured.Unstructured
 }
 
 // roundKey is the identity a stored object is served under.
@@ -465,8 +496,13 @@ func (s *roundStore) List(context.Context, schema.GroupVersionResource, string, 
 // Delete drops a consumed record.
 func (s *roundStore) Delete(_ context.Context, _ string, _ write.Ref) error { return nil }
 
-// Apply accepts a rendered object.
+// Apply accepts a rendered object and answers with the stored copy, so a round
+// sees the status the server already reported for it.
 func (s *roundStore) Apply(_ context.Context, _ string, document *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	s.applies = append(s.applies, document.DeepCopy())
+	if stored, found := s.objects[roundKey(referenceOf(objectRefOf(document)))]; found {
+		return stored.DeepCopy(), nil
+	}
 	return document, nil
 }
 
@@ -674,5 +710,300 @@ data:
 				t.Fatalf("phase = %s after the refusal, want Ready", status.Phase)
 			}
 		})
+	}
+}
+
+// storeDefinitionObject puts one definition where a round reads it.
+func storeDefinitionObject(t *testing.T, store *roundStore, definition *v1beta1.ApplicationDefinition) {
+	t.Helper()
+	document, err := runtime.DefaultUnstructuredConverter.ToUnstructured(definition)
+	if err != nil {
+		t.Fatalf("encode the definition %q: %v", definition.Name, err)
+	}
+	store.objects[roundKey(write.Ref{Kind: "ApplicationDefinition", Name: definition.Name})] = &unstructured.Unstructured{Object: document}
+}
+
+// reconcileRound drives one application round.
+func reconcileRound(t *testing.T, controller *Controller, name string) {
+	t.Helper()
+	if _, err := controller.Reconcile(context.Background(), reconcile.Request{Kind: "Application", Namespace: "default", Name: name}); err != nil {
+		t.Fatalf("round of %q: %v", name, err)
+	}
+}
+
+// TestDefinitionReplacement__KeepsTheInstalledVolumeSet covers KOSD-TC-224: a
+// definition whose declared volumes changed reaches neither the installed
+// application's spec nor the render it applied; a new installation is the only
+// place the new names take effect.
+func TestDefinitionReplacement__KeepsTheInstalledVolumeSet(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	template := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Name }}
+  namespace: {{ .Namespace }}
+data:
+  claim: {{ index .Volumes "data" }}
+`
+	installed := definitionWithConfig(t, nil, template, func(spec *v1beta1.ApplicationDefinitionSpec) {
+		spec.Volumes = []string{"data"}
+	}, "web")
+	application := &v1beta1.Application{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "uid-1", Generation: 1, Finalizers: []string{Finalizer}},
+		Spec:       v1beta1.ApplicationSpec{DefinitionRef: "web", Namespace: "apps", Volumes: []string{"data"}},
+	}
+	baseline := targetFor(t, application, installed, map[string]any{}).applied
+	application.Status = v1beta1.ApplicationStatus{
+		ObjectStatus: v1beta1.ObjectStatus{Phase: PhaseReady},
+		Applied:      baseline,
+	}
+	storedApplication, err := runtime.DefaultUnstructuredConverter.ToUnstructured(application)
+	if err != nil {
+		t.Fatalf("encode the application: %v", err)
+	}
+	store := &roundStore{objects: map[string]*unstructured.Unstructured{
+		roundKey(write.Ref{Kind: "Application", Namespace: "default", Name: "web"}): {Object: storedApplication},
+		roundKey(write.Ref{Kind: "Namespace", Name: "apps"}): {Object: map[string]any{
+			"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "apps"},
+		}},
+	}}
+	storeDefinitionObject(t, store, installed)
+	rendered, err := decodeManifests(baseline.Render)
+	if err != nil {
+		t.Fatalf("decode the baseline render: %v", err)
+	}
+	for _, object := range rendered {
+		store.objects[roundKey(referenceOf(objectRefOf(object)))] = object
+	}
+	controller := NewController(store, Options{Clock: func() time.Time { return now }})
+	first := len(store.applies)
+	reconcileRound(t, controller, "web")
+	assertNoApplicationRewrite(t, store, first, []string{"data"})
+
+	// The definition now declares logs instead of data, under the same name.
+	replacement := definitionWithConfig(t, nil, template, func(spec *v1beta1.ApplicationDefinitionSpec) {
+		spec.Volumes = []string{"logs"}
+	}, "web")
+	storeDefinitionObject(t, store, replacement)
+	second := len(store.applies)
+	reconcileRound(t, controller, "web")
+	assertNoApplicationRewrite(t, store, second, []string{"data"})
+
+	got, _, err := unstructured.NestedStringSlice(storedApplicationOf(t, store).Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the installed volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want the frozen %v", got, want)
+	}
+	if store.status == nil || store.status.Applied == nil {
+		t.Fatal("the round recorded no applied baseline")
+	}
+	render := ""
+	for _, raw := range store.status.Applied.Render {
+		render += string(raw.Raw)
+	}
+	if !strings.Contains(render, `"claim":"data"`) || strings.Contains(render, `"claim":"logs"`) {
+		t.Fatalf("applied render = %q, want the frozen claim", render)
+	}
+}
+
+// storedApplicationOf reads the stored application of the one-application store.
+func storedApplicationOf(t *testing.T, store *roundStore) *unstructured.Unstructured {
+	t.Helper()
+	object, found := store.objects[roundKey(write.Ref{Kind: "Application", Namespace: "default", Name: "web"})]
+	if !found {
+		t.Fatal("the store holds no application")
+	}
+	return object
+}
+
+// TestVolumeRecovery__HealthFollowsTheVolumeTheUserCreates covers KOSD-TC-225:
+// the submitted workload references the declared claim, no PVC exists while the
+// volume is absent, health is not Healthy then, and only a bound volume with a
+// ready workload restores it — the application's volume set stays exactly as
+// installed throughout.
+func TestVolumeRecovery__HealthFollowsTheVolumeTheUserCreates(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	template := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Name }}
+  namespace: {{ .Namespace }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ .Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Name }}
+    spec:
+      containers:
+        - name: app
+          image: busybox
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ index .Volumes "data" }}
+`
+	definition := definitionWithConfig(t, nil, template, func(spec *v1beta1.ApplicationDefinitionSpec) {
+		spec.Volumes = []string{"data"}
+	}, "web")
+	application := &v1beta1.Application{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "uid-1", Generation: 1, Finalizers: []string{Finalizer}},
+		Spec:       v1beta1.ApplicationSpec{DefinitionRef: "web", Namespace: "apps", Volumes: []string{"data"}},
+	}
+	baseline := targetFor(t, application, definition, map[string]any{}).applied
+	application.Status = v1beta1.ApplicationStatus{
+		ObjectStatus: v1beta1.ObjectStatus{Phase: PhaseReady},
+		Applied:      baseline,
+	}
+	storedApplication, err := runtime.DefaultUnstructuredConverter.ToUnstructured(application)
+	if err != nil {
+		t.Fatalf("encode the application: %v", err)
+	}
+	store := &roundStore{objects: map[string]*unstructured.Unstructured{
+		roundKey(write.Ref{Kind: "Application", Namespace: "default", Name: "web"}): {Object: storedApplication},
+		roundKey(write.Ref{Kind: "Namespace", Name: "apps"}): {Object: map[string]any{
+			"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "apps"},
+		}},
+	}}
+	storeDefinitionObject(t, store, definition)
+	rendered, err := decodeManifests(baseline.Render)
+	if err != nil {
+		t.Fatalf("decode the baseline render: %v", err)
+	}
+	for _, object := range rendered {
+		object.Object["status"] = map[string]any{"replicas": int64(1), "readyReplicas": int64(0)}
+		store.objects[roundKey(referenceOf(objectRefOf(object)))] = object
+	}
+	claimRef := write.Ref{Group: api.Group, Version: "v1", Kind: "PersistentVolumeClaim", Namespace: "apps", Name: "data"}
+	controller := NewController(store, Options{Clock: func() time.Time { return now }})
+
+	// The declared volume does not exist yet: the workload still names the
+	// declared claim, the round creates no claim of its own, and the
+	// application is not Healthy.
+	first := len(store.applies)
+	reconcileRound(t, controller, "web")
+	firstRound := store.applies[first:]
+	if store.status == nil {
+		t.Fatal("the round wrote no status")
+	}
+	if store.status.Health.State == v1beta1.HealthStateHealthy {
+		t.Fatalf("health = %q with the declared volume absent, want not Healthy", store.status.Health.State)
+	}
+	if claim := submittedClaimName(t, firstRound); claim != "data" {
+		t.Fatalf("submitted claim name = %q, want the declared volume name", claim)
+	}
+	assertNoClaimSubmitted(t, firstRound)
+	if _, found := store.objects[roundKey(claimRef)]; found {
+		t.Fatal("a PVC exists before the user created the volume")
+	}
+	assertVolumeSet(t, store, []string{"data"})
+
+	// The user creates the declared volume; a migration bound its claim under
+	// another name, and the workload that mounts that claim is ready.
+	store.objects[roundKey(write.Ref{Group: api.Group, Version: "v1beta1", Kind: "Volume", Namespace: "apps", Name: "data"})] =
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": api.Group + "/v1beta1",
+			"kind":       "Volume",
+			"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+			"spec":       map[string]any{"mobility": string(v1beta1.VolumeMobilityClusterMovable)},
+			"status":     map[string]any{"boundClaim": "data-migrated"},
+		}}
+	for _, object := range rendered {
+		store.objects[roundKey(referenceOf(objectRefOf(object)))].Object["status"] = map[string]any{"replicas": int64(1), "readyReplicas": int64(1)}
+	}
+	second := len(store.applies)
+	reconcileRound(t, controller, "web")
+	secondRound := store.applies[second:]
+	if store.status == nil {
+		t.Fatal("the recovery round wrote no status")
+	}
+	if store.status.Health.State != v1beta1.HealthStateHealthy {
+		t.Fatalf("health = %q after the volume is bound and the workload is ready, want Healthy", store.status.Health.State)
+	}
+	if claim := submittedClaimName(t, secondRound); claim != "data-migrated" {
+		t.Fatalf("submitted claim name = %q after recovery, want the bound claim", claim)
+	}
+	assertNoClaimSubmitted(t, secondRound)
+	assertVolumeSet(t, store, []string{"data"})
+	if store.status.Applied == nil {
+		t.Fatal("the recovery round recorded no applied baseline")
+	}
+	applied := ""
+	for _, raw := range store.status.Applied.Render {
+		applied += string(raw.Raw)
+	}
+	if !strings.Contains(applied, `"claimName":"data-migrated"`) {
+		t.Fatalf("applied render = %q, want the workload mounted on the bound claim", applied)
+	}
+}
+
+// submittedClaimName reads the claim one round's submissions use for the
+// workload. It reads only that round, so a case never judges a previous round's
+// document as this round's write.
+func submittedClaimName(t *testing.T, submitted []*unstructured.Unstructured) string {
+	t.Helper()
+	for index := len(submitted) - 1; index >= 0; index-- {
+		object := submitted[index]
+		if object.GetKind() != "Deployment" {
+			continue
+		}
+		volumes, _, _ := unstructured.NestedSlice(object.Object, "spec", "template", "spec", "volumes")
+		if len(volumes) != 1 {
+			t.Fatalf("the submitted workload carries %d volumes, want one", len(volumes))
+		}
+		entry, _ := volumes[0].(map[string]any)
+		claim, _, _ := unstructured.NestedString(entry, "persistentVolumeClaim", "claimName")
+		return claim
+	}
+	t.Fatal("the round submitted no workload")
+	return ""
+}
+
+// assertNoClaimSubmitted refuses a round that wrote a claim of its own: the
+// declared volume stays the user's object (C-32, KOSD-TC-225).
+func assertNoClaimSubmitted(t *testing.T, submitted []*unstructured.Unstructured) {
+	t.Helper()
+	for _, object := range submitted {
+		if object.GetKind() == "PersistentVolumeClaim" {
+			t.Fatalf("the round submitted the claim %q; the declared volume is the user's object",
+				object.GetName())
+		}
+	}
+}
+
+// assertNoApplicationRewrite refuses a round that submitted the installed
+// application with another volume set: a reconcile that backfills the
+// definition's current defaults would show up here even if it kept the applied
+// render (C-32, KOSD-TC-224).
+func assertNoApplicationRewrite(t *testing.T, store *roundStore, from int, want []string) {
+	t.Helper()
+	for _, object := range store.applies[from:] {
+		if object.GetKind() != "Application" {
+			continue
+		}
+		volumes, _, err := unstructured.NestedStringSlice(object.Object, "spec", "volumes")
+		if err != nil || !slices.Equal(volumes, want) {
+			t.Fatalf("the round rewrote the installed volume set: %v, want %v", volumes, want)
+		}
+	}
+}
+
+// assertVolumeSet checks the installed application's exact volume list.
+func assertVolumeSet(t *testing.T, store *roundStore, want []string) {
+	t.Helper()
+	got, _, err := unstructured.NestedStringSlice(storedApplicationOf(t, store).Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the installed volume set: %v", err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want %v", got, want)
 	}
 }

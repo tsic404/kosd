@@ -643,8 +643,14 @@ func (p *Policy) checkReferences(ctx context.Context, session Session, ref contr
 	}
 	switch ref.Kind {
 	case "Application":
+		// A declared namespace is where the controller resolves the volume, so
+		// the ownership rule follows the same namespace (C-32, C-60).
+		namespace := ref.Namespace
+		if declared := nestedString(object, "spec", "namespace"); declared != "" {
+			namespace = declared
+		}
 		for _, name := range stringList(nestedValue(object, "spec", "volumes")) {
-			owner, found, err := p.ownerOf(ctx, "Volume", ref.Namespace, name)
+			owner, found, err := p.ownerOf(ctx, "Volume", namespace, name)
 			if err != nil {
 				return err
 			}

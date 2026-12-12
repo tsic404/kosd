@@ -25,7 +25,9 @@ type writeRecorder struct {
 	createErr error
 	writeErr  error
 	submitted *unstructured.Unstructured
-	deleted   *metav1.DeleteOptions
+	// created holds every object the write path created, in order.
+	created []*unstructured.Unstructured
+	deleted *metav1.DeleteOptions
 }
 
 // Resource implements dynamic.Interface.
@@ -51,7 +53,8 @@ func (r *recordedResource) Get(_ context.Context, name string, _ metav1.GetOptio
 }
 
 // Create implements dynamic.ResourceInterface.
-func (r *recordedResource) Create(_ context.Context, _ *unstructured.Unstructured, _ metav1.CreateOptions, _ ...string) (*unstructured.Unstructured, error) {
+func (r *recordedResource) Create(_ context.Context, object *unstructured.Unstructured, _ metav1.CreateOptions, _ ...string) (*unstructured.Unstructured, error) {
+	r.recorder.created = append(r.recorder.created, object.DeepCopy())
 	return nil, r.recorder.createErr
 }
 
