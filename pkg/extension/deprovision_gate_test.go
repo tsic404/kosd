@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
@@ -60,9 +61,21 @@ func gateResources() map[schema.GroupKind]string {
 // newDeprovisionGate builds the fake cluster one gate round reads and writes.
 func newDeprovisionGate(t *testing.T, artifacts MemoryArtifacts, objects ...runtime.Object) (*dynamicfake.FakeDynamicClient, *Gate) {
 	t.Helper()
+	// The installation epoch bounds provable history: fixtures are created after
+	// it unless a case says otherwise.
+	objects = append(objects, &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      installationEpochName,
+			"namespace": api.SystemNamespace,
+		},
+		"data": map[string]any{installationEpochKey: "2026-01-01T00:00:00Z"},
+	}})
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), gateListKinds(), objects...)
 	installComponentApplyReactor(client)
 	installProviderApplyReactor(client)
+	configMapApplyReactor(client)
 	resources := gateResources()
 	return client, &Gate{
 		Dynamic:   client,
@@ -72,12 +85,74 @@ func newDeprovisionGate(t *testing.T, artifacts MemoryArtifacts, objects ...runt
 	}
 }
 
+// configMapApplyReactor lets the fake tracker take the apply patches the kernel
+// writes for its own records: an apply creates the ConfigMap on first use, so
+// the contribution inventory and the abandonment manifest behave as they do
+// against a real API server.
+func configMapApplyReactor(client *dynamicfake.FakeDynamicClient) {
+	gvr := configMapResource
+	client.PrependReactor("patch", gvr.Resource, func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patch, ok := action.(clienttesting.PatchAction)
+		if !ok || patch.GetPatchType() != types.ApplyPatchType {
+			return false, nil, nil
+		}
+		applied := &unstructured.Unstructured{}
+		if err := json.Unmarshal(patch.GetPatch(), &applied.Object); err != nil {
+			return true, nil, err
+		}
+		stored, err := client.Tracker().Get(gvr, patch.GetNamespace(), patch.GetName())
+		if apierrors.IsNotFound(err) {
+			created := applied.DeepCopy()
+			created.SetName(patch.GetName())
+			if patch.GetNamespace() != "" {
+				created.SetNamespace(patch.GetNamespace())
+			}
+			if err := client.Tracker().Create(gvr, created, patch.GetNamespace()); err != nil {
+				return true, nil, err
+			}
+			return true, created.DeepCopy(), nil
+		}
+		if err != nil {
+			return true, nil, err
+		}
+		existing, ok := stored.(*unstructured.Unstructured)
+		if !ok {
+			return false, nil, nil
+		}
+		merged := existing.DeepCopy()
+		labels := merged.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		for key, value := range applied.GetLabels() {
+			labels[key] = value
+		}
+		merged.SetLabels(labels)
+		data, found, err := unstructured.NestedMap(applied.Object, "data")
+		if err != nil {
+			return true, nil, err
+		}
+		if found {
+			if err := unstructured.SetNestedMap(merged.Object, data, "data"); err != nil {
+				return true, nil, err
+			}
+		}
+		if err := client.Tracker().Update(gvr, merged, patch.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		return true, merged.DeepCopy(), nil
+	})
+}
+
 // gateComponent builds one managed system component naming a package.
 func gateComponent(name, uid, reference, digest string, deleting bool, finalizers ...string) *unstructured.Unstructured {
 	metadata := map[string]any{
 		"name":   name,
 		"uid":    uid,
 		"labels": map[string]any{markers.ManagedBy: write.ManagedByValue},
+		// The fixtures exist after the installation epoch unless a case rewrites
+		// the timestamp to model a pre-upgrade installation.
+		"creationTimestamp": "2026-01-02T00:00:00Z",
 	}
 	if deleting {
 		metadata["deletionTimestamp"] = "2026-01-02T00:00:00Z"
@@ -146,6 +221,8 @@ func sortedGateRefs(refs []write.Ref) []write.Ref {
 // gateInventory stores the contribution inventory one unreadable release reads.
 func gateInventory(t *testing.T, uid types.UID, registered Registered) *unstructured.Unstructured {
 	t.Helper()
+	registered.Served = true
+	registered.ServedKnown = true
 	encoded, err := json.Marshal(registered)
 	if err != nil {
 		t.Fatalf("encode inventory: %v", err)
@@ -561,6 +638,12 @@ type gateReferenceGate struct {
 	releaseErr  error
 	seen        []v1beta1.ObjectRef
 	releaseRuns int
+	// entered records that the gate judged the release, which the tests use to
+	// inject a failure only in the writes that follow the judgement.
+	entered bool
+	// onEnter runs when the gate starts judging, before the stored referrers are
+	// read, so a test can observe the state the pass wrote.
+	onEnter func()
 }
 
 func (g *gateReferenceGate) Referrers(context.Context, write.Ref) ([]v1beta1.ObjectRef, error) {
@@ -568,6 +651,10 @@ func (g *gateReferenceGate) Referrers(context.Context, write.Ref) ([]v1beta1.Obj
 }
 
 func (g *gateReferenceGate) Release(ctx context.Context, target write.Ref, stored func(context.Context) ([]v1beta1.ObjectRef, error), release func() error) ([]v1beta1.ObjectRef, error) {
+	g.entered = true
+	if g.onEnter != nil {
+		g.onEnter()
+	}
 	seen, err := stored(ctx)
 	if err != nil {
 		return nil, err
@@ -855,5 +942,64 @@ func TestDependentsOf__indexes_each_endpoint_by_its_component(t *testing.T) {
 	}
 	if got := dependents["issuer"]; len(got) != 1 || got[0].Name != "other" {
 		t.Fatalf("issuer dependents = %+v", got)
+	}
+}
+
+// KOSD-TC-111 / KOSD-C-102: the control plane accepts the release only when the
+// component is deleting, its declaration cannot be read, and no known or
+// unknown dependent holds it.
+func TestGateJudgeRelease__accepts_a_never_served_release_and_refuses_unknown_peers(t *testing.T) {
+	t.Parallel()
+
+	artifacts := MemoryArtifacts{}
+	_, gate := newDeprovisionGate(t, artifacts,
+		gateComponent("probe", "uid-probe", "test://missing", "", true, ComponentFinalizer),
+	)
+	verdict, err := gate.JudgeRelease(context.Background(), "probe")
+	if err != nil {
+		t.Fatalf("judge the release: %v", err)
+	}
+	if !verdict.Accepted {
+		t.Fatalf("verdict = %+v, want the release accepted for a never-served component", verdict)
+	}
+
+	// A live component whose edges no record answers may depend on the target:
+	// the release stays refused and names it.
+	_, gate = newDeprovisionGate(t, artifacts,
+		gateComponent("probe", "uid-probe", "test://missing", "", true, ComponentFinalizer),
+		gateComponent("peer", "uid-peer", "test://peer", "", false),
+	)
+	verdict, err = gate.JudgeRelease(context.Background(), "probe")
+	if err != nil {
+		t.Fatalf("judge the release with an unknown peer: %v", err)
+	}
+	if verdict.Accepted || verdict.Reason != controlplane.ReleaseRefusedDependents {
+		t.Fatalf("verdict = %+v, want the unknown peer refused as a dependent", verdict)
+	}
+	named := false
+	for _, dependent := range verdict.Dependents {
+		if dependent.Kind == "SystemComponent" && dependent.Name == "peer" {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("dependents = %+v, want the unknown peer named", verdict.Dependents)
+	}
+
+	// A readable declaration refuses the action outright.
+	content, digest, err := Pack(Declaration{Identifier: "example.readable", Version: "1.0.0", APIGroup: "readable.example.test"}, nil)
+	if err != nil {
+		t.Fatalf("pack the readable declaration: %v", err)
+	}
+	artifacts["test://readable"] = content
+	_, gate = newDeprovisionGate(t, artifacts,
+		gateComponent("readable", "uid-readable", "test://readable", digest, true, ComponentFinalizer),
+	)
+	verdict, err = gate.JudgeRelease(context.Background(), "readable")
+	if err != nil {
+		t.Fatalf("judge the readable release: %v", err)
+	}
+	if verdict.Accepted || verdict.Reason != controlplane.ReleaseRefusedReadable {
+		t.Fatalf("verdict = %+v, want the readable declaration refused", verdict)
 	}
 }

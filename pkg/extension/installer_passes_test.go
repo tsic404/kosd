@@ -185,9 +185,11 @@ func newInstallCluster(t *testing.T, objects []runtime.Object) *dynamicfake.Fake
 			installComponentResource: "SystemComponentList",
 			installProviderResource:  "ProviderList",
 			{Group: api.Group, Version: v1beta1.GroupVersion.Version, Resource: "endpoints"}: "EndpointList",
+			{Group: "", Version: "v1", Resource: "configmaps"}:                               "ConfigMapList",
 		}, objects...)
 	installComponentApplyReactor(client)
 	installProviderCreateReactor(client)
+	configMapApplyReactor(client)
 	return client
 }
 
@@ -301,4 +303,58 @@ func componentPhase(t *testing.T, client *dynamicfake.FakeDynamicClient, name st
 		t.Fatalf("read %s status.phase: %v", name, err)
 	}
 	return phase
+}
+
+// KOSD-TC-111 / KOSD-C-28 / KOSD-C-102: one component naming a package the
+// directory does not hold keeps its own Unavailable report and its own blocked
+// deletion, while every other component is still written in the same pass. The
+// reported defect was the opposite: a pending deletion made the gate fetch every
+// package, and the single bad reference aborted the round before any status was
+// written.
+func TestInstall__an_unreadable_package_does_not_stop_the_other_components_status(t *testing.T) {
+	t.Parallel()
+
+	objects, artifacts := installSet(t, 2)
+	objects = append(objects,
+		gateComponent("app-probe", "uid-app-probe", "test://missing", "", false),
+		gateComponent("app-gone", "uid-app-gone", "test://missing", "", true, ComponentFinalizer),
+	)
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), gateListKinds(), objects...)
+	installComponentApplyReactor(client)
+	installProviderCreateReactor(client)
+	configMapApplyReactor(client)
+	resources := gateResources()
+	installer := &Installer{
+		Dynamic:   client,
+		Resources: resources,
+		Artifacts: artifacts,
+		Status:    &write.Writer{Dynamic: client, Resources: resources},
+	}
+
+	installation, err := installer.Install(context.Background())
+	if err != nil {
+		t.Fatalf("the pass failed on one unreadable package: %v", err)
+	}
+	if installation == nil {
+		t.Fatal("the pass returned no installation, so every component's projection would be withheld")
+	}
+	for _, name := range []string{"app-00", "app-01"} {
+		if phase := componentPhase(t, client, name); phase != PhaseInstalled {
+			t.Errorf("%s phase = %q, want %q; one bad package starved it", name, phase, PhaseInstalled)
+		}
+	}
+	if phase := componentPhase(t, client, "app-probe"); phase != PhaseUnavailable {
+		t.Fatalf("app-probe phase = %q, want %q", phase, PhaseUnavailable)
+	}
+	verified := gateCondition(gateConditions(t, client, "app-probe"), ConditionPackageVerified)
+	if verified == nil || verified.Status != metav1.ConditionFalse || verified.Reason != ReasonPackageUnavailable {
+		t.Fatalf("PackageVerified = %+v, want False/%s", verified, ReasonPackageUnavailable)
+	}
+	blocked := gateCondition(gateConditions(t, client, "app-gone"), ConditionDeprovisionBlocked)
+	if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != ReasonDeclarationUnreadable {
+		t.Fatalf("DeprovisionBlocked = %+v, want True/%s", blocked, ReasonDeclarationUnreadable)
+	}
+	if stored := gateStoredComponent(t, client, "app-gone"); !hasFinalizer(stored, ComponentFinalizer) {
+		t.Fatal("the blocked deletion lost its finalizer before the release ran")
+	}
 }
