@@ -34,6 +34,10 @@ type desiredObject struct {
 	// again, so a decision taken at acceptance cannot outlive the target it
 	// named (C-97).
 	stored *unstructured.Unstructured
+	// materialized holds the volume names the definition added at the plan, so
+	// the write can re-judge the same explicit/default split it was decided on
+	// (C-122).
+	materialized []string
 	// Credential is the write-only credential a channel configuration carried;
 	// it is never part of the stored object (NOTIFY-C-5).
 	Credential string
@@ -371,6 +375,97 @@ func flatten(path string, value any, fields map[string]any) {
 func text(value any) string {
 	parsed, _ := value.(string)
 	return parsed
+}
+
+// firstSharedChange returns one comparable path both the request and another
+// writer changed since the plan read the object (C-05). The write then refuses
+// the request whole instead of overwriting that change.
+func firstSharedChange(stored, desired, current map[string]any) (string, bool) {
+	requested := changes(stored, desired)
+	fresh := changes(stored, current)
+	changed := make(map[string]bool, len(fresh))
+	for _, change := range fresh {
+		changed[change.Path] = true
+	}
+	for _, change := range requested {
+		if changed[change.Path] {
+			return change.Path, true
+		}
+	}
+	return "", false
+}
+
+// mergeConcurrentFields writes the fields the request changes onto the object
+// this write just read, so a concurrent change to another field survives the
+// write instead of being replaced by the plan's copy (C-05).
+func mergeConcurrentFields(desired desiredObject, current *unstructured.Unstructured) desiredObject {
+	stored := desired.stored
+	if stored == nil {
+		return desired
+	}
+	merged := current.DeepCopy()
+	if spec := mergeRequestedField(stored.Object["spec"], desired.Object.Object["spec"], current.Object["spec"]); spec != nil {
+		_ = unstructured.SetNestedField(merged.Object, spec, "spec")
+	} else {
+		delete(merged.Object, "spec")
+	}
+	for _, key := range []string{"labels", "annotations"} {
+		value := mergeRequestedField(nestedFieldOf(stored.Object, "metadata", key),
+			nestedFieldOf(desired.Object.Object, "metadata", key),
+			nestedFieldOf(current.Object, "metadata", key))
+		if value == nil {
+			unstructured.RemoveNestedField(merged.Object, "metadata", key)
+			continue
+		}
+		_ = unstructured.SetNestedField(merged.Object, value, "metadata", key)
+	}
+	desired.Object = merged
+	return desired
+}
+
+// mergeRequestedField keeps the values the request changes and the stored
+// values of everything else, so an untouched field follows the object the write
+// read. A map is merged key by key; anything else is replaced by the request
+// when it differs from the plan's copy.
+func mergeRequestedField(stored, desired, current any) any {
+	if equality.Semantic.DeepEqual(stored, desired) {
+		return current
+	}
+	storedMap, storedIsMap := stored.(map[string]any)
+	desiredMap, desiredIsMap := desired.(map[string]any)
+	currentMap, currentIsMap := current.(map[string]any)
+	if !storedIsMap || !desiredIsMap || !currentIsMap {
+		return desired
+	}
+	merged := make(map[string]any, len(desiredMap))
+	for key, value := range currentMap {
+		merged[key] = value
+	}
+	for key, value := range desiredMap {
+		merged[key] = mergeRequestedField(storedMap[key], value, currentMap[key])
+	}
+	for key := range storedMap {
+		if _, kept := desiredMap[key]; !kept {
+			delete(merged, key)
+		}
+	}
+	return merged
+}
+
+// stalePlanConflict reports a field that moved between the plan and the write.
+func stalePlanConflict(object desiredObject, path string) *Error {
+	return (&Error{
+		Code:      CodeConflict,
+		Message:   "对象 " + object.Ref.String() + " 的字段 " + path + " 在计划后被改写，需重新计划",
+		Stage:     StageApply,
+		Retryable: true,
+	}).about(object.Ref)
+}
+
+// nestedFieldOf reads a value below a chain of map keys.
+func nestedFieldOf(object map[string]any, path ...string) any {
+	value, _, _ := unstructured.NestedFieldNoCopy(object, path...)
+	return value
 }
 
 // nestedText reads a string below a chain of map keys.

@@ -469,3 +469,45 @@ func TestLoadRejectsAnotherExtensionsObservationClass(t *testing.T) {
 		t.Fatalf("an observation of another extension's class was accepted: %v", loaded.Problems)
 	}
 }
+
+// TestParse__KeepsTheVolumeNamesACatalogueEntryDeclares covers KOSD-C-32's
+// strict import: a bundled entry carries the volume names its definition
+// declares through the declaration decoder, and a misspelled sibling field is
+// still refused, so the names cannot arrive as free-form JSON.
+func TestParse__KeepsTheVolumeNamesACatalogueEntryDeclares(t *testing.T) {
+	document := `{
+  "identifier": "demo.widgets",
+  "version": "1.0.0",
+  "contributions": {
+    "catalogueSources": [{
+      "id": "demo",
+      "entries": [{
+        "id": "db",
+        "display": {"name": "Database"},
+        "definition": {
+          "package": {"version": "1.0.0", "digest": "sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"},
+          "config": [{"name": "user", "type": "string"}],
+          "template": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Name }}\n",
+          "volumes": ["data", "logs"]
+        }
+      }]
+    }]
+  }
+}`
+	declaration, err := Parse([]byte(document))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(declaration.Contributions.CatalogueSources) != 1 || len(declaration.Contributions.CatalogueSources[0].Entries) != 1 {
+		t.Fatalf("catalogue sources = %+v, want the one entry", declaration.Contributions.CatalogueSources)
+	}
+	got := declaration.Contributions.CatalogueSources[0].Entries[0].Definition.Volumes
+	if len(got) != 2 || got[0] != "data" || got[1] != "logs" {
+		t.Fatalf("declared volumes = %v, want [data logs]", got)
+	}
+
+	misspelled := strings.Replace(document, `"volumes"`, `"volume"`, 1)
+	if _, err := Parse([]byte(misspelled)); err == nil {
+		t.Fatal("a misspelled declaration field was accepted")
+	}
+}

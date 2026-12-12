@@ -17,6 +17,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/app"
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/markers"
@@ -289,4 +290,36 @@ func createOnApply(client *dynamicfake.FakeDynamicClient) {
 		}
 		return true, stored, nil
 	})
+}
+
+// TestSync__PublishesTheVolumeNamesADefinitionDeclares covers KOSD-TC-223's
+// import boundary: the volume names a catalogue entry declares survive the sync
+// that writes the definition, so an install reads them back from the cluster
+// (KOSD-C-32).
+func TestSync__PublishesTheVolumeNamesADefinitionDeclares(t *testing.T) {
+	ctx := context.Background()
+	client := catalogueCluster()
+	createOnApply(client)
+	spec := definition(t, nil)
+	spec.Volumes = []string{"data", "logs"}
+	digest, err := app.DefinitionDigest(spec)
+	if err != nil {
+		t.Fatalf("digest the definition: %v", err)
+	}
+	spec.Package.Digest = digest
+	service := New(declaredSource(offer("volumed", spec)), client)
+	if err := service.Sync(ctx); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	stored, err := client.Resource(applicationDefinitions()).Get(ctx, "volumed", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the synced definition: %v", err)
+	}
+	got, _, err := unstructured.NestedStringSlice(stored.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the published volume names: %v", err)
+	}
+	if len(got) != 2 || got[0] != "data" || got[1] != "logs" {
+		t.Fatalf("published volumes = %v, want [data logs]", got)
+	}
 }

@@ -12,8 +12,10 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
+	"github.com/tsic404/kosd/pkg/markers"
 )
 
 // validateApplicationWrite rejects an application write the config structure or
@@ -206,6 +208,309 @@ func (s *Server) materializeApplicationResources(ctx context.Context, object *un
 	spec["resources"] = encoded
 	if err := unstructured.SetNestedMap(object.Object, spec, "spec"); err != nil {
 		return internal(StageValidate, "资源默认值无法写入 spec")
+	}
+	return nil
+}
+
+// materializeApplicationVolumes adds the volume names a definition declares to
+// the create that installs it, before the write is authorized: the persisted
+// volume set is what the ownership rule judges (C-32, C-59, C-60). It answers
+// with the names it added, so the retained-data check runs on the set the
+// decision allowed instead of ahead of it: a session that does not own the
+// volume learns that, and only the session that may write meets the field
+// refusal. The write happens once, so a later definition update never reaches an
+// installed application (C-32).
+func (s *Server) materializeApplicationVolumes(ctx context.Context, object *unstructured.Unstructured) ([]string, *Error) {
+	if object.GetKind() != "Application" {
+		return nil, nil
+	}
+	spec, found, err := unstructured.NestedMap(object.Object, "spec")
+	if err != nil {
+		return nil, invalidField("spec 无法读取: " + err.Error())
+	}
+	if !found {
+		return nil, nil
+	}
+	definitionRef, _ := spec["definitionRef"].(string)
+	if definitionRef == "" {
+		return nil, nil
+	}
+	definition, err := s.applicationDefinition(ctx, definitionRef)
+	if err != nil {
+		return nil, s.readFailure(err, kernelRef("ApplicationDefinition", "", definitionRef))
+	}
+	if definition == nil || len(definition.Spec.Volumes) == 0 {
+		return nil, nil
+	}
+	submitted, failure := volumeNamesOfSpec(spec)
+	if failure != nil {
+		return nil, failure
+	}
+	merged := app.MergeVolumeNames(definition.Spec.Volumes, submitted)
+	if slices.Equal(merged, submitted) {
+		return nil, nil
+	}
+	values := make([]any, len(merged))
+	for index, name := range merged {
+		values[index] = name
+	}
+	spec["volumes"] = values
+	if err := unstructured.SetNestedMap(object.Object, spec, "spec"); err != nil {
+		return nil, internal(StageValidate, "卷默认值无法写入 spec")
+	}
+	return volumeNamesAbsentFrom(merged, submitted), nil
+}
+
+// refuseVolumeConflicts applies KOSD-C-122's admission matrix to the effective
+// volume names of one install: the explicit names the request lists and the
+// defaults the definition adds. The permission decision runs before this call, so
+// only names the session may use reach it; here the objects behind them are
+// judged conflict by conflict, and one conflict refuses the whole install before
+// it writes.
+//
+// A same-named claim decides first: rendering follows the volume's binding, so a
+// claim that no volume binds — no Volume object, no binding statement, or C-39's
+// release marker, which never counts as bound — has no usable binding and is
+// refused whether the name is explicit or a default. Without that conflict an
+// existing Volume may only be referenced explicitly; a default is refused
+// whatever the owner, history or binding of that volume. A name neither object
+// carries stays a default and the install writes it, so the user can create the
+// volume and its binding later (KOSD-C-32, KOSD-AC-103). An unreadable source is
+// a retryable answer, never an absence.
+func (s *Server) refuseVolumeConflicts(ctx context.Context, object *unstructured.Unstructured, explicit, defaults []string) *Error {
+	if len(explicit) == 0 && len(defaults) == 0 {
+		return nil
+	}
+	volumeType, ok := kernelType("Volume")
+	if !ok {
+		return internal(StageValidate, "Volume 不是内核对象类")
+	}
+	namespace := nestedText(object.Object, "spec", "namespace")
+	isDefault := make(map[string]bool, len(defaults))
+	for _, name := range defaults {
+		isDefault[name] = true
+	}
+	names := make([]string, 0, len(explicit)+len(defaults))
+	names = append(names, explicit...)
+	names = append(names, defaults...)
+	for _, name := range names {
+		claim, err := s.source.Get(ctx, claimType, namespace, name)
+		switch {
+		case err != nil && !apierrors.IsNotFound(err):
+			return s.readFailure(err, ObjectRef{Kind: "PersistentVolumeClaim", Namespace: namespace, Name: name})
+		}
+		volume, volumeErr := s.source.Get(ctx, volumeType, namespace, name)
+		if volumeErr != nil && !apierrors.IsNotFound(volumeErr) {
+			return s.readFailure(volumeErr, ObjectRef{Group: api.Group, Kind: "Volume", Namespace: namespace, Name: name})
+		}
+		if err == nil {
+			bound := ""
+			if volumeErr == nil {
+				bound = nestedText(volume.Object, "status", "boundClaim")
+			}
+			// A binding that moved to another claim supersedes this same-named
+			// claim: rendering follows the volume's binding, so an old released
+			// claim belongs to a valid migration rather than to a conflict, and
+			// the explicit name is admitted by the volume rule below (C-122,
+			// C-40). Any other combination still has to answer the claim.
+			if volumeErr != nil || bound == "" || bound == name {
+				switch {
+				case nestedText(claim.Object, "metadata", "labels", markers.Released) != "":
+					return volumeConflict(object, fmt.Sprintf("卷 %q 的同名声明带释放标记，没有可用绑定；需由有权操作者按 C-39 导入为卷并在绑定后显式重试", name))
+				case volumeErr != nil:
+					return volumeConflict(object, fmt.Sprintf("卷 %q 的同名声明没有对应卷对象，没有可用绑定；导入并绑定后显式重试", name))
+				case bound == "":
+					return volumeConflict(object, fmt.Sprintf("卷 %q 的同名声明没有绑定声明，没有可用绑定；绑定后显式重试", name))
+				}
+			}
+		}
+		if volumeErr == nil && isDefault[name] {
+			return volumeConflict(object, fmt.Sprintf("定义声明的卷 %q 已存在，默认卷名不能引用既有卷；确认后在请求的 spec.volumes 中显式列出该卷名", name))
+		}
+	}
+	return nil
+}
+
+// volumeConflict refuses one conflicting volume name: the install stops before
+// writing anything, and the caller has to act before retrying (C-122).
+func volumeConflict(object *unstructured.Unstructured, message string) *Error {
+	return (&Error{
+		Code:               CodeInvalidField,
+		Message:            message,
+		Stage:              StageValidate,
+		RequiresUserAction: true,
+		SideEffects:        SideEffectsNone,
+	}).about(refOfObject(object))
+}
+
+// explicitVolumeNames returns the names a submission listed: the effective set
+// without the defaults materialization added after it.
+func explicitVolumeNames(effective, added []string) []string {
+	if len(added) == 0 {
+		return effective
+	}
+	return effective[:len(effective)-len(added)]
+}
+
+// claimType is the claim a volume binds (C-39, C-40): C-122 reads it to decide
+// whether a same-named volume name has a usable binding.
+var claimType = ObjectType{
+	Version:    "v1",
+	Kind:       "PersistentVolumeClaim",
+	Resource:   "persistentvolumeclaims",
+	Namespaced: true,
+}
+
+// volumeNamesAbsentFrom returns the names of one list the other does not carry,
+// in order and without repeats.
+func volumeNamesAbsentFrom(names, present []string) []string {
+	seen := make(map[string]bool, len(present))
+	for _, name := range present {
+		seen[name] = true
+	}
+	absent := make([]string, 0, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		absent = append(absent, name)
+	}
+	return absent
+}
+
+// volumeNamesOfSpec reads the volume names a submitted application carries.
+func volumeNamesOfSpec(spec map[string]any) ([]string, *Error) {
+	names, _, err := unstructured.NestedStringSlice(spec, "volumes")
+	if err != nil {
+		return nil, invalidField("spec.volumes 不是卷名列表：" + err.Error())
+	}
+	return names, nil
+}
+
+// volumeNamesOfObject reads the volume names one desired object declares; a
+// class that carries none answers with an empty set.
+func volumeNamesOfObject(object *unstructured.Unstructured) ([]string, *Error) {
+	if object.GetKind() != "Application" {
+		return nil, nil
+	}
+	spec, found, err := unstructured.NestedMap(object.Object, "spec")
+	if err != nil {
+		return nil, invalidField("spec 无法读取: " + err.Error())
+	}
+	if !found {
+		return nil, nil
+	}
+	return volumeNamesOfSpec(spec)
+}
+
+// volumeNamesOfRaw reads the volume names a submitted body carries, before any
+// default is materialized into the decoded object.
+func volumeNamesOfRaw(raw map[string]any) []string {
+	spec, _ := raw["spec"].(map[string]any)
+	values, _ := spec["volumes"].([]any)
+	names := make([]string, 0, len(values))
+	for _, value := range values {
+		if name, ok := value.(string); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// keepStoredMaterializedFields judges a repeat create against the fields the
+// first write materialized on the server's behalf: the package's resource
+// defaults and the definition's volume names. The retry carries neither, so
+// treating the stored values as this request's own keeps it idempotent without
+// rewriting anything (C-12, C-32, C-67). The owner is not one of them: it is
+// the value this request's authorization resolves, compared like any other
+// submitted field, so a session that would create under another owner is not
+// mistaken for the request that installed the object. A submission that names
+// a volume the stored set lacks still differs and reports the object exists.
+func keepStoredMaterializedFields(object *unstructured.Unstructured, current map[string]any, submitted []string) *Error {
+	if object.GetKind() != "Application" {
+		return nil
+	}
+	spec, found, err := unstructured.NestedMap(object.Object, "spec")
+	if err != nil {
+		return invalidField("spec 无法读取: " + err.Error())
+	}
+	if !found {
+		return nil
+	}
+	currentSpec, _, _ := unstructured.NestedMap(current, "spec")
+	changed := false
+	stored, failure := resourcesOfSpec(currentSpec)
+	if failure != nil {
+		return failure
+	}
+	requested, failure := resourcesOfSpec(spec)
+	if failure != nil {
+		return failure
+	}
+	if merged := app.MergeResources(stored, requested); merged != nil {
+		encoded, err := runtime.DefaultUnstructuredConverter.ToUnstructured(merged)
+		if err != nil {
+			return internal(StageValidate, "资源规格无法编码")
+		}
+		spec["resources"] = encoded
+		changed = true
+	}
+	storedVolumes, present, err := unstructured.NestedStringSlice(currentSpec, "volumes")
+	if err == nil && present && len(storedVolumes) > 0 {
+		merged := app.MergeVolumeNames(submitted, storedVolumes)
+		values := make([]any, len(merged))
+		for index, name := range merged {
+			values[index] = name
+		}
+		spec["volumes"] = values
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if err := unstructured.SetNestedMap(object.Object, spec, "spec"); err != nil {
+		return internal(StageValidate, "对象期望状态无法写入 spec")
+	}
+	return nil
+}
+
+// mergeStoredApplicationVolumes keeps the stored volume names an update leaves
+// out: volumes are added by a spec write, never removed, because removing one is
+// irreversible and has its own confirmation (C-34, C-32). A replay of the
+// manifest that installed the application therefore keeps what the installation
+// materialized instead of dropping it.
+func mergeStoredApplicationVolumes(desired *unstructured.Unstructured, current map[string]any) *Error {
+	if desired.GetKind() != "Application" {
+		return nil
+	}
+	spec, found, err := unstructured.NestedMap(desired.Object, "spec")
+	if err != nil {
+		return invalidField("spec 无法读取: " + err.Error())
+	}
+	if !found {
+		return nil
+	}
+	currentSpec, _, _ := unstructured.NestedMap(current, "spec")
+	stored, present, err := unstructured.NestedStringSlice(currentSpec, "volumes")
+	if err != nil || !present || len(stored) == 0 {
+		return nil
+	}
+	submitted, failure := volumeNamesOfSpec(spec)
+	if failure != nil {
+		return failure
+	}
+	merged := app.MergeVolumeNames(submitted, stored)
+	if slices.Equal(merged, submitted) {
+		return nil
+	}
+	values := make([]any, len(merged))
+	for index, name := range merged {
+		values[index] = name
+	}
+	spec["volumes"] = values
+	if err := unstructured.SetNestedMap(desired.Object, spec, "spec"); err != nil {
+		return internal(StageValidate, "卷集合无法写入 spec")
 	}
 	return nil
 }

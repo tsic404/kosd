@@ -411,3 +411,36 @@ func TestPreauthorizationJudgesOnlyIdentityAndReference(t *testing.T) {
 		})
 	}
 }
+
+// TestMemberWrite__JudgesApplicationVolumesInTheDeclaredNamespace covers C-60: the
+// volume an application references is the one the controller resolves in its
+// declared namespace, so the ownership rule reads there, not in the
+// application's own metadata namespace (C-32).
+func TestMemberWrite__JudgesApplicationVolumesInTheDeclaredNamespace(t *testing.T) {
+	source := fixedSource{objects: map[string]map[string]any{
+		"Volume/apps/theirs":    {"spec": map[string]any{"owner": "bob"}},
+		"Volume/default/theirs": {"spec": map[string]any{"owner": "bob"}},
+	}}
+	policy := &access.Policy{Objects: source}
+	request := func(declared string) controlplane.Request {
+		return controlplane.Request{
+			Verb: controlplane.VerbCreate,
+			Ref:  controlplane.ObjectRef{Group: api.Group, Kind: "Application", Namespace: "default", Name: "web"},
+			Object: map[string]any{
+				"metadata": map[string]any{"name": "web", "namespace": "default"},
+				"spec": map[string]any{
+					"namespace":     declared,
+					"definitionRef": "db",
+					"volumes":       []any{"theirs"},
+				},
+			},
+		}
+	}
+	member := access.Session{Username: "alice", Role: write.RoleMember}
+	if _, err := policy.Decide(context.Background(), member, request("apps")); err == nil {
+		t.Fatal("a member referenced another account's volume in the declared namespace")
+	}
+	if _, err := policy.Decide(context.Background(), member, request("elsewhere")); err != nil {
+		t.Fatalf("a declared namespace without that volume was refused: %v", err)
+	}
+}

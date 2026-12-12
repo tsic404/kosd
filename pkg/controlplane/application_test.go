@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -907,5 +908,905 @@ func TestPlanJudgesOnlyTheCreatesOfAnUninstallableEntry(t *testing.T) {
 		Objects: []map[string]any{created},
 	}); failure == nil || failure.Code != CodeCapabilityMissing {
 		t.Fatalf("plan of a new application = %v, want %s", failure, CodeCapabilityMissing)
+	}
+}
+
+// TestCreate__AddsTheDeclaredVolumeNamesBesideTheSubmittedOnes covers KOSD-TC-223
+// and KOSD-AC-103: an installation writes the names the definition declares into
+// the application volume set, keeps the submitted names, and creates no volume
+// object — the declared volume has no object of its own here (KOSD-TC-225).
+func TestCreate__AddsTheDeclaredVolumeNamesBesideTheSubmittedOnes(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	response := createApplication(t, server, applicationVolumesBody(t, "two", []string{"cache"}))
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("create = %d, want %d; body %s", response.Code, http.StatusAccepted, response.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the application and no volume object", len(recorder.created))
+	}
+	created := recorder.created[0]
+	if created.GetKind() != "Application" {
+		t.Fatalf("created a %s, want the application", created.GetKind())
+	}
+	got, _, err := unstructured.NestedStringSlice(created.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the created volume set: %v", err)
+	}
+	if want := []string{"cache", "data"}; !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want %v", got, want)
+	}
+}
+
+// TestCreate__TakesTheDefinitionAsItStandsAtInstallation covers the second half
+// of KOSD-TC-224: after the same-name definition changed its declared set, a new
+// installation takes the new names while the earlier application keeps the set
+// its installation froze.
+func TestCreate__TakesTheDefinitionAsItStandsAtInstallation(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	source := &fakeSource{}
+	server, err := New(Config{Dynamic: recorder, Source: source})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	first := createApplication(t, server, applicationVolumesBody(t, "three", nil))
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first create = %d, want %d; body %s", first.Code, http.StatusAccepted, first.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the first application", len(recorder.created))
+	}
+	source.objects = append(source.objects, observe(recorder.created[0].Object))
+
+	// The same-name definition now declares logs and no longer declares data.
+	recorder.current = volumeDefinition([]string{"logs"})
+	second := createApplication(t, server, applicationVolumesBody(t, "four", nil))
+	if second.Code != http.StatusAccepted {
+		t.Fatalf("second create = %d, want %d; body %s", second.Code, http.StatusAccepted, second.Body)
+	}
+	if len(recorder.created) != 2 {
+		t.Fatalf("created %d objects, want two applications", len(recorder.created))
+	}
+	got, _, err := unstructured.NestedStringSlice(recorder.created[1].Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the second volume set: %v", err)
+	}
+	if want := []string{"logs"}; !slices.Equal(got, want) {
+		t.Fatalf("second volume set = %v, want %v", got, want)
+	}
+	installed, _, err := unstructured.NestedStringSlice(source.objects[0].Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the installed volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(installed, want) {
+		t.Fatalf("installed volume set = %v, want the frozen %v", installed, want)
+	}
+}
+
+// TestUpdate__KeepsTheVolumeSetAnInstallationFroze covers the first half of
+// KOSD-TC-224: a definition that gained a name does not reach an application
+// that is already installed, because materialization happened once.
+func TestUpdate__KeepsTheVolumeSetAnInstallationFroze(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data", "logs"})}
+	stored := storedApplication()
+	stored["spec"].(map[string]any)["volumes"] = []any{"cache", "data"}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{objects: []ObservedObject{observe(stored)}}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/resources/Application/one?namespace=default",
+		bytes.NewReader(applicationVolumesBody(t, "one", []string{"cache", "data"})))
+	request.Header.Set("If-Match", "7")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("update = %d, want %d; body %s", response.Code, http.StatusAccepted, response.Body)
+	}
+	if recorder.submitted == nil {
+		t.Fatal("the update wrote nothing")
+	}
+	got, _, err := unstructured.NestedStringSlice(recorder.submitted.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the written volume set: %v", err)
+	}
+	if want := []string{"cache", "data"}; !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want the frozen %v", got, want)
+	}
+}
+
+// TestPlan__MaterializesTheDeclaredVolumeNamesForACreate covers the desired-set
+// path: a create carries the definition's volume names in the desired spec, so
+// an apply does not install an application without them (C-12, C-32).
+func TestPlan__MaterializesTheDeclaredVolumeNamesForACreate(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	plan, desired, _, failure := server.buildPlan(context.Background(), context.Background(), VerbPlan, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", []string{"cache"})},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Create) != 1 || plan.Create[0].Ref.Name != "two" {
+		t.Fatalf("create = %v, want two", plan.Create)
+	}
+	got, _, err := unstructured.NestedStringSlice(desired[0].Object.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the planned volume set: %v", err)
+	}
+	if want := []string{"cache", "data"}; !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want %v", got, want)
+	}
+}
+
+// volumeDefinition is a valid application definition that declares the given
+// volume names as package defaults (C-32).
+func volumeDefinition(volumes []string) *unstructured.Unstructured {
+	return volumeDefinitionWith(volumes, nil)
+}
+
+// volumeDefinitionWith is a valid definition declaring the given volume names
+// and, when set, the package resource defaults (C-32, C-67).
+func volumeDefinitionWith(volumes []string, resources *v1beta1.ResourceRequirements) *unstructured.Unstructured {
+	definition := &v1beta1.ApplicationDefinition{
+		TypeMeta:   metav1.TypeMeta{APIVersion: api.Group + "/v1beta1", Kind: "ApplicationDefinition"},
+		ObjectMeta: metav1.ObjectMeta{Name: "db"},
+		Spec: v1beta1.ApplicationDefinitionSpec{
+			Package:   v1beta1.PackageIdentity{Version: "1.0.0"},
+			Config:    []v1beta1.ConfigField{{Name: "user", Type: "string"}},
+			Template:  "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Name }}\n",
+			Volumes:   append([]string(nil), volumes...),
+			Resources: resources,
+		},
+	}
+	digest, err := app.DefinitionDigest(definition.Spec)
+	if err != nil {
+		panic(err)
+	}
+	definition.Spec.Package.Digest = digest
+	document, err := runtime.DefaultUnstructuredConverter.ToUnstructured(definition)
+	if err != nil {
+		panic(err)
+	}
+	return &unstructured.Unstructured{Object: document}
+}
+
+// nestedValueOf reads one value below a chain of map keys.
+func nestedValueOf(object map[string]any, path ...string) any {
+	var value any = object
+	for _, key := range path {
+		parent, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		value = parent[key]
+	}
+	return value
+}
+
+// storedVolumeApplication is one stored application the volumeDefinition kind
+// accepts, carrying the given volume set.
+func storedVolumeApplication(volumes []string) map[string]any {
+	object := applicationVolumesObject("one", nil)
+	if len(volumes) > 0 {
+		values := make([]any, len(volumes))
+		for index, name := range volumes {
+			values[index] = name
+		}
+		object["spec"].(map[string]any)["volumes"] = values
+	}
+	return object
+}
+
+// applicationVolumesObject is one application write the volumeDefinition kind
+// accepts, carrying the given submitted volume names.
+func applicationVolumesObject(name string, volumes []string) map[string]any {
+	spec := map[string]any{
+		"definitionRef": "db",
+		"namespace":     "apps",
+		"config":        map[string]any{"user": "app"},
+	}
+	if volumes != nil {
+		spec["volumes"] = volumes
+	}
+	return map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Application",
+		"metadata":   map[string]any{"name": name, "namespace": "default"},
+		"spec":       spec,
+	}
+}
+
+// applicationVolumesBody encodes one application write.
+func applicationVolumesBody(t *testing.T, name string, volumes []string) []byte {
+	t.Helper()
+	body, err := json.Marshal(applicationVolumesObject(name, volumes))
+	if err != nil {
+		t.Fatalf("encode the body: %v", err)
+	}
+	return body
+}
+
+// createApplication runs one application create against the given server.
+func createApplication(t *testing.T, server *Server, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/resources/Application?namespace=default",
+		bytes.NewReader(body))
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	return response
+}
+
+// decidingAuthorizer records the objects each decision judged.
+type decidingAuthorizer struct {
+	seen []map[string]any
+}
+
+// Decide implements Authorizer.
+func (a *decidingAuthorizer) Decide(_ context.Context, request Request) (Grant, error) {
+	a.seen = append(a.seen, runtime.DeepCopyJSON(request.Object))
+	return Grant{}, nil
+}
+
+// TestCreate__JudgesTheMaterializedVolumeSet covers C-59/C-60: the decision
+// that lets a create run reads the volume set the installation will persist,
+// not only the submitted one.
+func TestCreate__JudgesTheMaterializedVolumeSet(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	authorizer := &decidingAuthorizer{}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{}, Authorizer: authorizer})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	response := createApplication(t, server, applicationVolumesBody(t, "two", []string{"cache"}))
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("create = %d, want %d; body %s", response.Code, http.StatusAccepted, response.Body)
+	}
+	if len(authorizer.seen) == 0 {
+		t.Fatal("the create was decided without an authorization request")
+	}
+	judged := authorizer.seen[len(authorizer.seen)-1]
+	got, _, err := unstructured.NestedStringSlice(judged, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the judged volume set: %v", err)
+	}
+	if want := []string{"cache", "data"}; !slices.Equal(got, want) {
+		t.Fatalf("judged volume set = %v, want %v", got, want)
+	}
+}
+
+// TestCreate__KeepsADeclaredVolumeWhenTheSubmissionRepeatsAName covers the
+// boundary KOSD-C-32's set semantics leave: a repeated submitted name must not
+// hide the declared one from the write.
+func TestCreate__KeepsADeclaredVolumeWhenTheSubmissionRepeatsAName(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	response := createApplication(t, server, applicationVolumesBody(t, "two", []string{"cache", "cache"}))
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("create = %d, want %d; body %s", response.Code, http.StatusAccepted, response.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the application", len(recorder.created))
+	}
+	got, _, err := unstructured.NestedStringSlice(recorder.created[0].Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the created volume set: %v", err)
+	}
+	if want := []string{"cache", "data"}; !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want %v", got, want)
+	}
+}
+
+// TestCreate__ReplaysAfterTheDefinitionChangedItsDefaults covers C-12: the same
+// POST body is the same request even when the definition has since declared a
+// different default, so a retry is accepted without rewriting the frozen set or
+// adding the new default. A body naming a volume the stored set lacks is a
+// different request and still reports the object exists.
+func TestCreate__ReplaysAfterTheDefinitionChangedItsDefaults(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"logs"})}
+	stored := storedVolumeApplication([]string{"cache", "data"})
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{objects: []ObservedObject{observe(stored)}}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	replay := createApplication(t, server, applicationVolumesBody(t, "one", []string{"cache"}))
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("replay = %d, want %d; body %s", replay.Code, http.StatusAccepted, replay.Body)
+	}
+	var answer struct {
+		Accepted   bool `json:"accepted"`
+		Idempotent bool `json:"idempotent"`
+	}
+	if err := json.Unmarshal(replay.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("decode the answer: %v", err)
+	}
+	if !answer.Accepted || !answer.Idempotent {
+		t.Fatalf("answer = %+v, want an idempotent acceptance", answer)
+	}
+	if len(recorder.created) != 0 {
+		t.Fatal("a replay wrote the object again")
+	}
+	changed := createApplication(t, server, applicationVolumesBody(t, "one", []string{"cache", "extra"}))
+	if changed.Code != http.StatusConflict {
+		t.Fatalf("changed request = %d, want %d; body %s", changed.Code, http.StatusConflict, changed.Body)
+	}
+	if !strings.Contains(changed.Body.String(), CodeObjectExists) {
+		t.Fatalf("changed request body %s does not report %s", changed.Body, CodeObjectExists)
+	}
+}
+
+// TestCreate__RefusesAnExistingVolumeAsADefinitionDefault covers C-122: a
+// volume that already exists may be the data a previous instance retained
+// (normal uninstall or orphan both leave it), so a definition default does not
+// silently attach it; naming it in the submission is the user's explicit
+// choice. A volume that does not exist yet stays a default (KOSD-TC-225), and
+// the identity is resolved in the application's declared namespace.
+func TestCreate__RefusesAnExistingVolumeAsADefinitionDefault(t *testing.T) {
+	existing := map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+		"spec":       map[string]any{"mobility": "cluster-movable"},
+	}
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{objects: []ObservedObject{observe(existing)}}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	refused := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if refused.Code != http.StatusBadRequest {
+		t.Fatalf("default install = %d, want %d; body %s", refused.Code, http.StatusBadRequest, refused.Body)
+	}
+	if !strings.Contains(refused.Body.String(), "已存在") || !strings.Contains(refused.Body.String(), "data") {
+		t.Fatalf("refusal body %s does not name the existing volume", refused.Body)
+	}
+	if len(recorder.created) != 0 {
+		t.Fatal("a refused install wrote the object")
+	}
+
+	explicit := createApplication(t, server, applicationVolumesBody(t, "two", []string{"data"}))
+	if explicit.Code != http.StatusAccepted {
+		t.Fatalf("explicit install = %d, want %d; body %s", explicit.Code, http.StatusAccepted, explicit.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the application", len(recorder.created))
+	}
+	got, _, err := unstructured.NestedStringSlice(recorder.created[0].Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the created volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want %v", got, want)
+	}
+}
+
+// TestCreate__ReadsTheVolumeIdentityInTheDeclaredNamespace covers the
+// resolution C-122 requires: a same-named volume in another namespace is not the
+// object this application declares, so it neither blocks nor is attached.
+func TestCreate__ReadsTheVolumeIdentityInTheDeclaredNamespace(t *testing.T) {
+	elsewhere := map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "default"},
+		"spec":       map[string]any{"mobility": "cluster-movable"},
+	}
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{objects: []ObservedObject{observe(elsewhere)}}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	response := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("create = %d, want %d; body %s", response.Code, http.StatusAccepted, response.Body)
+	}
+	got, _, err := unstructured.NestedStringSlice(recorder.created[0].Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the created volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(got, want) {
+		t.Fatalf("volume set = %v, want %v", got, want)
+	}
+}
+
+// TestCreate__ReplaysWithTheOwnerAndDefaultsTheFirstWriteStored covers C-12 with
+// the parts the server writes on a create: the owner the seam returned, the
+// package's resource defaults and the materialized volume names are not in the
+// retried body, so the comparison keeps the stored values and the same request
+// is accepted without a second write.
+func TestCreate__ReplaysWithTheOwnerAndDefaultsTheFirstWriteStored(t *testing.T) {
+	definition := volumeDefinitionWith([]string{"data"}, &v1beta1.ResourceRequirements{
+		Requests: v1beta1.ResourceList{CPU: "100m"},
+	})
+	recorder := &writeRecorder{current: definition}
+	source := &fakeSource{}
+	server, err := New(Config{Dynamic: recorder, Source: source, Authorizer: ownerAuthorizer{owner: "alice"}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	first := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first create = %d, want %d; body %s", first.Code, http.StatusAccepted, first.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the first application", len(recorder.created))
+	}
+	stored := recorder.created[0].DeepCopy()
+	if owner := text(nestedValueOf(stored.Object, "spec", "owner")); owner != "alice" {
+		t.Fatalf("stored owner = %q, want the seam value", owner)
+	}
+	source.objects = append(source.objects, observe(stored.Object))
+
+	replay := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("replay = %d, want %d; body %s", replay.Code, http.StatusAccepted, replay.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatal("a replay wrote the object again")
+	}
+}
+
+// ownerAuthorizer returns one fixed owner on every create.
+type ownerAuthorizer struct{ owner string }
+
+// Decide implements Authorizer.
+func (a ownerAuthorizer) Decide(context.Context, Request) (Grant, error) {
+	return Grant{Owner: a.owner}, nil
+}
+
+// TestPlan__ReplayKeepsTheMaterializedVolumeSet covers C-12 on the desired-set
+// path: replaying the manifest that installed an application neither plans a
+// false update nor drops the volume the installation materialized, while an
+// added name is still applied.
+func TestPlan__ReplayKeepsTheMaterializedVolumeSet(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"logs"})}
+	stored := storedVolumeApplication([]string{"cache", "data"})
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{objects: []ObservedObject{observe(stored)}}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	request := func(volumes []string) SetRequest {
+		return SetRequest{Objects: []map[string]any{applicationVolumesObject("one", volumes)}}
+	}
+	plan, desired, _, failure := server.buildPlan(context.Background(), context.Background(), VerbPlan, request([]string{"cache"}))
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Create) != 0 || len(plan.Update) != 0 {
+		t.Fatalf("replay planned creates %v and updates %v, want neither", plan.Create, plan.Update)
+	}
+	kept, _, err := unstructured.NestedStringSlice(desired[0].Object.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the planned volume set: %v", err)
+	}
+	if want := []string{"cache", "data"}; !slices.Equal(kept, want) {
+		t.Fatalf("planned volume set = %v, want the frozen %v", kept, want)
+	}
+
+	added, _, _, failure := server.buildPlan(context.Background(), context.Background(), VerbPlan, request([]string{"cache", "extra"}))
+	if failure != nil {
+		t.Fatalf("build plan for the added name: %v", failure)
+	}
+	if len(added.Update) != 1 {
+		t.Fatalf("update = %v, want the added volume applied", added.Update)
+	}
+	var reported bool
+	for _, change := range added.Update[0].Changes {
+		if strings.HasPrefix(change.Path, "spec.volumes") {
+			reported = true
+		}
+	}
+	if !reported {
+		t.Fatalf("changes = %v, want the volume addition reported", added.Update[0].Changes)
+	}
+}
+
+// TestPlan__LeavesResourceDefaultsToTheSingleObjectPath covers the compatibility
+// boundary of C-67: the desired-set create materializes the declared volume
+// names but keeps the base behavior for resource defaults, which only the
+// single-object create fills.
+func TestPlan__LeavesResourceDefaultsToTheSingleObjectPath(t *testing.T) {
+	definition := volumeDefinitionWith([]string{"data"}, &v1beta1.ResourceRequirements{
+		Requests: v1beta1.ResourceList{CPU: "100m"},
+	})
+	recorder := &writeRecorder{current: definition}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	_, desired, _, failure := server.buildPlan(context.Background(), context.Background(), VerbPlan, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", nil)},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if _, present, _ := unstructured.NestedMap(desired[0].Object.Object, "spec", "resources"); present {
+		t.Fatal("the set path materialized resource defaults, which the single-object path owns (C-67)")
+	}
+	volumes, _, err := unstructured.NestedStringSlice(desired[0].Object.Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the planned volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(volumes, want) {
+		t.Fatalf("volume set = %v, want %v", volumes, want)
+	}
+}
+
+// switchingOwnerAuthorizer returns the owner its field holds, so one server can
+// answer two sessions in sequence.
+type switchingOwnerAuthorizer struct{ owner string }
+
+// Decide implements Authorizer.
+func (a *switchingOwnerAuthorizer) Decide(context.Context, Request) (Grant, error) {
+	return Grant{Owner: a.owner}, nil
+}
+
+// TestCreate__NormalizesTheOwnerFromThisRequestOnAReplay covers C-12/C-60 on
+// the existing-object branch: the owner compared is the one this request's
+// authorization resolves, not the stored one. The session that installed the
+// object repeats its body and is accepted without a write; a session that would
+// create under another owner is not mistaken for it, and a changed expectation
+// from the first session still reports the object exists.
+func TestCreate__NormalizesTheOwnerFromThisRequestOnAReplay(t *testing.T) {
+	definition := volumeDefinitionWith([]string{"data"}, &v1beta1.ResourceRequirements{
+		Requests: v1beta1.ResourceList{CPU: "100m"},
+	})
+	recorder := &writeRecorder{current: definition}
+	source := &fakeSource{}
+	authorizer := &switchingOwnerAuthorizer{owner: "alice"}
+	server, err := New(Config{Dynamic: recorder, Source: source, Authorizer: authorizer})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	first := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first create = %d, want %d; body %s", first.Code, http.StatusAccepted, first.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the first application", len(recorder.created))
+	}
+	stored := recorder.created[0].DeepCopy()
+	if owner := nestedText(stored.Object, "spec", "owner"); owner != "alice" {
+		t.Fatalf("stored owner = %q, want the granted value", owner)
+	}
+	if volumes, _, _ := unstructured.NestedStringSlice(stored.Object, "spec", "volumes"); !slices.Equal(volumes, []string{"data"}) {
+		t.Fatalf("stored volume set = %v, want the materialized [data]", volumes)
+	}
+	if resources, _, _ := unstructured.NestedMap(stored.Object, "spec", "resources", "requests"); text(resources["cpu"]) != "100m" {
+		t.Fatalf("stored resources = %v, want the package default", resources)
+	}
+	source.objects = append(source.objects, observe(stored.Object))
+
+	replay := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("replay = %d, want %d; body %s", replay.Code, http.StatusAccepted, replay.Body)
+	}
+	var answer struct {
+		Idempotent bool `json:"idempotent"`
+	}
+	if err := json.Unmarshal(replay.Body.Bytes(), &answer); err != nil || !answer.Idempotent {
+		t.Fatalf("replay answer = %s, want an idempotent acceptance", replay.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatal("the same session's replay wrote the object again")
+	}
+
+	authorizer.owner = "bob"
+	foreign := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if foreign.Code != http.StatusConflict {
+		t.Fatalf("another session's replay = %d, want %d; body %s", foreign.Code, http.StatusConflict, foreign.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatal("a foreign session's replay wrote the object")
+	}
+
+	authorizer.owner = "alice"
+	changed := createApplication(t, server, applicationVolumesBody(t, "two", []string{"data", "extra"}))
+	if changed.Code != http.StatusConflict {
+		t.Fatalf("changed request = %d, want %d; body %s", changed.Code, http.StatusConflict, changed.Body)
+	}
+}
+
+// volumeObjectBody is one volume create the API accepts (C-38).
+func volumeObjectBody(t *testing.T, name string) map[string]any {
+	t.Helper()
+	return map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": name, "namespace": "default"},
+		"spec":       map[string]any{"mobility": string(v1beta1.VolumeMobilityClusterMovable)},
+	}
+}
+
+// createObject runs one kernel-object create against the given server.
+func createObject(t *testing.T, server *Server, kind string, body map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("encode the %s body: %v", kind, err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/resources/"+kind+"?namespace=default", bytes.NewReader(encoded))
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	return recorder
+}
+
+// TestCreate__ReplaysAnotherOwnedKindWithTheGrantedOwner covers C-12/C-60 for a
+// class other than Application: the server writes spec.owner on the first
+// create, so the retry omits it, and the comparison must normalize it from this
+// request's grant instead of answering a conflict. A changed expectation still
+// reports the object exists.
+func TestCreate__ReplaysAnotherOwnedKindWithTheGrantedOwner(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition(nil)}
+	source := &fakeSource{}
+	server, err := New(Config{Dynamic: recorder, Source: source, Authorizer: ownerAuthorizer{owner: "alice"}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	body := volumeObjectBody(t, "data")
+	first := createObject(t, server, "Volume", body)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first create = %d, want %d; body %s", first.Code, http.StatusAccepted, first.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the volume", len(recorder.created))
+	}
+	stored := recorder.created[0].DeepCopy()
+	if owner := nestedText(stored.Object, "spec", "owner"); owner != "alice" {
+		t.Fatalf("stored owner = %q, want the granted value", owner)
+	}
+	source.objects = append(source.objects, observe(stored.Object))
+
+	replay := createObject(t, server, "Volume", volumeObjectBody(t, "data"))
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("replay = %d, want %d; body %s", replay.Code, http.StatusAccepted, replay.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatal("the replay wrote the volume again")
+	}
+
+	changed := volumeObjectBody(t, "data")
+	changed["spec"].(map[string]any)["capacity"] = "2Gi"
+	conflict := createObject(t, server, "Volume", changed)
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("changed request = %d, want %d; body %s", conflict.Code, http.StatusConflict, conflict.Body)
+	}
+}
+
+// TestCreate__AdmitsVolumeNamesByTheConflictMatrix covers KOSD-C-122's
+// admission matrix on the single-object create: a claim that no volume binds
+// (no Volume, no binding statement, or the release marker) refuses the install
+// whether the name is explicit or a default; without that conflict an existing
+// Volume is admitted only when the request lists it explicitly; a name neither
+// object carries stays a default. Every refusal leaves no object behind.
+func TestCreate__AdmitsVolumeNamesByTheConflictMatrix(t *testing.T) {
+	volume := func(name, namespace, bound string) map[string]any {
+		object := map[string]any{
+			"apiVersion": api.Group + "/v1beta1",
+			"kind":       "Volume",
+			"metadata":   map[string]any{"name": name, "namespace": namespace},
+			"spec":       map[string]any{"mobility": "cluster-movable"},
+		}
+		if bound != "" {
+			object["status"] = map[string]any{"boundClaim": bound}
+		}
+		return object
+	}
+	claim := func(name, namespace string, released bool) map[string]any {
+		metadata := map[string]any{"name": name, "namespace": namespace}
+		if released {
+			metadata["labels"] = map[string]any{markers.Released: "true"}
+		}
+		return map[string]any{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": metadata}
+	}
+	cases := []struct {
+		name     string
+		objects  []map[string]any
+		explicit bool
+		code     int
+		want     string
+	}{
+		{name: "a released claim without a volume refuses the default", objects: []map[string]any{claim("data", "apps", true)}, code: http.StatusBadRequest, want: "释放标记"},
+		{name: "a released claim refuses an explicit name", objects: []map[string]any{claim("data", "apps", true)}, explicit: true, code: http.StatusBadRequest, want: "释放标记"},
+		{name: "a released claim refuses even a bound volume", objects: []map[string]any{claim("data", "apps", true), volume("data", "apps", "data")}, explicit: true, code: http.StatusBadRequest, want: "释放标记"},
+		{name: "an unmarked claim without a volume refuses the default", objects: []map[string]any{claim("data", "apps", false)}, code: http.StatusBadRequest, want: "没有对应卷对象"},
+		{name: "an unmarked claim without a volume refuses an explicit name", objects: []map[string]any{claim("data", "apps", false)}, explicit: true, code: http.StatusBadRequest, want: "没有对应卷对象"},
+		{name: "a claim with an unbound volume refuses an explicit name", objects: []map[string]any{claim("data", "apps", false), volume("data", "apps", "")}, explicit: true, code: http.StatusBadRequest, want: "没有绑定声明"},
+		{name: "a migrated binding admits the explicit name", objects: []map[string]any{claim("data", "apps", false), volume("data", "apps", "data-migrated")}, explicit: true, code: http.StatusAccepted},
+		{name: "a released claim superseded by a migrated binding admits the explicit name", objects: []map[string]any{claim("data", "apps", true), volume("data", "apps", "data-migrated")}, explicit: true, code: http.StatusAccepted},
+		{name: "a released claim superseded by a migrated binding still refuses the default", objects: []map[string]any{claim("data", "apps", true), volume("data", "apps", "data-migrated")}, code: http.StatusBadRequest, want: "默认卷名不能引用既有卷"},
+		{name: "a migrated binding still refuses the default", objects: []map[string]any{claim("data", "apps", false), volume("data", "apps", "data-migrated")}, code: http.StatusBadRequest, want: "默认卷名不能引用既有卷"},
+		{name: "an existing volume refuses the default", objects: []map[string]any{volume("data", "apps", "")}, code: http.StatusBadRequest, want: "默认卷名不能引用既有卷"},
+		{name: "an existing volume admits the explicit name", objects: []map[string]any{volume("data", "apps", "")}, explicit: true, code: http.StatusAccepted},
+		{name: "a free name stays a default", code: http.StatusAccepted},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			objects := make([]ObservedObject, 0, len(test.objects))
+			for _, object := range test.objects {
+				objects = append(objects, observe(object))
+			}
+			recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+			server, err := New(Config{Dynamic: recorder, Source: &fakeSource{objects: objects}})
+			if err != nil {
+				t.Fatalf("build control plane: %v", err)
+			}
+			var volumes []string
+			if test.explicit {
+				volumes = []string{"data"}
+			}
+			response := createApplication(t, server, applicationVolumesBody(t, "two", volumes))
+			if response.Code != test.code {
+				t.Fatalf("create = %d, want %d; body %s", response.Code, test.code, response.Body)
+			}
+			if test.code != http.StatusAccepted {
+				if !strings.Contains(response.Body.String(), test.want) || !strings.Contains(response.Body.String(), "data") {
+					t.Fatalf("refusal %s does not name the conflict %q", response.Body, test.want)
+				}
+				if len(recorder.created) != 0 {
+					t.Fatal("a refused install wrote the object")
+				}
+				return
+			}
+			if len(recorder.created) != 1 {
+				t.Fatalf("created %d objects, want the application", len(recorder.created))
+			}
+			got, _, err := unstructured.NestedStringSlice(recorder.created[0].Object, "spec", "volumes")
+			if err != nil {
+				t.Fatalf("read the created volume set: %v", err)
+			}
+			if want := []string{"data"}; !slices.Equal(got, want) {
+				t.Fatalf("volume set = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestCreate__AnswersAnUnreadableVolumeSourceWithARetry covers C-122's read
+// rule: a source that cannot answer is not an absence, so the install returns a
+// retryable error and writes nothing.
+func TestCreate__AnswersAnUnreadableVolumeSourceWithARetry(t *testing.T) {
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	source := &fakeSource{getErr: apierrors.NewServiceUnavailable("api is restarting"), getErrKind: "PersistentVolumeClaim"}
+	server, err := New(Config{Dynamic: recorder, Source: source})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	response := createApplication(t, server, applicationVolumesBody(t, "two", nil))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("create = %d, want a retryable read failure; body %s", response.Code, response.Body)
+	}
+	if !strings.Contains(response.Body.String(), `"retryable":true`) {
+		t.Fatalf("answer %s is not retryable", response.Body)
+	}
+	if len(recorder.created) != 0 {
+		t.Fatal("an unreadable source wrote the object")
+	}
+}
+
+// addedNameDenier refuses any decision whose object declares a volume, so a
+// case can tell which set the deciding call judges.
+type addedNameDenier struct{}
+
+// Decide implements Authorizer.
+func (addedNameDenier) Decide(_ context.Context, request Request) (Grant, error) {
+	spec, _ := request.Object["spec"].(map[string]any)
+	if values, ok := spec["volumes"].([]any); ok && len(values) > 0 {
+		return Grant{}, errors.New("this session may not use the declared volume")
+	}
+	return Grant{}, nil
+}
+
+// TestPlan__JudgesTheMaterializedSetOfACreate covers C-59/C-60 on the
+// desired-set create: the decision that stands reads the set the write lands,
+// including the declared default and the namespace it is resolved in, and a
+// session the added name is refused for is refused before anything is planned.
+func TestPlan__JudgesTheMaterializedSetOfACreate(t *testing.T) {
+	judge := &decidingAuthorizer{}
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{}, Authorizer: judge})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+	plan, _, _, failure := server.buildPlan(context.Background(), context.Background(), VerbApply, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", nil)},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Create) != 1 || plan.Create[0].Ref.Name != "two" {
+		t.Fatalf("create = %v, want two", plan.Create)
+	}
+	if len(judge.seen) < 2 {
+		t.Fatalf("decisions = %d, want the submitted object and the materialized one", len(judge.seen))
+	}
+	final := judge.seen[len(judge.seen)-1]
+	volumes, _, err := unstructured.NestedStringSlice(final, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the judged volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(volumes, want) {
+		t.Fatalf("judged volume set = %v, want the materialized %v", volumes, want)
+	}
+	if namespace := nestedText(final, "spec", "namespace"); namespace != "apps" {
+		t.Fatalf("judged namespace = %q, want the declared one", namespace)
+	}
+
+	denied, err := New(Config{Dynamic: &writeRecorder{current: volumeDefinition([]string{"data"})},
+		Source: &fakeSource{}, Authorizer: addedNameDenier{}})
+	if err != nil {
+		t.Fatalf("build the denying control plane: %v", err)
+	}
+	_, _, _, failure = denied.buildPlan(context.Background(), context.Background(), VerbApply, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", nil)},
+	})
+	if failure == nil || failure.Code != CodePermissionDenied {
+		t.Fatalf("failure = %v, want the added name refused as permission_denied", failure)
+	}
+	if failure.Stage != StageAuthorize {
+		t.Fatalf("stage = %q, want the authorization stage", failure.Stage)
+	}
+}
+
+// TestInstall__AdmitsAMigratedBindingOnBothEntries covers the migration row of
+// KOSD-C-122's verification: the member's volume is bound to another claim while
+// the old same-named claim stays released, so the explicit name is admitted at
+// preflight and at commit, the installed set keeps the declared name, and the
+// binding the render reads is left as it is.
+func TestInstall__AdmitsAMigratedBindingOnBothEntries(t *testing.T) {
+	claim := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PersistentVolumeClaim",
+		"metadata": map[string]any{
+			"name": "data", "namespace": "apps",
+			"labels": map[string]any{markers.Released: "true"},
+		},
+	}
+	volume := map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "Volume",
+		"metadata":   map[string]any{"name": "data", "namespace": "apps"},
+		"spec":       map[string]any{"mobility": "cluster-movable"},
+		"status":     map[string]any{"boundClaim": "data-migrated"},
+	}
+	recorder := &writeRecorder{current: volumeDefinition([]string{"data"})}
+	server, err := New(Config{Dynamic: recorder, Source: &fakeSource{objects: []ObservedObject{observe(claim), observe(volume)}}})
+	if err != nil {
+		t.Fatalf("build control plane: %v", err)
+	}
+
+	plan, _, _, failure := server.buildPlan(context.Background(), context.Background(), VerbPlan, SetRequest{
+		Objects: []map[string]any{applicationVolumesObject("two", []string{"data"})},
+	})
+	if failure != nil {
+		t.Fatalf("preflight: %v", failure)
+	}
+	if len(plan.Create) != 1 || plan.Create[0].Ref.Name != "two" {
+		t.Fatalf("preflight create = %v, want the application", plan.Create)
+	}
+
+	commit := createApplication(t, server, applicationVolumesBody(t, "two", []string{"data"}))
+	if commit.Code != http.StatusAccepted {
+		t.Fatalf("commit = %d, want %d; body %s", commit.Code, http.StatusAccepted, commit.Body)
+	}
+	if len(recorder.created) != 1 {
+		t.Fatalf("created %d objects, want the application", len(recorder.created))
+	}
+	volumes, _, err := unstructured.NestedStringSlice(recorder.created[0].Object, "spec", "volumes")
+	if err != nil {
+		t.Fatalf("read the created volume set: %v", err)
+	}
+	if want := []string{"data"}; !slices.Equal(volumes, want) {
+		t.Fatalf("volume set = %v, want the declared %v", volumes, want)
+	}
+	if bound := nestedText(volume, "status", "boundClaim"); bound != "data-migrated" {
+		t.Fatalf("bound claim = %q, want the migrated binding left as it was", bound)
 	}
 }
