@@ -362,6 +362,10 @@ func (s *Server) routes() {
 	// forwarding have a route.
 	s.mux.HandleFunc("GET /api/v1/pods/{namespace}/{name}", s.handleApplicationPods)
 	s.mux.HandleFunc("DELETE /api/v1/pods/{namespace}/{name}/{pod}", s.handlePodDelete)
+	// The launch projection lists the installed programs a session can open
+	// (KOSD-C-119); it is a read over Application and Endpoint and has no
+	// write path of its own.
+	s.mux.HandleFunc("GET /api/v1/programs", s.handlePrograms)
 	s.mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	// The health endpoint is the probe surface: it answers before any session
 	// exists and carries only the verdict and its reason, never the internal
