@@ -22,7 +22,9 @@ C-32 的 `Application.spec.definitionRef`/`namespace`/`config`/`volumes` 与定�
 `spec.package`/`config`/`template`/`hooks`/`chart`/`requires`、C-66 的
 `Application.spec.replicas`/`paused`、C-67 的 `Application.spec.resources`、
 `status.resources` 与定义侧 `spec.resources`（包默认值），C-33 的
-`status.retryCount`、`status.nextRetryAt`、`status.uninstall`，C-46 的
+`status.retryCount`、`status.nextRetryAt`、`status.uninstall`、`status.previousApplied`
+（上一成功版本的包摘要、配置与清单，回滚目标绑定它）与 `status.rollback`（用户回滚的
+受理与结果），C-46 的
 `Endpoint.status.certificate`（签发者、就绪、到期与告警窗口）与 `CertificateReady` 条件，
 以及 C-70 的 `NodeDevice.spec.node`/`collector`/`observedAt`/`devices`。
 
@@ -69,14 +71,21 @@ KOS 不再写它；放弃写入 `declined`，对象留在 unmanaged，不再被�
 | `GET` | `/api/v1/apps` | 已安装组件的窗口应用投影：扩展、组件、阶段、摘要与 `App` 清单；已登录角色可读，无写路径（C-59、C-73） |
 | `POST` | `/api/v1/plan-requests` | 三类差异、摘要与警告；不写任何对象 |
 | `POST` | `/api/v1/apply-requests` | 接受期望对象集后执行；进度从对象本身读取 |
-| `POST` | `/api/v1/action-requests` | 应用动作 `retry`/`orphan`/`confirm`/`restart`/`reinstall`/`stop`/`start`/`scale`；系统组件动作 `release`（KOSD-C-102）；202 已接受 + 动作记录引用 |
+| `POST` | `/api/v1/action-requests` | 应用动作 `retry`/`orphan`/`confirm`/`restart`/`reinstall`/`rollback`/`stop`/`start`/`scale`；系统组件动作 `release`（KOSD-C-102）；202 已接受 + 动作记录引用 |
 | `GET` | `/api/v1/pods/{namespace}/{name}` | 某应用的 Pod 运行态投影：只读，只含该应用工作负载的 Pod，每项带来源类型、观测时间与陈旧标记；停止的应用为空 |
 | `DELETE` | `/api/v1/pods/{namespace}/{name}/{pod}` | 删除该应用的一个 Pod：按应用的角色写权限判定，重复提交按成功处理并各留一条审计；应用 spec、副本数、卷与入口不变 |
+| `POST` | `/api/v1/instances/{namespace}/{name}/rollback-preflight` | 回滚预检：上一成功版本的包摘要、渲染摘要与清单数量，配置与清单差异、不可逆项与警告；不回读敏感配置值，不写任何对象（KOSD-C-120） |
+| `POST` | `/api/v1/instances/{namespace}/{name}/uninstall-preflight` | 卸载预检：将撤除的工作负载、已接管入口、保留卷、不会修改的未接管资源与当前阻塞项，并给出它所判定的对象版本（KOSD-C-122） |
+| `GET` | `/api/v1/instances/{namespace}/{name}/changes` | 实例变更记录：安装、升级、自动回滚、用户回滚与卸载的受理与结果，含实例引用、源/目标版本、时间与失败原因；只读，不提供重放入口（KOSD-C-123） |
 | `POST` | `/api/v1/node-maintenance/preflight` | C-65 预检：受影响 node-local 应用与卷、预计停机时长、不可判定项；不写任何对象 |
 | `POST` | `/api/v1/node-maintenance` | 摘除：预检不可判定时拒绝，否则写节点不可调度字段并记 `maintain`；202 已接受 + 节点引用 |
 | `POST` | `/api/v1/node-maintenance/drain` | 停止之后驱逐：node-local 应用仍在运行时返回 409，驱逐只经运行内核的驱逐接口 |
 | `DELETE` | `/api/v1/node-maintenance/{name}` | 恢复：撤销不可调度并记 `restore`；202 已接受 |
 
+- 实例操作面三读：`rollback-preflight` 与 `uninstall-preflight` 按实例写权限判定且不写任何对象；
+  `changes` 按实例可见性判定，实例删除后只允许其原所有者与全局 Owner 读取，同名重装不承接旧记录。
+- 页面条目的修改入口可以按行判定：行判定项以 `rowWise` 与 `rows` 返回，入口只出现在该会话可写的行上；
+  整项没有可写行时该项按只读呈现并给出原因，同页其他条目的入口不受影响（KOSD-C-53）。
 - 系统组件的 `release` 一次性释放删除中且声明不可读的组件；组件未删除、声明可读或仍有依赖者时按三种可区分的原因拒绝，依赖者随错误列出。释放记录不写组件 spec，重复提交收敛到同一记录。
 - 读投影每项带 `observedAt` 与 `stale`；陈旧阈值是 `controlplane.StaleThreshold`（2 分钟），所有来源共用。确知发现来源时，投影的 `sources` 列出全部上报的适配器标识。
 - `GET /api/v1/logs/{namespace}/{name}` 的 `pod` 查询参数把读取收窄到该 Pod 的容器：同应用其他 Pod 的行不出现，窗口、行数上限与可见性判定不变。单 Pod 删除在审计流中记 `delete-pod`，与 `stop`/`start`/`restart`/`scale` 可区分。
@@ -292,6 +301,16 @@ Degraded 健康。能力来源是 `pkg/app.CapabilitySource`；`pkg/provider` �
 的备份点负责。同一个目标被回滚后不再自动重试：写新目标
 或提交 `retry` 动作才会再次尝试，避免故障包让工作负载来回滚动。
 
+用户回滚（KOSD-C-120）与自动回滚是两条路径。`rollback-preflight` 把生效基线与上一份成功
+基线作差，绑定目标包摘要与渲染摘要，并在没有上一成功版本、存在并发变更（阶段不是 Ready、
+回滚在跑、声明的卷已迁移到别的声明）、配置不可恢复或涉及不可逆项时给出带分类的拒绝。
+用户确认走 `action-requests` 的 `rollback`，须同时给出目标渲染摘要与生效渲染摘要：任一在
+受理前变化都按 409 拒绝，受理后调和器再判一次。受理先写 `Upgrading` 与 `status.rollback`，
+下一轮应用上一成功版本的清单并撤除新版本独有的对象，成功后 `status.applied` 回到该版本、
+被替换的版本进入 `status.previousApplied`；回滚前的 spec 摘要留在 `status.rollback.specDigest`
+上，该 spec 未再写入前调和不会把它读成新的升级请求。应用失败时重新应用发起前的版本并保留
+原因，恢复也失败才进入 `Failed`，任何情况下都不写成 `status.upgrade.rolledBack`。
+
 外部写入按 `spec.driftPolicy` 处理：`reconcile`（缺省）以期望值获胜并改写回，`adopt` 把下游值
 记进 `Application.status.drift` 且不改用户 spec，`ignore` 只报告差异；后两者保留外部值、写
 `Drifted` 失败条件并让健康为 Degraded。只有 `adopt` 记录，并且只有配置结构能表达的差异才记录：
@@ -328,6 +347,10 @@ Kubernetes 凭据不进入浏览器。
   与扩展标识；对象写与账号写（建号、改角色或停用、删除、改口令）同流。集合 apply 按对象取各自的
   判定结果记账，内核对象与扩展对象不会互相带上对方的扩展标识。表由迁移脚本加触发器拒绝改写与删除，
   API 不暴露任何审计写入口。
+- 实例变更记录（KOSD-C-123）落在同一数据库的 `instance_changes` 表：安装、升级、自动回滚、
+  用户回滚与卸载各记受理与结果，含实例 UID、命名空间与名字、所有者、写入时的可见性、源/目标
+  包摘要、时间、失败原因与操作者。记录不落配置值；同一逻辑变更以去重键只存一行，调和器的
+  重复轮次不会让表增长。控制面只提供只读路由，不提供从记录重放操作的入口。
 - 数据库是单文件 SQLite（纯 Go 驱动），存放用户、会话、按扩展分域的偏好、设置值与审计，
   不在调和路径上。schema 由内嵌迁移脚本按版本前滚，`Rollback` 反向执行最新一版。
   数据库不可用时登录、设置与偏好的读写失败（`database_unavailable`），已登录会话的读请求

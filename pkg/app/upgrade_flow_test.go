@@ -23,13 +23,14 @@ import (
 // flowStore is an in-memory Store that serves the objects a round reads and
 // keeps what it writes, deletes and records.
 type flowStore struct {
-	objects      map[string]*unstructured.Unstructured
-	listed       []unstructured.Unstructured
-	applies      []*unstructured.Unstructured
-	deleted      []write.Ref
-	events       []string
-	status       *v1beta1.ApplicationStatus
-	applyFailure func(*unstructured.Unstructured) error
+	objects       map[string]*unstructured.Unstructured
+	listed        []unstructured.Unstructured
+	applies       []*unstructured.Unstructured
+	deleted       []write.Ref
+	events        []string
+	status        *v1beta1.ApplicationStatus
+	applyFailure  func(*unstructured.Unstructured) error
+	deleteFailure func(write.Ref) error
 }
 
 // Get serves one stored object.
@@ -79,7 +80,15 @@ func (s *flowStore) CreateRecord(context.Context, *unstructured.Unstructured) (*
 
 // Delete records the consumed or removed object.
 func (s *flowStore) Delete(_ context.Context, _ string, ref write.Ref) error {
+	if s.deleteFailure != nil {
+		if err := s.deleteFailure(ref); err != nil {
+			return err
+		}
+	}
 	s.deleted = append(s.deleted, ref)
+	if s.objects != nil {
+		delete(s.objects, roundKey(ref))
+	}
 	return nil
 }
 

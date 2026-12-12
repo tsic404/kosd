@@ -677,6 +677,14 @@ func withSession(ctx context.Context, session Session) context.Context {
 	return context.WithValue(ctx, sessionContextKey{}, session)
 }
 
+// WithSession records a resolved session on a context, which is the seam the
+// authorization rule set and every domain reader takes the caller from (C-63).
+// The identity middleware resolves sessions with it; a host that has already
+// resolved one passes it the same way instead of re-reading a request.
+func WithSession(ctx context.Context, session Session) context.Context {
+	return withSession(ctx, session)
+}
+
 // FromContext returns the session the identity middleware resolved.
 func FromContext(ctx context.Context) (Session, bool) {
 	session, ok := ctx.Value(sessionContextKey{}).(Session)

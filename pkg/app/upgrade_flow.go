@@ -13,6 +13,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/change"
 	"github.com/tsic404/kosd/pkg/reconcile"
 	"github.com/tsic404/kosd/pkg/state"
 )
@@ -82,6 +83,13 @@ func (c *Controller) steady(ctx context.Context, application *v1beta1.Applicatio
 	if len(irreversible) > 0 && len(drift) > 0 {
 		return c.suspend(ctx, application, next, definition, resolved, drift, now)
 	}
+	// A completed user rollback keeps the version it returned to as the
+	// effective baseline while the spec that asked for it is unchanged: the
+	// same spec would otherwise read as an upgrade request and undo the
+	// rollback on the next round (C-120).
+	if rollbackHolds(application, next.applied.SpecDigest) {
+		return c.reconcileApplied(ctx, application, definition, resolved, applied, drift, comparison, now)
+	}
 	if next.applied.SpecDigest != applied.SpecDigest {
 		return c.upgrade(ctx, application, next, definition, resolved, drift, comparison, now)
 	}
@@ -109,8 +117,9 @@ func (c *Controller) recordBaseline(ctx context.Context, application *v1beta1.Ap
 	status := baseStatus(application)
 	status.Phase = PhaseReady
 	status.Rendered = rendered
-	status.Applied = next.applied
+	status.Applied, status.PreviousApplied = promoteBaseline(application, next.applied)
 	status.Upgrade = nil
+	status.Rollback = nil
 	status.ResourceDefaults = defaults
 	resetBudget(&status)
 	status.Health = v1beta1.Health{State: c.applicationHealth(ctx, application, observed, comparison, application.Spec.Paused)}
@@ -124,6 +133,12 @@ func (c *Controller) recordBaseline(ctx context.Context, application *v1beta1.Ap
 	if len(comparison.Unsatisfied) > 0 {
 		message := "guarantees not met: " + strings.Join(comparison.Unsatisfied, ", ")
 		status.Conditions = withFailure(status.Conditions, application.Generation, ConditionCapabilityUnsatisfied, message)
+	}
+	if application.Status.Applied == nil {
+		// The first baseline is the install's confirmable result, which the
+		// accepted record written when it entered Installing precedes (C-123).
+		c.recordChange(ctx, application, change.KindInstall, change.StateReady, "", "",
+			next.applied.DefinitionDigest, "")
 	}
 	return reconcile.Result{RequeueAfter: readyResync}, c.writeStatus(ctx, application, status)
 }
@@ -162,6 +177,8 @@ func (c *Controller) upgrade(ctx context.Context, application *v1beta1.Applicati
 		status.Upgrade = &report
 		status.Conditions = state.Set(status.Conditions, state.Blocked(
 			application.Generation, PhaseUpgrading, "the preflight passed; the new manifests are being applied"))
+		c.recordChange(ctx, application, change.KindUpgrade, change.StateAccepted, "",
+			baselineVersion(application), next.applied.DefinitionDigest, "")
 		return reconcile.Result{RequeueAfter: time.Second}, c.writeStatus(ctx, application, status)
 	}
 
@@ -175,8 +192,9 @@ func (c *Controller) upgrade(ctx context.Context, application *v1beta1.Applicati
 	status := baseStatus(application)
 	status.Phase = PhaseReady
 	status.Rendered = rendered
-	status.Applied = next.applied
+	status.Applied, status.PreviousApplied = promoteBaseline(application, next.applied)
 	status.Upgrade = nil
+	status.Rollback = nil
 	status.Drift = nil
 	resetBudget(&status)
 	status.Health = v1beta1.Health{State: c.applicationHealth(ctx, application, observed, comparison, application.Spec.Paused)}
@@ -193,6 +211,8 @@ func (c *Controller) upgrade(ctx context.Context, application *v1beta1.Applicati
 	}
 	c.recordEvent(ctx, application, "Normal", EventUpgradeCompleted,
 		fmt.Sprintf("the application was upgraded to %s", next.applied.DefinitionDigest), now)
+	c.recordChange(ctx, application, change.KindUpgrade, change.StateReady, "",
+		baselineVersion(application), next.applied.DefinitionDigest, "")
 	return reconcile.Result{RequeueAfter: readyResync}, c.writeStatus(ctx, application, status)
 }
 
@@ -284,13 +304,23 @@ func (c *Controller) driftState(ctx context.Context, application *v1beta1.Applic
 // not something this step promises.
 func (c *Controller) rollback(ctx context.Context, application *v1beta1.Application, cause error, comparison CapabilityResult, now time.Time) (reconcile.Result, error) {
 	applied := application.Status.Applied
+	// The automatic rollback is a lifecycle change of its own: it is recorded as
+	// accepted before any object is written, and its result follows, so a reader
+	// tells a rollback in flight from the failed upgrade that caused it (C-123).
+	request, failedTarget := rollbackCycle(application)
+	c.recordChange(ctx, application, change.KindAutoRollback, change.StateAccepted, request,
+		failedTarget, baselineVersion(application), "")
 	previous, err := decodeManifests(applied.Render)
 	if err != nil {
+		c.recordChange(ctx, application, change.KindAutoRollback, change.StateFailed, request,
+			failedTarget, "", cause.Error()+"; the previous manifests cannot be read: "+err.Error())
 		return c.fail(ctx, application, ConditionUpgradeFailed, cause.Error()+"; the previous manifests cannot be read: "+err.Error())
 	}
 	resources := convergeManifests(application, frozenDefaults(application), previous)
 	observed, rendered, err := c.applyManifests(ctx, application, previous, nil)
 	if err != nil {
+		c.recordChange(ctx, application, change.KindAutoRollback, change.StateFailed, request,
+			failedTarget, "", cause.Error()+"; the previous manifests cannot be re-applied: "+err.Error())
 		return c.fail(ctx, application, ConditionUpgradeFailed, cause.Error()+"; the previous manifests cannot be re-applied: "+err.Error())
 	}
 	status := baseStatus(application)
@@ -307,7 +337,21 @@ func (c *Controller) rollback(ctx context.Context, application *v1beta1.Applicat
 	status.Conditions = state.Set(status.Conditions, state.Applied(application.Generation, "the previous manifests were re-applied"))
 	status.Conditions = withFailure(status.Conditions, application.Generation, ConditionUpgradeFailed, cause.Error())
 	c.recordEvent(ctx, application, "Warning", EventUpgradeRolledBack, cause.Error(), now)
+	c.recordChange(ctx, application, change.KindAutoRollback, change.StateReady, request,
+		failedTarget, applied.DefinitionDigest, cause.Error())
 	return reconcile.Result{RequeueAfter: readyResync}, c.writeStatus(ctx, application, status)
+}
+
+// rollbackCycle names the automatic rollback one failed upgrade target caused
+// (C-34, C-123): the request identity is the failed target's render digest, so
+// the accepted and result rows of one rollback share it while a later failure
+// of another target is another cycle.
+func rollbackCycle(application *v1beta1.Application) (request, failedTarget string) {
+	upgrade := application.Status.Upgrade
+	if upgrade == nil {
+		return "", ""
+	}
+	return upgrade.RenderDigest, upgrade.Target
 }
 
 // suspend holds an application whose upgrade declares an irreversible change
@@ -362,8 +406,9 @@ func (c *Controller) confirm(ctx context.Context, application *v1beta1.Applicati
 			status.Phase = PhaseReady
 		}
 		status.Rendered = mergeRefs(application.Status.Rendered, refsOf(next.objects))
-		status.Applied = next.applied
+		status.Applied, status.PreviousApplied = promoteBaseline(application, next.applied)
 		status.Upgrade = nil
+		status.Rollback = nil
 		status.Drift = nil
 		status.Health = application.Status.Health
 		status.Conditions = state.Set(status.Conditions,

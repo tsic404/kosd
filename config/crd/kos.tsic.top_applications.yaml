@@ -367,6 +367,111 @@ spec:
               phase:
                 description: Phase is the flow stage; it is orthogonal to health (C-07).
                 type: string
+              previousApplied:
+                description: |-
+                  PreviousApplied is the successful baseline immediately before Applied:
+                  the package, config and manifest set a user rollback returns to
+                  (C-120).
+                properties:
+                  claims:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Claims is the claim each declared volume was bound to when the baseline
+                      was rendered. A migration that cuts a volume over to another claim
+                      changes this render input, so the reconciler re-renders the baseline
+                      instead of re-applying one that names the released claim (C-40).
+                    type: object
+                  config:
+                    description: Config is the resolved config the baseline rendered
+                      with (C-34).
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  dataFormat:
+                    description: DataFormat is the data format the package declared
+                      (C-34).
+                    type: string
+                  definitionDigest:
+                    description: |-
+                      DefinitionDigest is the package digest the baseline rendered from
+                      (C-32, C-34).
+                    type: string
+                  lifecycle:
+                    description: |-
+                      Lifecycle is the pause, replica and resource fact set the baseline put on
+                      the workloads. The render does not carry them, so a round that reads the
+                      baseline back has to converge it the same way before comparing it with the
+                      live objects (C-35, C-66, C-67).
+                    properties:
+                      paused:
+                        description: Paused is the pause marker the apply converged
+                          to (C-66).
+                        type: boolean
+                      replicas:
+                        description: |-
+                          Replicas is the replica count the apply wrote; absent means the count the
+                          package renders (C-66).
+                        format: int32
+                        type: integer
+                      resources:
+                        description: |-
+                          Resources is the request and limit set the apply put on every container
+                          (C-67).
+                        properties:
+                          limits:
+                            description: Limits is the CPU and memory a container
+                              may use.
+                            properties:
+                              cpu:
+                                description: CPU is a Kubernetes quantity such as
+                                  100m.
+                                type: string
+                              memory:
+                                description: Memory is a Kubernetes quantity such
+                                  as 128Mi.
+                                type: string
+                            type: object
+                          requests:
+                            description: Requests is the CPU and memory a container
+                              requests.
+                            properties:
+                              cpu:
+                                description: CPU is a Kubernetes quantity such as
+                                  100m.
+                                type: string
+                              memory:
+                                description: Memory is a Kubernetes quantity such
+                                  as 128Mi.
+                                type: string
+                            type: object
+                        type: object
+                    type: object
+                  render:
+                    description: |-
+                      Render is the manifest set the baseline wrote. It is kept so an automatic
+                      rollback re-applies the previous manifests and an external write is told
+                      from the desired shape (C-34, C-35).
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    type: array
+                  renderDigest:
+                    description: |-
+                      RenderDigest is the digest of the package render the baseline kept. The
+                      pause, replica and resource facts the apply wrote are recorded beside it in
+                      Lifecycle and are not part of this digest (C-34, C-35, C-66, C-67).
+                    type: string
+                  specDigest:
+                    description: SpecDigest is the digest of the user spec the baseline
+                      answers (C-34).
+                    type: string
+                  volumes:
+                    description: Volumes are the volume declarations the baseline
+                      was applied with (C-34).
+                    items:
+                      type: string
+                    type: array
+                type: object
               rendered:
                 description: |-
                   Rendered lists the objects the last applied render wrote, so an uninstall
@@ -463,6 +568,44 @@ spec:
                   (C-33).
                 format: int32
                 type: integer
+              rollback:
+                description: Rollback is the last user rollback request and its outcome
+                  (C-120).
+                properties:
+                  acceptedAt:
+                    description: AcceptedAt is when the request was accepted.
+                    format: date-time
+                    type: string
+                  baseline:
+                    description: |-
+                      Baseline is the render digest of the effective version when the request
+                      was accepted (C-120).
+                    type: string
+                  completedAt:
+                    description: |-
+                      CompletedAt is when the rolled-back baseline became effective. A
+                      completed rollback is not the automatic rollback marker of C-34.
+                    format: date-time
+                    type: string
+                  failed:
+                    description: |-
+                      Failed explains a rollback that could not complete. The reason is kept
+                      and the state never reads as a performed rollback (C-120).
+                    type: string
+                  renderDigest:
+                    description: RenderDigest is the render digest of that baseline.
+                    type: string
+                  specDigest:
+                    description: |-
+                      SpecDigest is the digest of the spec stored when the rollback was
+                      accepted. While it still matches, the rolled-back baseline stays the
+                      effective one instead of being replaced by an upgrade (C-120).
+                    type: string
+                  target:
+                    description: Target is the package digest of the baseline the
+                      rollback returns to.
+                    type: string
+                type: object
               uninstall:
                 description: Uninstall carries the objects that block an uninstall
                   (C-33).
@@ -1030,6 +1173,111 @@ spec:
               phase:
                 description: Phase is the flow stage; it is orthogonal to health (C-07).
                 type: string
+              previousApplied:
+                description: |-
+                  PreviousApplied is the successful baseline immediately before Applied:
+                  the package, config and manifest set a user rollback returns to
+                  (C-120).
+                properties:
+                  claims:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Claims is the claim each declared volume was bound to when the baseline
+                      was rendered. A migration that cuts a volume over to another claim
+                      changes this render input, so the reconciler re-renders the baseline
+                      instead of re-applying one that names the released claim (C-40).
+                    type: object
+                  config:
+                    description: Config is the resolved config the baseline rendered
+                      with (C-34).
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  dataFormat:
+                    description: DataFormat is the data format the package declared
+                      (C-34).
+                    type: string
+                  definitionDigest:
+                    description: |-
+                      DefinitionDigest is the package digest the baseline rendered from
+                      (C-32, C-34).
+                    type: string
+                  lifecycle:
+                    description: |-
+                      Lifecycle is the pause, replica and resource fact set the baseline put on
+                      the workloads. The render does not carry them, so a round that reads the
+                      baseline back has to converge it the same way before comparing it with the
+                      live objects (C-35, C-66, C-67).
+                    properties:
+                      paused:
+                        description: Paused is the pause marker the apply converged
+                          to (C-66).
+                        type: boolean
+                      replicas:
+                        description: |-
+                          Replicas is the replica count the apply wrote; absent means the count the
+                          package renders (C-66).
+                        format: int32
+                        type: integer
+                      resources:
+                        description: |-
+                          Resources is the request and limit set the apply put on every container
+                          (C-67).
+                        properties:
+                          limits:
+                            description: Limits is the CPU and memory a container
+                              may use.
+                            properties:
+                              cpu:
+                                description: CPU is a Kubernetes quantity such as
+                                  100m.
+                                type: string
+                              memory:
+                                description: Memory is a Kubernetes quantity such
+                                  as 128Mi.
+                                type: string
+                            type: object
+                          requests:
+                            description: Requests is the CPU and memory a container
+                              requests.
+                            properties:
+                              cpu:
+                                description: CPU is a Kubernetes quantity such as
+                                  100m.
+                                type: string
+                              memory:
+                                description: Memory is a Kubernetes quantity such
+                                  as 128Mi.
+                                type: string
+                            type: object
+                        type: object
+                    type: object
+                  render:
+                    description: |-
+                      Render is the manifest set the baseline wrote. It is kept so an automatic
+                      rollback re-applies the previous manifests and an external write is told
+                      from the desired shape (C-34, C-35).
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    type: array
+                  renderDigest:
+                    description: |-
+                      RenderDigest is the digest of the package render the baseline kept. The
+                      pause, replica and resource facts the apply wrote are recorded beside it in
+                      Lifecycle and are not part of this digest (C-34, C-35, C-66, C-67).
+                    type: string
+                  specDigest:
+                    description: SpecDigest is the digest of the user spec the baseline
+                      answers (C-34).
+                    type: string
+                  volumes:
+                    description: Volumes are the volume declarations the baseline
+                      was applied with (C-34).
+                    items:
+                      type: string
+                    type: array
+                type: object
               rendered:
                 description: |-
                   Rendered lists the objects the last applied render wrote, so an uninstall
@@ -1126,6 +1374,44 @@ spec:
                   (C-33).
                 format: int32
                 type: integer
+              rollback:
+                description: Rollback is the last user rollback request and its outcome
+                  (C-120).
+                properties:
+                  acceptedAt:
+                    description: AcceptedAt is when the request was accepted.
+                    format: date-time
+                    type: string
+                  baseline:
+                    description: |-
+                      Baseline is the render digest of the effective version when the request
+                      was accepted (C-120).
+                    type: string
+                  completedAt:
+                    description: |-
+                      CompletedAt is when the rolled-back baseline became effective. A
+                      completed rollback is not the automatic rollback marker of C-34.
+                    format: date-time
+                    type: string
+                  failed:
+                    description: |-
+                      Failed explains a rollback that could not complete. The reason is kept
+                      and the state never reads as a performed rollback (C-120).
+                    type: string
+                  renderDigest:
+                    description: RenderDigest is the render digest of that baseline.
+                    type: string
+                  specDigest:
+                    description: |-
+                      SpecDigest is the digest of the spec stored when the rollback was
+                      accepted. While it still matches, the rolled-back baseline stays the
+                      effective one instead of being replaced by an upgrade (C-120).
+                    type: string
+                  target:
+                    description: Target is the package digest of the baseline the
+                      rollback returns to.
+                    type: string
+                type: object
               uninstall:
                 description: Uninstall carries the objects that block an uninstall
                   (C-33).

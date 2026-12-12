@@ -86,9 +86,17 @@ type ApplicationStatus struct {
 	// (C-34).
 	// +optional
 	Applied *AppliedState `json:"applied,omitempty"`
+	// PreviousApplied is the successful baseline immediately before Applied:
+	// the package, config and manifest set a user rollback returns to
+	// (C-120).
+	// +optional
+	PreviousApplied *AppliedState `json:"previousApplied,omitempty"`
 	// Upgrade is the preflight report of a requested upgrade (C-34, C-35).
 	// +optional
 	Upgrade *UpgradeStatus `json:"upgrade,omitempty"`
+	// Rollback is the last user rollback request and its outcome (C-120).
+	// +optional
+	Rollback *RollbackStatus `json:"rollback,omitempty"`
 	// Drift carries the downstream values an external write changed and the
 	// adopt policy accepted (C-35).
 	// +optional
@@ -281,6 +289,39 @@ type UninstallStatus struct {
 	// Stalled reports a block that has outlasted the stall window.
 	// +optional
 	Stalled bool `json:"stalled,omitempty"`
+}
+
+// RollbackStatus is one user-initiated version rollback (C-120). The target is
+// the previous successful baseline, bound to the package digest, the config it
+// rendered with and the manifests it wrote; the request names the baseline it
+// was judged against so a concurrent change makes it stale.
+type RollbackStatus struct {
+	// Target is the package digest of the baseline the rollback returns to.
+	// +optional
+	Target string `json:"target,omitempty"`
+	// RenderDigest is the render digest of that baseline.
+	// +optional
+	RenderDigest string `json:"renderDigest,omitempty"`
+	// Baseline is the render digest of the effective version when the request
+	// was accepted (C-120).
+	// +optional
+	Baseline string `json:"baseline,omitempty"`
+	// SpecDigest is the digest of the spec stored when the rollback was
+	// accepted. While it still matches, the rolled-back baseline stays the
+	// effective one instead of being replaced by an upgrade (C-120).
+	// +optional
+	SpecDigest string `json:"specDigest,omitempty"`
+	// AcceptedAt is when the request was accepted.
+	// +optional
+	AcceptedAt *metav1.Time `json:"acceptedAt,omitempty"`
+	// CompletedAt is when the rolled-back baseline became effective. A
+	// completed rollback is not the automatic rollback marker of C-34.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+	// Failed explains a rollback that could not complete. The reason is kept
+	// and the state never reads as a performed rollback (C-120).
+	// +optional
+	Failed string `json:"failed,omitempty"`
 }
 
 // ObjectRef identifies one object inside a status list.
