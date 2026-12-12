@@ -67,9 +67,8 @@ docker build -t kos-control-plane:local .
 `kubectl apply -f config/deploy/` 会因缺少这两个 Secret 无法启动控制面。完整安装走
 `kosadm install`（见 [README 的安装一节](../README.md#安装)）。
 
-安装后，扩展包放到控制面所在节点的 `/var/lib/kosd/packages`（k3d 可用 `docker cp` 投递到
-节点容器），再创建 `spec.package.reference` 指向该文件的 `SystemComponent`；控制面每个装载
-轮次重读该目录。
+控制面每个装载轮次重读 `-packages` 指定的目录（默认 `/var/lib/kosd/packages`）。
+在获授权的测试集群投递、装载、确认激活和清理扩展包，请从[扩展装载入口](../README.md#扩展装载)开始。
 
 健康探针在安装后经 Service 读取：
 
