@@ -32,6 +32,10 @@ type actionRequest struct {
 	// TargetDigest is the digest a confirmation accepts as the new baseline
 	// (C-35); only confirm carries it.
 	TargetDigest string `json:"targetDigest,omitempty"`
+	// BaselineDigest is the render digest of the effective version the rollback
+	// preflight judged (C-120); only rollback carries it, and a confirmation
+	// whose baseline is no longer the effective one is refused.
+	BaselineDigest string `json:"baselineDigest,omitempty"`
 	// Replicas is the target count of a scale action (C-66).
 	Replicas *int32 `json:"replicas,omitempty"`
 }
@@ -123,7 +127,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if recordAction(request.Action) {
-		record, created, failure := s.writeActionRecord(ctx, request.Action, application, request.TargetDigest)
+		record, created, failure := s.writeActionRecord(ctx, request.Action, application, request.TargetDigest, request.BaselineDigest)
 		if failure != nil {
 			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, request.Action, failure))
 			return
@@ -156,17 +160,19 @@ func AcceptsAction(action string) bool { return acceptsAction(action) }
 func acceptsAction(action string) bool {
 	switch action {
 	case app.ActionRetry, app.ActionOrphan, app.ActionRestart, app.ActionReinstall,
-		app.ActionStop, app.ActionStart, app.ActionScale, app.ActionConfirm:
+		app.ActionStop, app.ActionStart, app.ActionScale, app.ActionConfirm,
+		app.ActionRollback:
 		return true
 	}
 	return false
 }
 
 // recordAction reports whether an action travels as a one-shot record instead of
-// a spec write (C-33, C-66).
+// a spec write (C-33, C-66, C-120).
 func recordAction(action string) bool {
 	switch action {
-	case app.ActionRetry, app.ActionOrphan, app.ActionRestart, app.ActionReinstall, app.ActionConfirm:
+	case app.ActionRetry, app.ActionOrphan, app.ActionRestart, app.ActionReinstall,
+		app.ActionConfirm, app.ActionRollback:
 		return true
 	default:
 		return false
@@ -267,6 +273,24 @@ func acceptAction(request actionRequest, application *v1beta1.Application) *Erro
 		if request.Replicas == nil || *request.Replicas < 0 {
 			return invalidField("scale 必须给出非负的 replicas")
 		}
+	case app.ActionRollback:
+		// A rollback returns the instance to the version immediately before
+		// the effective one; both digests come from the stored status, never
+		// from the request, and the request must name the pair the preflight
+		// judged (C-120).
+		if application.Status.Phase != app.PhaseReady {
+			return invalidField("rollback 只对就绪的实例有效")
+		}
+		if app.InFlightRollback(application) {
+			return invalidField("该实例已有回滚在执行")
+		}
+		if application.Status.Applied == nil || application.Status.PreviousApplied == nil {
+			return invalidField("该实例没有可恢复的上一成功版本")
+		}
+		if !app.RollbackMatches(application, request.TargetDigest, request.BaselineDigest) {
+			return conflict(kernelRef("Application", application.Namespace, application.Name),
+				"回滚预检已失效：目标版本或生效版本已变化，请重新预检", nil)
+		}
 	}
 	return nil
 }
@@ -275,22 +299,29 @@ func acceptAction(request actionRequest, application *v1beta1.Application) *Erro
 // in place makes the request idempotent (C-12). A confirmation also carries the
 // digest of the spec that was stored when the user submitted it, so the
 // reconciler judges the three-way agreement of C-35.
-func (s *Server) writeActionRecord(ctx context.Context, action string, application *v1beta1.Application, targetDigest string) (*unstructured.Unstructured, bool, *Error) {
+func (s *Server) writeActionRecord(ctx context.Context, action string, application *v1beta1.Application, targetDigest, baselineDigest string) (*unstructured.Unstructured, bool, *Error) {
 	uid := string(application.UID)
 	data := map[string]any{
 		app.ActionDataKey: application.Namespace + "/" + application.Name,
 	}
-	if action == app.ActionConfirm {
+	switch action {
+	case app.ActionConfirm:
 		digest, err := app.SpecDigest(application.Spec)
 		if err != nil {
 			return nil, false, internal(StageApply, "计算应用 spec 摘要失败").about(kernelRef("Application", application.Namespace, application.Name))
 		}
 		data[app.ActionTargetDigestKey] = targetDigest
 		data[app.ActionSpecDigestKey] = digest
+	case app.ActionRollback:
+		data[app.ActionTargetDigestKey] = targetDigest
+		data[app.ActionRollbackBaselineKey] = baselineDigest
 	}
 	name := app.ActionRecordName(uid, action)
-	if action == app.ActionConfirm {
+	switch action {
+	case app.ActionConfirm:
 		name = app.ConfirmRecordName(uid, targetDigest)
+	case app.ActionRollback:
+		name = app.RollbackRecordName(uid, targetDigest, baselineDigest)
 	}
 	record := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",

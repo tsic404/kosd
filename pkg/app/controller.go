@@ -19,6 +19,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/change"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/nodehealth"
 	"github.com/tsic404/kosd/pkg/reconcile"
@@ -53,6 +54,9 @@ const (
 	ConditionMigrationRequired     = "MigrationRequired"
 	ConditionDrifted               = "Drifted"
 	ConditionUpgradeFailed         = "UpgradeFailed"
+	// ConditionRollbackFailed reports a user rollback that did not complete
+	// (C-120). Its reason never reads as a performed rollback.
+	ConditionRollbackFailed = "RollbackFailed"
 	// ConditionStorageFull reports an application whose declared volume the
 	// backing disk could not take (C-56).
 	ConditionStorageFull = "StorageFull"
@@ -96,6 +100,7 @@ var failureConditions = []string{
 	ConditionDrifted,
 	ConditionUpgradeFailed,
 	ConditionStorageFull,
+	ConditionRollbackFailed,
 }
 
 // Store is the object access one application round needs. NewWriterStore is the
@@ -235,6 +240,9 @@ type Options struct {
 	References ReferenceGate
 	// Clock supplies the round time; defaults to time.Now.
 	Clock func() time.Time
+	// Changes receives the instance change records of C-123; nil keeps no
+	// history.
+	Changes change.Recorder
 }
 
 // Controller reconciles applications: it renders the definition's package into
@@ -248,6 +256,7 @@ type Controller struct {
 	nodes        NodeSource
 	references   ReferenceGate
 	clock        func() time.Time
+	changes      change.Recorder
 }
 
 // NewController builds a controller over one store.
@@ -261,6 +270,7 @@ func NewController(store Store, options Options) *Controller {
 		nodes:        options.Nodes,
 		references:   options.References,
 		clock:        options.Clock,
+		changes:      options.Changes,
 	}
 	if controller.capabilities == nil {
 		controller.capabilities = StaticCapabilities(nil)
@@ -334,12 +344,21 @@ func (c *Controller) Reconcile(ctx context.Context, request reconcile.Request) (
 	if action == ActionReinstall {
 		return c.reinstall(ctx, application, record, now)
 	}
+	if action == ActionRollback {
+		return c.acceptRollback(ctx, application, record, now)
+	}
 	if record != nil {
 		// An orphan without an uninstall has nothing to abandon; drop it so it
 		// cannot fire later.
 		if err := c.deleteRecord(ctx, record); err != nil {
 			return reconcile.Result{}, err
 		}
+	}
+	// A rollback that was accepted but has neither completed nor failed is the
+	// round's work until it does (C-120). A phase the install path would drive
+	// does not run over it.
+	if inFlightRollback(application) {
+		return c.performRollback(ctx, application, now)
 	}
 	if application.Status.Phase == PhaseFailed {
 		return reconcile.Result{}, nil
@@ -432,6 +451,8 @@ func (c *Controller) install(ctx context.Context, application *v1beta1.Applicati
 		resetBudget(&status)
 		status.Conditions = state.Set(status.Conditions, state.Blocked(
 			application.Generation, "Installing", "the application is being installed"))
+		c.recordChange(ctx, application, change.KindInstall, change.StateAccepted, "", "",
+			definition.Spec.Package.Digest, "")
 		return reconcile.Result{RequeueAfter: time.Second}, c.writeStatus(ctx, application, status)
 	}
 	if retryAt := application.Status.NextRetryAt; retryAt != nil && now.Before(retryAt.Time) {
@@ -500,6 +521,12 @@ func (c *Controller) fail(ctx context.Context, application *v1beta1.Application,
 	status.Health = v1beta1.Health{State: v1beta1.HealthStateUnavailable}
 	status.Conditions = state.Set(status.Conditions, state.Blocked(application.Generation, conditionType, message))
 	status.Conditions = withFailure(status.Conditions, application.Generation, conditionType, message)
+	if installPending(application) {
+		// The failure ends an install rather than a settled application, so the
+		// history gets the confirmable result of that install (C-123).
+		c.recordChange(ctx, application, change.KindInstall, change.StateFailed, "",
+			baselineVersion(application), "", message)
+	}
 	return reconcile.Result{}, c.writeStatus(ctx, application, status)
 }
 
@@ -529,6 +556,10 @@ func (c *Controller) recordFailure(ctx context.Context, application *v1beta1.App
 		status.NextRetryAt = nil
 		status.Conditions = state.Set(status.Conditions, state.Blocked(application.Generation, ConditionFailed, message))
 		status.Conditions = withFailure(status.Conditions, application.Generation, ConditionFailed, message)
+		if installPending(application) {
+			c.recordChange(ctx, application, change.KindInstall, change.StateFailed, "",
+				baselineVersion(application), "", message)
+		}
 		return reconcile.Result{}, c.writeStatus(ctx, application, status)
 	}
 	wait := Backoff(int(attempts))
@@ -710,6 +741,12 @@ func (c *Controller) uninstall(ctx context.Context, application *v1beta1.Applica
 		}
 		record = nil
 	}
+	// An uninstall that starts is recorded before any object is removed, and
+	// its result is recorded before the object that carries the status goes
+	// away (C-123). The dedupe key keeps the repeated rounds of one uninstall on
+	// one pair of rows.
+	c.recordChange(ctx, application, change.KindUninstall, change.StateAccepted, "",
+		baselineVersion(application), "", "")
 	if action == ActionOrphan {
 		// orphan gives up blocked downstream objects; it never gives up an
 		// object an extension still points at, so a served reference keeps the
@@ -730,6 +767,8 @@ func (c *Controller) uninstall(ctx context.Context, application *v1beta1.Applica
 		} else if result.RequeueAfter > 0 {
 			return result, nil
 		}
+		c.recordChange(ctx, application, change.KindUninstall, change.StateReady, "",
+			baselineVersion(application), "", "orphaned: the downstream objects were abandoned and the data kept")
 		if err := c.deleteRecord(ctx, record); err != nil {
 			return reconcile.Result{}, err
 		}
@@ -765,6 +804,8 @@ func (c *Controller) uninstall(ctx context.Context, application *v1beta1.Applica
 		}
 	}
 	if len(blocked) == 0 {
+		c.recordChange(ctx, application, change.KindUninstall, change.StateReady, "",
+			baselineVersion(application), "", "")
 		return c.releaseFinalizer(ctx, application, nil)
 	}
 	return c.blockUninstall(ctx, application, blocked, now)
@@ -1093,6 +1134,8 @@ func baseStatus(application *v1beta1.Application) v1beta1.ApplicationStatus {
 		Rendered:         append([]v1beta1.ObjectRef(nil), application.Status.Rendered...),
 		Applied:          application.Status.Applied,
 		Upgrade:          application.Status.Upgrade,
+		PreviousApplied:  application.Status.PreviousApplied,
+		Rollback:         application.Status.Rollback,
 		Drift:            append([]v1beta1.DriftEntry(nil), application.Status.Drift...),
 		Resources:        application.Status.Resources,
 		ResourceDefaults: application.Status.ResourceDefaults,

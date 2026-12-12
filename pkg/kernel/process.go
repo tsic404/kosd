@@ -35,6 +35,7 @@ import (
 	"github.com/tsic404/kosd/pkg/degrade"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
+	"github.com/tsic404/kosd/pkg/instance"
 	"github.com/tsic404/kosd/pkg/maintenance"
 	"github.com/tsic404/kosd/pkg/pages"
 	"github.com/tsic404/kosd/pkg/panel"
@@ -136,6 +137,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	banner := processBanner{state: &degrade.Static{}}
 	protection := degrade.NewProtection(degrade.ProtectionConfig{ThresholdBytes: options.MemoryLimit})
 	trail := identity.AuditTrail{Store: store}
+	// The instance change history shares the control-plane database with the
+	// audit trail (C-123): the application loop writes it and the per-instance
+	// reads serve it.
+	changes := identity.ChangeLedger{Store: store}
 	accounts := identity.New(store, identity.Config{
 		Owned:       identity.ClusterOwnedObjects{Dynamic: dynamicClient},
 		Preferences: projection,
@@ -241,6 +246,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		BackupRoot:       options.BackupRoot,
 		BackupImage:      options.BackupImage,
 		MigrationImage:   options.MigrationImage,
+		Changes:          changes,
 		Owner:            owner,
 		Logger:           logger,
 	})
@@ -347,6 +353,11 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	pagesAPI := pages.NewAPI(pagesService)
 	appsAPI := apps.NewAPI(appsService).Handler()
 	upgradesAPI := upgrade.NewAPI(upgrades).Handler()
+	instancesAPI := instance.NewAPI(instance.New(instance.Config{
+		Source:     controlplane.NewClusterSource(dynamicClient),
+		Authorizer: authorizer,
+		Changes:    changes,
+	})).Handler()
 	shell := http.NewServeMux()
 	shell.Handle("/api/v1/settings", settingsAPI)
 	shell.Handle("/api/v1/settings/", settingsAPI)
@@ -357,6 +368,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	shell.Handle("/api/v1/upgrade-preflights", upgradesAPI)
 	shell.Handle("/api/v1/upgrade-preflights/", upgradesAPI)
 	shell.Handle("/api/v1/upgrade-requests", upgradesAPI)
+	shell.Handle("/api/v1/instances/", instancesAPI)
 	shell.Handle("/", domain.Handler())
 	root := Gate{
 		Accounts: accounts,

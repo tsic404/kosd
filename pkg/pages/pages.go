@@ -42,6 +42,22 @@ type Reading struct {
 	Value any
 	// ObservedAt is when the source observed the value; it must be set.
 	ObservedAt time.Time
+	// Rows are the item's per-row values when the source judges its
+	// modification entry row by row (C-53); nil keeps one entry for the whole
+	// item and leaves the value in Value.
+	Rows []Row
+}
+
+// Row is one row of an item whose modification entry is judged per row
+// (C-53): the value the row carries, whether this session may write it, and
+// the reason a row it may not write stays read-only.
+type Row struct {
+	// Value is the row's value as its source judges it.
+	Value any
+	// Writable reports whether the session may write this row.
+	Writable bool
+	// Reason explains a row the session may not write.
+	Reason string
 }
 
 // Readings resolves the current value of a server-source item. Local items
@@ -167,10 +183,29 @@ type Item struct {
 	// names the write; the action names which one it is, so a caller can build
 	// the request body instead of guessing it from a shared path.
 	Action string `json:"action,omitempty"`
+	// RowWise marks an item whose modification entry is judged per row: the
+	// entry is then carried by each writable row and never by the item (C-53).
+	RowWise bool `json:"rowWise,omitempty"`
+	// Rows are the item's rows when it is row-wise.
+	Rows []ItemRow `json:"rows,omitempty"`
 	// Entry is the modification entry; a read-only page and an item without an
 	// action have none.
 	Entry *Entry `json:"entry,omitempty"`
 	// Reason explains an item without a modification entry.
+	Reason string `json:"reason,omitempty"`
+}
+
+// ItemRow is one row of an item whose modification entry is judged per row
+// (C-53). The entry appears only on a row the session may write, so a row the
+// session may not write carries its reason instead.
+type ItemRow struct {
+	// Value is the row's value.
+	Value any `json:"value"`
+	// Writable reports whether the session may write this row.
+	Writable bool `json:"writable"`
+	// Entry is the modification entry of a writable row.
+	Entry *Entry `json:"entry,omitempty"`
+	// Reason explains a row without a modification entry.
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -265,26 +300,46 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 				return Page{}, pageItemWithoutEntry(item.ID)
 			}
 		}
+		entry, hasEntry := entries[item.Action]
 		if item.Source == extension.PageSourceLocal {
 			renderedItem.Store = item.Store
-		} else {
-			if s.readings == nil {
-				return Page{}, sourceUnavailable(item.Source)
+			if hasEntry {
+				renderedItem.Entry = &entry
 			}
-			reading, failure := s.readings.Read(ctx, session, item)
-			if failure != nil {
-				return Page{}, failure
-			}
-			if reading.ObservedAt.IsZero() {
-				return Page{}, sourceWithoutObservation(item.Source)
-			}
-			observedAt := reading.ObservedAt.UTC()
-			renderedItem.Value = reading.Value
-			renderedItem.ObservedAt = &observedAt
-			renderedItem.Stale = now.Sub(reading.ObservedAt) > controlplane.StaleThreshold
+			rendered.Items = append(rendered.Items, renderedItem)
+			continue
 		}
-		if entry, found := entries[item.Action]; found {
-			renderedItem.Entry = &entry
+		if s.readings == nil {
+			return Page{}, sourceUnavailable(item.Source)
+		}
+		reading, failure := s.readings.Read(ctx, session, item)
+		if failure != nil {
+			return Page{}, failure
+		}
+		if reading.ObservedAt.IsZero() {
+			return Page{}, sourceWithoutObservation(item.Source)
+		}
+		observedAt := reading.ObservedAt.UTC()
+		renderedItem.Value = reading.Value
+		renderedItem.ObservedAt = &observedAt
+		renderedItem.Stale = now.Sub(reading.ObservedAt) > controlplane.StaleThreshold
+		if len(reading.Rows) == 0 {
+			if hasEntry {
+				renderedItem.Entry = &entry
+			}
+			rendered.Items = append(rendered.Items, renderedItem)
+			continue
+		}
+		// The item's modification entry is judged row by row: an entry appears
+		// only on the rows this session may write, and an item with no writable
+		// row is presented read-only with a reason, without making the rest of
+		// the page read-only (C-53).
+		renderedItem.RowWise = true
+		renderedItem.Action = ""
+		renderedItem.Entry = nil
+		renderedItem.Rows = rowsOf(reading.Rows, entry, hasEntry, item.Reason)
+		if !anyWritableRow(renderedItem.Rows) && strings.TrimSpace(renderedItem.Reason) == "" {
+			renderedItem.Reason = readOnlyRowsReason
 		}
 		rendered.Items = append(rendered.Items, renderedItem)
 	}
@@ -434,4 +489,61 @@ func pageItemContradiction(id string) *controlplane.Error {
 		Stage:       controlplane.StageRead,
 		SideEffects: controlplane.SideEffectsNone,
 	}
+}
+
+// readOnlyRowsReason explains an item whose rows this session may not write
+// (C-53).
+const readOnlyRowsReason = "该会话没有可写的行"
+
+// missingRowEntryReason explains a writable row whose action offers no entry to
+// this role: the row is presented read-only instead of with an entry the role
+// cannot use (C-53, C-59).
+const missingRowEntryReason = "该动作对当前角色没有修改入口"
+
+// rowsOf renders the rows of a row-judged item: the modification entry appears
+// only on a row the session may write, and every other row carries a reason
+// (C-53).
+func rowsOf(rows []Row, entry Entry, hasEntry bool, itemReason string) []ItemRow {
+	rendered := make([]ItemRow, 0, len(rows))
+	for _, row := range rows {
+		item := ItemRow{Value: row.Value, Writable: row.Writable}
+		if !row.Writable {
+			item.Reason = firstText(row.Reason, itemReason, readOnlyRowsReason)
+			rendered = append(rendered, item)
+			continue
+		}
+		if !hasEntry {
+			// The page offers no entry for this action to this role, so a row
+			// it would not be able to write is read-only too.
+			item.Writable = false
+			item.Reason = firstText(row.Reason, missingRowEntryReason)
+			rendered = append(rendered, item)
+			continue
+		}
+		copied := entry
+		item.Entry = &copied
+		rendered = append(rendered, item)
+	}
+	return rendered
+}
+
+// anyWritableRow reports whether at least one row of an item offers a
+// modification entry (C-53).
+func anyWritableRow(rows []ItemRow) bool {
+	for _, row := range rows {
+		if row.Entry != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// firstText returns the first non-empty value.
+func firstText(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }

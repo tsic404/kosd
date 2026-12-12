@@ -24,6 +24,7 @@ import (
 	"github.com/tsic404/kosd/pkg/app"
 	"github.com/tsic404/kosd/pkg/backup"
 	"github.com/tsic404/kosd/pkg/catalogue"
+	"github.com/tsic404/kosd/pkg/change"
 	"github.com/tsic404/kosd/pkg/endpoint"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/migration"
@@ -87,6 +88,9 @@ type loopConfig struct {
 	// Owner is the global Owner's username; an empty value leaves the restore
 	// preflight without its Owner exemption (C-59, C-60).
 	Owner string
+	// Changes receives the instance change records the application loop writes
+	// (C-123); nil keeps no history.
+	Changes change.Recorder
 	// Logger records the loops' failures.
 	Logger *slog.Logger
 }
@@ -159,6 +163,7 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 			// served or pending reference keeps the application (C-19, C-98,
 			// C-101).
 			References: gate,
+			Changes:    config.Changes,
 		},
 	)
 	if !application.ReferencesInstalled() {

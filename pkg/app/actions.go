@@ -28,6 +28,11 @@ const (
 	// reinstall entry a crashed provider leaves to the user (C-56). It is not a
 	// rollback: the user spec is read, never written.
 	ActionReinstall = "reinstall"
+	// ActionRollback returns the instance to its previous successful version
+	// (C-120). The record names both the target baseline and the effective one
+	// the request was judged against, so a version that moved meanwhile is
+	// refused instead of being applied to the wrong state.
+	ActionRollback = "rollback"
 )
 
 // Application actions the control plane performs as a spec write (C-66). They
@@ -59,6 +64,9 @@ const (
 	// ActionSpecDigestKey is the confirmation record field carrying the digest
 	// of the spec that was stored when the record was written (C-35).
 	ActionSpecDigestKey = "specDigest"
+	// ActionRollbackBaselineKey is the rollback record field naming the render
+	// digest of the effective version the preflight judged (C-120).
+	ActionRollbackBaselineKey = "baselineDigest"
 	// AbandonmentKey holds the abandonment manifest in its record.
 	AbandonmentKey = "abandonment"
 	// actionRecordPrefix and abandonmentPrefix keep both objects inside the KOS
@@ -95,6 +103,15 @@ func ActionRecordName(applicationUID string, action string) string {
 func ConfirmRecordName(applicationUID, targetDigest string) string {
 	sum := sha256.Sum256([]byte(targetDigest))
 	return actionRecordPrefix + applicationUID + "-" + ActionConfirm + "-" + hex.EncodeToString(sum[:6])
+}
+
+// RollbackRecordName is the name of the record carrying one rollback request
+// (C-120). Both digests are part of the name, so a repeated confirmation of the
+// same pair is idempotent while a confirmation of another pair is another
+// request (C-12).
+func RollbackRecordName(applicationUID, targetDigest, baselineDigest string) string {
+	sum := sha256.Sum256([]byte(targetDigest + "|" + baselineDigest))
+	return actionRecordPrefix + applicationUID + "-" + ActionRollback + "-" + hex.EncodeToString(sum[:6])
 }
 
 // AbandonmentName is the name of the abandonment manifest of one application.
