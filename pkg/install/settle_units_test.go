@@ -24,6 +24,7 @@ func settleResources() []*metav1.APIResourceList {
 	return []*metav1.APIResourceList{
 		{GroupVersion: api.Group + "/v1beta1", APIResources: []metav1.APIResource{
 			{Name: "applications", Kind: "Application", Namespaced: true, Verbs: metav1.Verbs{"get", "list", "watch"}},
+			{Name: "systemcomponents", Kind: "SystemComponent", Namespaced: false, Verbs: metav1.Verbs{"get", "list", "watch"}},
 		}},
 		{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{
 			{Name: "jobs", Kind: "Job", Namespaced: true, Verbs: metav1.Verbs{"get", "list", "watch"}},
@@ -50,6 +51,31 @@ func settleApplication(name string, conditions []any) *unstructured.Unstructured
 // settleCondition builds one status condition.
 func settleCondition(conditionType, status string) map[string]any {
 	return map[string]any{"type": conditionType, "status": status}
+}
+
+// settleConditionWithReason builds one condition carrying its reason and the
+// generation it observed.
+func settleConditionWithReason(conditionType, status, reason string, observedGeneration int64) map[string]any {
+	return map[string]any{
+		"type": conditionType, "status": status, "reason": reason,
+		"observedGeneration": observedGeneration,
+	}
+}
+
+// settleComponent builds one cluster-scoped system component.
+func settleComponent(name string, labels map[string]any, conditions []any) *unstructured.Unstructured {
+	metadata := map[string]any{"name": name}
+	if labels != nil {
+		metadata["labels"] = labels
+	}
+	object := map[string]any{
+		"apiVersion": api.Group + "/v1beta1", "kind": "SystemComponent",
+		"metadata": metadata,
+	}
+	if conditions != nil {
+		object["status"] = map[string]any{"conditions": conditions}
+	}
+	return &unstructured.Unstructured{Object: object}
 }
 
 // settleJob builds one batch job in the namespace the window lists.
@@ -139,6 +165,58 @@ func TestSettled__reportsTheFirstObservationPointThatIsNotClear(t *testing.T) {
 		{
 			name:    "pending claim outside KOS attribution is not observed",
 			objects: []runtime.Object{settleClaim("apps", "data", "Pending", false)},
+		},
+		{
+			name: "an unmanaged component's diagnostic does not hold the window",
+			objects: []runtime.Object{settleComponent("stray", nil, []any{
+				settleConditionWithReason(api.ConditionReconciled, "False", "UnmanagedComponent", 3),
+			})},
+		},
+		{
+			name: "a historical diagnostic on a still unmanaged component does not hold the window",
+			objects: []runtime.Object{settleComponent("stray", map[string]any{markers.Declined: "true"}, []any{
+				settleConditionWithReason(api.ConditionReconciled, "False", "UnmanagedComponent", 1),
+			})},
+		},
+		{
+			name: "the same reason on a managed component holds the window",
+			objects: []runtime.Object{settleComponent("stray", map[string]any{markers.ManagedBy: "kosd"}, []any{
+				settleConditionWithReason(api.ConditionReconciled, "False", "UnmanagedComponent", 3),
+			})},
+			wantReason: "SystemComponent stray is Reconciled=False",
+		},
+		{
+			name: "the same reason on an adopted component holds the window",
+			objects: []runtime.Object{settleComponent("stray", map[string]any{
+				markers.AdoptedBy: "alice", markers.AdoptionReason: "confirmed",
+			}, []any{
+				settleConditionWithReason(api.ConditionReconciled, "False", "UnmanagedComponent", 3),
+			})},
+			wantReason: "SystemComponent stray is Reconciled=False",
+		},
+		{
+			name: "an undecidable attribution holds the window",
+			objects: []runtime.Object{settleComponent("stray", map[string]any{
+				markers.ManagedBy: "kosd", markers.AdoptedBy: "alice",
+			}, []any{
+				settleConditionWithReason(api.ConditionReconciled, "False", "UnmanagedComponent", 3),
+			})},
+			wantReason: "SystemComponent stray is Reconciled=False",
+		},
+		{
+			name: "another blocked reason on an unmanaged component holds the window",
+			objects: []runtime.Object{settleComponent("stray", nil, []any{
+				settleConditionWithReason(api.ConditionReconciled, "False", "PackageMissing", 3),
+			})},
+			wantReason: "SystemComponent stray is Reconciled=False",
+		},
+		{
+			name: "another false condition still holds the window",
+			objects: []runtime.Object{settleComponent("stray", nil, []any{
+				settleConditionWithReason(api.ConditionReconciled, "False", "UnmanagedComponent", 3),
+				settleCondition("Dependencies", "False"),
+			})},
+			wantReason: "reports Dependencies=False",
 		},
 		{
 			name: "conditions that are not a list",

@@ -2,6 +2,7 @@ package install
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -125,6 +126,14 @@ func TestVerdictAppliesTheWriterWhitelist(t *testing.T) {
 			event: AuditEvent{Verb: "create", User: controller, Object: v1beta1.ObjectRef{
 				Group: "rbac.authorization.k8s.io", Kind: "Role", Namespace: "kube-system", Name: "widgets-reader",
 			}},
+			passed: true,
+		},
+		{
+			name: "the component diagnostic is a kernel object write",
+			event: AuditEvent{
+				Verb: "apply", User: controller,
+				Object: v1beta1.ObjectRef{Group: api.Group, Kind: "SystemComponent", Name: "stray"},
+			},
 			passed: true,
 		},
 		{
@@ -296,15 +305,54 @@ func TestRenderKeepsTheSingleReplicaPromise(t *testing.T) {
 // isReferenceGateRule reports the one cluster-scoped write the install pipeline
 // holds: the admission policy that orders reference introduction (C-97, C-98).
 func isReferenceGateRule(groups, resources []string) bool {
-	if len(groups) != 1 || groups[0] != "admissionregistration.k8s.io" {
-		return false
+	return len(groups) == 1 && groups[0] == "admissionregistration.k8s.io" &&
+		len(resources) == 1 && resources[0] == "validatingwebhookconfigurations"
+}
+
+// referenceGateVerbs is the exact verb set the reference gate holds: the
+// admission configuration lifecycle and nothing else, compared as a set so an
+// equal-length substitution does not pass.
+func referenceGateVerbs() []string {
+	return []string{"create", "delete", "get", "list", "patch", "update", "watch"}
+}
+
+// readOnlyVerbs is the exact verb set of a cluster fact the control plane only
+// reads. Fewer verbs are not a read set: a guard that accepted {get} would let
+// an incomplete or narrowing rule through.
+func readOnlyVerbs() []string {
+	return []string{"get", "list", "watch"}
+}
+
+// isReadOnlyVerbs reports whether the verbs are exactly that read set.
+func isReadOnlyVerbs(verbs []string) bool {
+	copied := append([]string(nil), verbs...)
+	slices.Sort(copied)
+	return slices.Equal(copied, readOnlyVerbs())
+}
+
+// TestReadOnlyVerbs__requiresTheExactReadSet pins the predicate both render
+// guards share: a narrowing set such as {get} or an empty set is not a read set.
+func TestReadOnlyVerbs__requiresTheExactReadSet(t *testing.T) {
+	if !isReadOnlyVerbs([]string{"get", "list", "watch"}) {
+		t.Fatal("the exact read set was refused")
 	}
-	for _, resource := range resources {
-		if resource != "validatingwebhookconfigurations" {
-			return false
+	for name, verbs := range map[string][]string{
+		"only get":     {"get"},
+		"get and list": {"get", "list"},
+		"empty":        {},
+		"extra verb":   {"get", "list", "watch", "deletecollection"},
+	} {
+		if isReadOnlyVerbs(verbs) {
+			t.Fatalf("%s was accepted as the read set", name)
 		}
 	}
-	return len(resources) > 0
+}
+
+// isReferenceGateVerbs reports whether the verbs are exactly that set.
+func isReferenceGateVerbs(verbs []string) bool {
+	copied := append([]string(nil), verbs...)
+	slices.Sort(copied)
+	return slices.Equal(copied, referenceGateVerbs())
 }
 
 // TestRenderKeepsClusterScopedWritesWithTheInstallPath pins C-04: the rendered
@@ -320,21 +368,32 @@ func TestRenderKeepsClusterScopedWritesWithTheInstallPath(t *testing.T) {
 	for _, raw := range nestedSlice(t, clusterRole, "rules") {
 		rule := raw.(map[string]any)
 		groups := stringsOf(rule["apiGroups"])
+		resources := stringsOf(rule["resources"])
 		verbs := stringsOf(rule["verbs"])
+		// The kernel rule is the only rule over the KOS group, and it carries
+		// nothing else: containment would let a rule mixing the kernel group
+		// with another group or verb pass as the kernel rule (C-04).
 		if containsString(groups, api.Group) {
+			if len(groups) != 1 || groups[0] != api.Group ||
+				len(resources) != 1 || resources[0] != "*" ||
+				len(verbs) != 1 || verbs[0] != "*" {
+				t.Fatalf("rule over %v writes %v on %v; the kernel rule carries only the kernel objects", groups, verbs, resources)
+			}
 			continue
 		}
-		if isReferenceGateRule(groups, stringsOf(rule["resources"])) {
+		if isReferenceGateRule(groups, resources) {
 			// The reference gate is the one cluster-scoped object the install
 			// pipeline writes: it orders reference introduction for every class
 			// an extension declares, so it is written where the declarations are
-			// read (C-97, C-98).
+			// read (C-97, C-98). Its verbs are the admission configuration
+			// lifecycle and nothing else.
+			if !isReferenceGateVerbs(verbs) {
+				t.Fatalf("reference gate verbs = %v, want exactly the admission configuration lifecycle", verbs)
+			}
 			continue
 		}
-		for _, verb := range verbs {
-			if verb == "*" || verb == "create" || verb == "update" || verb == "patch" || verb == "delete" {
-				t.Fatalf("the cluster role grants %q on %v; cluster-scoped writes belong to the install path", verb, groups)
-			}
+		if !isReadOnlyVerbs(verbs) {
+			t.Fatalf("cluster role rule on %v has verbs %v, want exactly get, list and watch", groups, verbs)
 		}
 	}
 	roles := documentsOfKind(documents, "Role")

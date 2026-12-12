@@ -3,11 +3,13 @@ package cluster_events
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
 
 	taskmanager "github.com/tsic404/kos-taskmanager/app"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -144,39 +146,79 @@ func TestInstalledClusterRole__reads_events(t *testing.T) {
 		})
 	}
 
-	// The installed role carries only read verbs on cluster-scoped core facts
-	// (KOSD-C-04).
+	// The installed role carries only read verbs on cluster-scoped core facts,
+	// except the reference gate's admission configuration (KOSD-C-04).
 	role, err := world.Kube.RbacV1().ClusterRoles().Get(context.Background(), install.ControlPlaneName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("read the installed cluster role: %v", err)
 	}
 	eventsRead := false
 	for _, policyRule := range role.Rules {
-		if slices.Contains(policyRule.APIGroups, api.Group) {
-			continue
-		}
-		if len(policyRule.APIGroups) == 1 && policyRule.APIGroups[0] == "admissionregistration.k8s.io" &&
-			slices.Equal(policyRule.Resources, []string{"validatingwebhookconfigurations"}) {
-			// The reference gate is the install pipeline's own cluster-scoped
-			// write: the admission configuration that orders reference
-			// introduction for the classes an extension declares (KOSD-C-97,
-			// KOSD-C-98, KOSD-C-99).
-			continue
-		}
-		for _, verb := range policyRule.Verbs {
-			if verb == "*" || verb == "create" || verb == "update" || verb == "patch" || verb == "delete" {
-				t.Fatalf("the installed cluster role grants %q on %v; cluster-scoped writes belong to the install path", verb, policyRule.APIGroups)
-			}
+		if reason := clusterRoleRuleViolation(policyRule); reason != "" {
+			t.Fatalf("%s; cluster-scoped writes belong to the install path", reason)
 		}
 		if slices.Contains(policyRule.APIGroups, "") && slices.Contains(policyRule.Resources, "events") {
-			if !slices.Equal(policyRule.Verbs, []string{"get", "list", "watch"}) {
-				t.Fatalf("events verbs = %v, want get, list and watch", policyRule.Verbs)
-			}
 			eventsRead = true
 		}
 	}
 	if !eventsRead {
 		t.Fatalf("the installed cluster role grants no cluster-scoped events read")
+	}
+}
+
+// clusterRoleRuleViolation names why one rule of the installed cluster role is
+// not allowed; empty means read-only or one of the two approved writes. The
+// checks compare exact sets, so deletecollection, a wildcard or an equal-length
+// substitution cannot hide behind a verb list (KOSD-C-04, KOSD-C-97..C-99).
+func clusterRoleRuleViolation(policyRule rbacv1.PolicyRule) string {
+	// The kernel rule is the only rule over the KOS group, and it carries
+	// nothing else: containment would let a rule mixing the kernel group with
+	// another group or verb pass as the kernel rule.
+	if slices.Contains(policyRule.APIGroups, api.Group) {
+		if !slices.Equal(policyRule.APIGroups, []string{api.Group}) ||
+			!slices.Equal(policyRule.Resources, []string{"*"}) ||
+			!slices.Equal(policyRule.Verbs, []string{"*"}) {
+			return fmt.Sprintf("rule over %v writes %v on %v", policyRule.APIGroups, policyRule.Verbs, policyRule.Resources)
+		}
+		return ""
+	}
+	// The reference gate is the install pipeline's own cluster-scoped write:
+	// the admission configuration that orders reference introduction for the
+	// classes an extension declares. Its verbs are that lifecycle and nothing
+	// else.
+	if slices.Equal(policyRule.APIGroups, []string{"admissionregistration.k8s.io"}) &&
+		slices.Equal(policyRule.Resources, []string{"validatingwebhookconfigurations"}) {
+		if !slices.Equal(policyRule.Verbs, []string{"get", "list", "watch", "create", "update", "patch", "delete"}) {
+			return fmt.Sprintf("reference gate verbs = %v", policyRule.Verbs)
+		}
+		return ""
+	}
+	readVerbs := slices.Sorted(slices.Values([]string{"get", "list", "watch"}))
+	if !slices.Equal(slices.Sorted(slices.Values(policyRule.Verbs)), readVerbs) {
+		return fmt.Sprintf("the installed cluster role grants %v on %v, want exactly get, list and watch", policyRule.Verbs, policyRule.APIGroups)
+	}
+	return ""
+}
+
+// TestInstalledClusterRoleGuard__requiresExactReadVerbs is the unit half of the
+// RBAC guard: an ordinary cluster-scoped rule passes only with exactly get, list
+// and watch, so deletecollection, a narrower set or an empty set is named.
+func TestInstalledClusterRoleGuard__requiresExactReadVerbs(t *testing.T) {
+	readOnly := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get", "list", "watch"}}
+	if reason := clusterRoleRuleViolation(readOnly); reason != "" {
+		t.Fatalf("read-only rule refused: %s", reason)
+	}
+	leaks := map[string][]string{
+		"deletecollection": {"get", "deletecollection"},
+		"only get":         {"get"},
+		"get and list":     {"get", "list"},
+		"empty":            {},
+	}
+	for name, verbs := range leaks {
+		rule := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: verbs}
+		if reason := clusterRoleRuleViolation(rule); reason == "" {
+			t.Fatalf("%s on a cluster-scoped rule was accepted", name)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package restart
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -148,25 +149,10 @@ func assertInstalledRouteRead(t *testing.T, world *harness.Cluster) {
 	// cluster-scoped write the control plane may hold; another group, another
 	// resource, a wildcard or any extra verb is still a cluster-scoped write the
 	// install path owns, not the control plane (KOSD-C-04).
-	referenceGateVerbs := slices.Sorted(slices.Values([]string{
-		"get", "list", "watch", "create", "update", "patch", "delete",
-	}))
-	isReferenceGateRule := func(policyRule rbacv1.PolicyRule) bool {
-		return slices.Equal(policyRule.APIGroups, []string{"admissionregistration.k8s.io"}) &&
-			slices.Equal(policyRule.Resources, []string{"validatingwebhookconfigurations"}) &&
-			slices.Equal(slices.Sorted(slices.Values(policyRule.Verbs)), referenceGateVerbs)
-	}
 	read := map[string]bool{"services": false, "ingresses": false}
 	for _, policyRule := range role.Rules {
-		if slices.Contains(policyRule.APIGroups, api.Group) {
-			continue
-		}
-		if !isReferenceGateRule(policyRule) {
-			for _, verb := range policyRule.Verbs {
-				if verb != "get" && verb != "list" && verb != "watch" {
-					t.Fatalf("the installed cluster role grants %q on %v; only the reference gate's admission configuration may be written cluster-wide", verb, policyRule.APIGroups)
-				}
-			}
+		if reason := routeRoleRuleViolation(policyRule); reason != "" {
+			t.Fatalf("%s; only the reference gate's admission configuration may be written cluster-wide", reason)
 		}
 		for resource := range read {
 			if slices.Contains(policyRule.Resources, resource) {
@@ -180,6 +166,66 @@ func assertInstalledRouteRead(t *testing.T, world *harness.Cluster) {
 	for resource, granted := range read {
 		if !granted {
 			t.Fatalf("the installed cluster role grants no cluster-scoped %s read", resource)
+		}
+	}
+}
+
+// routeRoleRuleViolation names why one rule of the installed cluster role is not
+// allowed; empty means read-only or the reference gate's admission
+// configuration. Verbs are compared exactly, so deletecollection or an
+// equal-length substitution cannot pass as a read (KOSD-C-04, KOSD-C-99).
+func routeRoleRuleViolation(policyRule rbacv1.PolicyRule) string {
+	// The kernel rule is the only rule over the KOS group, and it carries
+	// nothing else: containment would let a rule mixing the kernel group with
+	// another group or verb pass as the kernel rule.
+	if slices.Contains(policyRule.APIGroups, api.Group) {
+		if !slices.Equal(policyRule.APIGroups, []string{api.Group}) ||
+			!slices.Equal(policyRule.Resources, []string{"*"}) ||
+			!slices.Equal(policyRule.Verbs, []string{"*"}) {
+			return fmt.Sprintf("rule over %v writes %v on %v", policyRule.APIGroups, policyRule.Verbs, policyRule.Resources)
+		}
+		return ""
+	}
+	referenceGateVerbs := slices.Sorted(slices.Values([]string{
+		"get", "list", "watch", "create", "update", "patch", "delete",
+	}))
+	if slices.Equal(policyRule.APIGroups, []string{"admissionregistration.k8s.io"}) &&
+		slices.Equal(policyRule.Resources, []string{"validatingwebhookconfigurations"}) {
+		if !slices.Equal(slices.Sorted(slices.Values(policyRule.Verbs)), referenceGateVerbs) {
+			return fmt.Sprintf("reference gate verbs = %v", policyRule.Verbs)
+		}
+		return ""
+	}
+	readVerbs := slices.Sorted(slices.Values([]string{"get", "list", "watch"}))
+	if !slices.Equal(slices.Sorted(slices.Values(policyRule.Verbs)), readVerbs) {
+		return fmt.Sprintf("the installed cluster role grants %v on %v, want exactly get, list and watch", policyRule.Verbs, policyRule.APIGroups)
+	}
+	return ""
+}
+
+// TestInstalledRouteReadGuard__requiresExactReadVerbs is the unit half of the
+// route guard: an ordinary cluster-scoped rule passes only with exactly get,
+// list and watch, so deletecollection, a narrower set or an empty set is named,
+// while the reference gate still passes.
+func TestInstalledRouteReadGuard__requiresExactReadVerbs(t *testing.T) {
+	readOnly := rbacv1.PolicyRule{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses"}, Verbs: []string{"get", "list", "watch"}}
+	if reason := routeRoleRuleViolation(readOnly); reason != "" {
+		t.Fatalf("read-only rule refused: %s", reason)
+	}
+	gate := rbacv1.PolicyRule{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"validatingwebhookconfigurations"}, Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}}
+	if reason := routeRoleRuleViolation(gate); reason != "" {
+		t.Fatalf("reference gate refused: %s", reason)
+	}
+	leaks := map[string][]string{
+		"deletecollection": {"get", "list", "watch", "deletecollection"},
+		"only get":         {"get"},
+		"get and list":     {"get", "list"},
+		"empty":            {},
+	}
+	for name, verbs := range leaks {
+		rule := rbacv1.PolicyRule{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses"}, Verbs: verbs}
+		if reason := routeRoleRuleViolation(rule); reason == "" {
+			t.Fatalf("%s on a cluster-scoped rule was accepted", name)
 		}
 	}
 }
