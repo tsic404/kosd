@@ -52,5 +52,11 @@ jobs:
       - name: Unit tests and statement coverage
         run: make cover
 
+      - name: Dispatch boundary regression
+        run: go test ./pkg/kernel -run 'Test(RuntimeManager|KernelLoopsWithdrawal)' -count=1 -v
+
+      - name: Read-scope permission regression
+        run: go test ./pkg/extension -run 'TestReconcileControllerBackends__registers_a_(denied|granted)_event_list_read' -count=1 -v
+
       - name: Integration suite
         run: make integration

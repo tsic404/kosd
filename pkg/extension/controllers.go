@@ -43,13 +43,14 @@ type ControllerState struct {
 // Each loop has its own health: a controller that keeps failing never stops
 // another one, and only the classes it manages become unobservable.
 type ControllerSet struct {
-	threshold int
-	mu        sync.Mutex
-	entries   map[controllerKey]*controllerEntry
-	serving   map[schema.GroupKind]controllerKey
-	running   bool
-	runCtx    context.Context
-	loops     sync.WaitGroup
+	threshold          int
+	mu                 sync.Mutex
+	entries            map[controllerKey]*controllerEntry
+	serving            map[schema.GroupKind]controllerKey
+	running            bool
+	runCtx             context.Context
+	loops              sync.WaitGroup
+	withdrawalObserver func(component, controller string)
 }
 
 // controllerKey identifies one controller contribution.
@@ -90,6 +91,17 @@ func NewControllerSet(threshold int) *ControllerSet {
 		entries:   map[controllerKey]*controllerEntry{},
 		serving:   map[schema.GroupKind]controllerKey{},
 	}
+}
+
+// SetWithdrawalObserver registers the callback invoked when a controller's
+// implementation is withdrawn or its component is unregistered. The kernel's
+// runtime manager uses it to end the dispatch interval at the actual
+// withdrawal, not only when a later probe notices the backend is gone
+// (KOSD-C-110, KOSD-C-111).
+func (s *ControllerSet) SetWithdrawalObserver(observer func(component, controller string)) {
+	s.mu.Lock()
+	s.withdrawalObserver = observer
+	s.mu.Unlock()
 }
 
 // Declare records one declared controller that this process has no
@@ -204,6 +216,9 @@ func (s *ControllerSet) Withdraw(component, controller string) {
 	entry.state.LastError = "控制器当前不可用"
 	entry.managedSeen = nil
 	entry.observedSeen = nil
+	if s.withdrawalObserver != nil {
+		s.withdrawalObserver(component, controller)
+	}
 }
 
 // Unregister removes every controller of one component and stops its loops. A
@@ -225,7 +240,11 @@ func (s *ControllerSet) Unregister(component string) {
 				delete(s.serving, class.Schema())
 			}
 		}
+		controllerID := entry.contribution.ID
 		delete(s.entries, key)
+		if s.withdrawalObserver != nil {
+			s.withdrawalObserver(component, controllerID)
+		}
 	}
 }
 
