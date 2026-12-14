@@ -98,7 +98,7 @@ func TestApplicationToken__reads_its_account_scope(t *testing.T) {
 	t.Cleanup(domain.Close)
 	pagesAPI := pages.NewAPI(panel.New(registry, panel.Config{
 		Dynamic: cluster.Dynamic, Audit: store, Now: clock.Now,
-	}))
+	}), identity.Authorizer{Policy: policy})
 	gate := kernel.Gate{
 		Accounts: service,
 		Tokens:   tokens,

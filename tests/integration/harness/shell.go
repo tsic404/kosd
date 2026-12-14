@@ -163,7 +163,7 @@ func (c *Cluster) StartShell(t *testing.T, configure ...func(*panel.Config)) *Sh
 	appsService := apps.New(registry)
 	settingsHandler := settings.NewAPI(settingsService).Handler()
 	catalogueHandler := catalogue.NewAPI(catalogueService).Handler()
-	pagesAPI := pages.NewAPI(pagesService)
+	pagesAPI := pages.NewAPI(pagesService, identity.Authorizer{})
 	appsHandler := apps.NewAPI(appsService).Handler()
 
 	mux := http.NewServeMux()
