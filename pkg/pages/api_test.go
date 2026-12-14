@@ -52,7 +52,7 @@ func pageAPI() *API {
 			Items:          []extension.PageItem{localItem("dotdot-value")},
 		},
 	}, Config{})
-	return NewAPI(service)
+	return NewAPI(service, nil)
 }
 
 // callPage sends one request through the page surface.

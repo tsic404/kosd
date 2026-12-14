@@ -51,7 +51,7 @@ func (acceptanceDiagnostics) Bundle(context.Context, string, string) (diagnostic
 // application token, the window-token routes and the terminal routes in the
 // process's own order. The case shares that assembly instead of rebuilding it,
 // so a deployment that falls back to the session-only gate fails here.
-func productionServer(t *testing.T, cluster *harness.Cluster, projection *kernel.Projection) (*httptest.Server, *identity.Store, *identity.AppTokens, *identity.Service, *harness.Clock) {
+func productionServer(t *testing.T, cluster *harness.Cluster, projection *kernel.Projection, configure ...func(*panel.Config)) (*httptest.Server, *identity.Store, *identity.AppTokens, *identity.Service, *harness.Clock) {
 	t.Helper()
 	clock := harness.NewClock(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -100,13 +100,24 @@ func productionServer(t *testing.T, cluster *harness.Cluster, projection *kernel
 		t.Fatalf("build the control plane: %v", err)
 	}
 	t.Cleanup(func() { domain.Close() })
+	panelConfig := panel.Config{Dynamic: cluster.Dynamic, Audit: store, Now: clock.Now}
+	for _, apply := range configure {
+		apply(&panelConfig)
+	}
+	pagesAPI := pages.NewAPI(panel.New(projection, panelConfig), identity.Authorizer{Policy: policy})
+	// The page read routes are part of the shell the account gate falls through
+	// to, exactly as the deployed process mounts them (KOSD-C-22, KOSD-C-85).
+	shell := http.NewServeMux()
+	shell.Handle("/api/v1/pages", pagesAPI.Handler())
+	shell.Handle("/api/v1/pages/", pagesAPI.Handler())
+	shell.Handle("/", domain.Handler())
 	root := kernel.Gate{
 		Accounts: accounts,
 		Tokens:   windowTokens,
 		Policy:   policy,
 		Domain:   domain,
-		Pages:    pages.NewAPI(panel.New(projection, panel.Config{Dynamic: cluster.Dynamic, Audit: store, Now: clock.Now})),
-		Next:     domain.Handler(),
+		Pages:    pagesAPI,
+		Next:     shell,
 	}.Handler()
 	server := httptest.NewServer(root)
 	t.Cleanup(server.Close)

@@ -1,7 +1,9 @@
 package pages
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,10 +15,20 @@ import (
 // API is the HTTP surface of the page shell.
 type API struct {
 	service *Service
+	// authorizer judges a page read that carries an application token
+	// (KOSD-C-85). The page surface asks the same seam the resource surface
+	// asks, so the token's origin, current declaration, role and issue-time
+	// grants are enforced before any page renders. Nil keeps the surface
+	// session-only: an application identity is then refused rather than
+	// rendered without the intersection.
+	authorizer controlplane.Authorizer
 }
 
-// NewAPI builds the HTTP surface over the shell.
-func NewAPI(service *Service) *API { return &API{service: service} }
+// NewAPI builds the HTTP surface over the shell. A nil authorizer keeps the
+// surface session-only.
+func NewAPI(service *Service, authorizer controlplane.Authorizer) *API {
+	return &API{service: service, authorizer: authorizer}
+}
 
 // RefuseWrites answers write methods on the page read routes before any session
 // is resolved, then hands every other request to next (KOSD-C-89). Mount it in
@@ -121,9 +133,9 @@ func (a *API) writeRefusal(id string) *controlplane.Error {
 
 // list returns the pages the caller's role may see (C-22).
 func (a *API) list(w http.ResponseWriter, r *http.Request) {
-	session, ok := identity.FromContext(r.Context())
-	if !ok {
-		controlplane.WriteError(w, unauthenticated())
+	session, failure := a.readIdentity(r.Context())
+	if failure != nil {
+		controlplane.WriteError(w, failure)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": a.service.List(session)})
@@ -131,17 +143,77 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 
 // read renders one page, trimmed to the caller's role (C-22, C-53).
 func (a *API) read(w http.ResponseWriter, r *http.Request) {
-	session, ok := identity.FromContext(r.Context())
-	if !ok {
-		controlplane.WriteError(w, unauthenticated())
+	session, failure := a.readIdentity(r.Context())
+	if failure != nil {
+		controlplane.WriteError(w, failure)
 		return
 	}
-	page, failure := a.service.Read(r.Context(), session, r.PathValue("id"))
+	// An application token's authorizer travels with its read, so every object a
+	// reader projects is judged by the same rule set, whatever class it belongs
+	// to (KOSD-C-85). A console session keeps the readers' own C-59
+	// visibility rule.
+	ctx := r.Context()
+	if _, ok := identity.AppFromContext(ctx); ok {
+		ctx = controlplane.WithPageReadAuthorizer(ctx, a.authorizer)
+	}
+	page, failure := a.service.Read(ctx, session, r.PathValue("id"))
 	if failure != nil {
 		controlplane.WriteError(w, failure)
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+// readIdentity resolves the identity one page read runs for: the console
+// session, or the account behind an application token (KOSD-C-85). An
+// application identity is admitted by the control plane's rule set first, so a
+// token whose declaration was withdrawn, whose role the account lost, or whose
+// request origin is not the declared entry origin is refused instead of
+// rendered. The page then renders for the token's account, and the readers
+// apply the token's issue-time range to the objects they project.
+func (a *API) readIdentity(ctx context.Context) (identity.Session, *controlplane.Error) {
+	if session, ok := identity.FromContext(ctx); ok {
+		return session, nil
+	}
+	app, ok := identity.AppFromContext(ctx)
+	if !ok {
+		return identity.Session{}, unauthenticated()
+	}
+	if a.authorizer == nil {
+		return identity.Session{}, denied()
+	}
+	if _, err := a.authorizer.Decide(ctx, controlplane.Request{Verb: controlplane.VerbRead, Admit: true}); err != nil {
+		if errors.Is(err, controlplane.ErrUnavailable) {
+			return identity.Session{}, unavailable()
+		}
+		return identity.Session{}, denied()
+	}
+	return identity.Session{Username: app.Binding.Account, Role: app.Role}, nil
+}
+
+// denied is the answer to an identity the control plane refuses the page
+// surface (KOSD-C-85, KOSD-C-86).
+func denied() *controlplane.Error {
+	return &controlplane.Error{
+		Code:               controlplane.CodePermissionDenied,
+		Message:            "当前身份没有这个权限",
+		Stage:              controlplane.StageAuthorize,
+		RequiresUserAction: true,
+		SideEffects:        controlplane.SideEffectsNone,
+	}
+}
+
+// unavailable is the answer when the rule set cannot determine whether the
+// identity may read, which is never a pass and never a refusal (KOSD-C-86).
+func unavailable() *controlplane.Error {
+	return &controlplane.Error{
+		Code:               controlplane.CodeServiceUnavailable,
+		Message:            "无法确定该身份的有效性或授权",
+		Stage:              controlplane.StageAuthorize,
+		Retryable:          true,
+		RequiresUserAction: false,
+		SideEffects:        controlplane.SideEffectsNone,
+	}
 }
 
 // unauthenticated is the answer to a request without a session (C-63).

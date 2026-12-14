@@ -71,6 +71,20 @@ func declaration() extension.Declaration {
 					},
 				},
 			},
+			Pages: []extension.Page{{
+				ID: "applications", Title: "Applications", Location: "panel",
+				ReadOnly: true, ReadOnlyReason: "演示页只读",
+				Items: []extension.PageItem{
+					{
+						ID: "visible", Label: "Visible", Source: extension.PageSourceComputed,
+						Reference: extensionID + "/applications",
+					},
+					{
+						ID: "endpoints", Label: "Endpoints", Source: extension.PageSourceComputed,
+						Reference: extensionID + "/endpoints",
+					},
+				},
+			}},
 		},
 		Permissions: []extension.Permission{
 			{

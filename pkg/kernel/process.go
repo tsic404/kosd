@@ -350,7 +350,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	appsService := apps.New(projection)
 	settingsAPI := settings.NewAPI(settingsService).Handler()
 	catalogueAPI := catalogue.NewAPI(catalogueService).Handler()
-	pagesAPI := pages.NewAPI(pagesService)
+	pagesAPI := pages.NewAPI(pagesService, authorizer)
 	appsAPI := apps.NewAPI(appsService).Handler()
 	upgradesAPI := upgrade.NewAPI(upgrades).Handler()
 	instancesAPI := instance.NewAPI(instance.New(instance.Config{

@@ -183,8 +183,9 @@ func (a *API) serveAppToken(w http.ResponseWriter, r *http.Request, token string
 
 // appReadPath reports whether one path belongs to the read surface an
 // application token may call (KOSD-C-85): resource lists and single reads, the
-// Pod projection, logs, events and the diagnostics evidence chain. Every other
-// endpoint, including the account surface, is outside the callable set.
+// Pod projection, page read projections, logs, events and the diagnostics
+// evidence chain. Every other endpoint, including the account surface, is
+// outside the callable set.
 func appReadPath(path string) bool {
 	switch {
 	case strings.HasPrefix(path, "/api/v1/resources/"):
@@ -196,6 +197,10 @@ func appReadPath(path string) bool {
 	case path == "/api/v1/events":
 		return true
 	case strings.HasPrefix(path, "/api/v1/diagnostics/"):
+		return true
+	case path == "/api/v1/pages":
+		return true
+	case strings.HasPrefix(path, "/api/v1/pages/"):
 		return true
 	default:
 		return false

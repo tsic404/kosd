@@ -256,8 +256,8 @@ func TestApplicationTokenGate__refuses_a_binding_the_account_no_longer_backs(t *
 }
 
 // TestAppReadPath__admits_only_the_declared_read_surface is KOSD-TC-153 /
-// KOSD-AC-71's callable set: resource, pod, log, event and diagnostics reads,
-// and nothing else.
+// KOSD-AC-71's callable set: resource, pod, page-projection, log, event and
+// diagnostics reads, and nothing else.
 func TestAppReadPath__admits_only_the_declared_read_surface(t *testing.T) {
 	for _, path := range []string{
 		"/api/v1/resources/Application",
@@ -266,6 +266,8 @@ func TestAppReadPath__admits_only_the_declared_read_surface(t *testing.T) {
 		"/api/v1/logs/default/shop-app",
 		"/api/v1/events",
 		"/api/v1/diagnostics/default/shop-app",
+		"/api/v1/pages",
+		"/api/v1/pages/app-center",
 	} {
 		if !appReadPath(path) {
 			t.Fatalf("%s is not admitted, want a declared read", path)
@@ -279,10 +281,54 @@ func TestAppReadPath__admits_only_the_declared_read_surface(t *testing.T) {
 		"/api/v1/resources",
 		"/api/v1/events/extra",
 		"/api/v1/resourcesX",
+		"/api/v1/pagesX",
 	} {
 		if appReadPath(path) {
 			t.Fatalf("%s is admitted, want no read surface", path)
 		}
+	}
+}
+
+// TestApplicationTokenGate__admits_page_reads covers KOSD-C-85's "read
+// projection" entry at the identity seam: the page routes reach the handler
+// under the application identity, while a write method and an out-of-set read
+// are refused before it runs.
+func TestApplicationTokenGate__admits_page_reads(t *testing.T) {
+	var calls int
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		app, ok := AppFromContext(r.Context())
+		if !ok || app.Binding.AppID != "shop" {
+			http.Error(w, "no application identity", http.StatusInternalServerError)
+			return
+		}
+		calls++
+		writeJSON(w, http.StatusOK, map[string]any{"id": "app-center"})
+	})
+	_, _, server := openTokenAPI(t,
+		windowVerifier{binding: memberBinding("https://shop.example.test"), value: "window-1"},
+		nil, next)
+
+	for _, path := range []string{"/api/v1/pages", "/api/v1/pages/app-center"} {
+		status, body := tokenCall(t, server.URL, http.MethodGet, path, "window-1",
+			map[string]string{"Origin": "https://shop.example.test"})
+		if status != http.StatusOK {
+			t.Fatalf("%s = %d %v, want 200", path, status, body)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("the page handler ran %d time(s), want the two admitted reads", calls)
+	}
+
+	status, body := tokenCall(t, server.URL, http.MethodPost, "/api/v1/pages/app-center", "window-1", nil)
+	if status != http.StatusForbidden || failureCodeOf(t, body) != controlplane.CodePermissionDenied {
+		t.Fatalf("a write on the page surface = %d %v, want 403 permission_denied", status, body)
+	}
+	if status, body := tokenCall(t, server.URL, http.MethodGet, "/api/v1/pagesX", "window-1", nil); status != http.StatusForbidden ||
+		failureCodeOf(t, body) != controlplane.CodePermissionDenied {
+		t.Fatalf("an out-of-set read = %d %v, want 403 permission_denied", status, body)
+	}
+	if calls != 2 {
+		t.Fatalf("the page handler ran %d time(s) after refusals, want no more", calls)
 	}
 }
 

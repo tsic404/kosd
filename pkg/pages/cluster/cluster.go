@@ -10,6 +10,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -144,14 +145,33 @@ func (r *Reader) Events(ctx context.Context, session identity.Session, namespace
 	return events, nil
 }
 
-// Visible applies C-59 to one kernel object: an application the session may not
-// see is treated as absent, every other class is visible to a signed-in role.
+// Visible reports whether one projected kernel object may reach the page read
+// that resolved it.
+//
+// The read's own authorizer is authoritative: the surface that admitted the
+// page read records it on the context, and every class the page projects is
+// judged by it. An application token therefore meets its current declaration,
+// issue-time grants, role and issue-time object range on every row, not only on
+// the Application class, and a row the token was not issued for is hidden
+// (KOSD-C-85).
+//
+// A read without that seam keeps the session-only rule: an application the
+// session may not see is treated as absent and every other class is visible to
+// a signed-in role. A page read that carries an application identity but no
+// authorizer hides the object rather than widening it with a weaker policy.
 func (r *Reader) Visible(ctx context.Context, session identity.Session, kind string, object map[string]any) (bool, *controlplane.Error) {
+	ref := RefOf(kind, object)
+	if authorizer, ok := controlplane.PageReadAuthorizer(ctx); ok {
+		return judgeProjected(ctx, authorizer, ref, object)
+	}
+	if _, ok := identity.AppFromContext(ctx); ok {
+		return false, nil
+	}
 	if kind != "Application" {
 		return true, nil
 	}
 	_, err := r.authorizer(session).Decide(ctx, controlplane.Request{
-		Verb: controlplane.VerbRead, Ref: RefOf(kind, object), Object: object,
+		Verb: controlplane.VerbRead, Ref: ref, Object: object,
 	})
 	switch {
 	case err == nil:
@@ -160,6 +180,31 @@ func (r *Reader) Visible(ctx context.Context, session identity.Session, kind str
 		// The rule cannot judge this subject, so the page hides it rather than
 		// showing an object the session might not own (C-59). A hidden object
 		// and one the rule cannot resolve look the same to the caller.
+		return false, nil
+	}
+}
+
+// judgeProjected asks the read's authorizer about one projected object. A
+// refusal hides the object, because a collection read drops what the identity
+// may not see; an authorization that cannot be determined fails the read
+// instead of standing in for an empty page (KOSD-C-85, KOSD-C-86).
+func judgeProjected(ctx context.Context, authorizer controlplane.Authorizer, ref controlplane.ObjectRef, object map[string]any) (bool, *controlplane.Error) {
+	_, err := authorizer.Decide(ctx, controlplane.Request{
+		Verb: controlplane.VerbRead, Ref: ref, Object: object, Filter: true,
+	})
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, controlplane.ErrUnavailable):
+		return false, &controlplane.Error{
+			Code:               controlplane.CodeServiceUnavailable,
+			Message:            "无法确定该身份的有效性或授权",
+			Stage:              controlplane.StageAuthorize,
+			Retryable:          true,
+			RequiresUserAction: false,
+			SideEffects:        controlplane.SideEffectsNone,
+		}
+	default:
 		return false, nil
 	}
 }
