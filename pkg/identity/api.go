@@ -207,6 +207,13 @@ func appReadPath(path string) bool {
 	}
 }
 
+// AppReadPath reports whether one control-plane path belongs to the read
+// surface an application token may call (KOSD-C-85). The page projection uses
+// the same set to keep only links a token can reach.
+func AppReadPath(path string) bool {
+	return appReadPath(path)
+}
+
 // statusRecorder keeps the status one handler answered with so the audit trail
 // can tell an accepted read from a refused one.
 type statusRecorder struct {

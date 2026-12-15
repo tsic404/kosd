@@ -234,19 +234,28 @@ type Page struct {
 	Banner *degrade.Notice `json:"banner,omitempty"`
 }
 
-// List returns the pages the session role may see, ordered by identity. A page
-// the role may not see is absent, exactly as if no component declared it
-// (C-22, F16).
+// List returns the pages a console session's role may see, ordered by
+// identity. A page the role may not see is absent, exactly as if no component
+// declared it (C-22, F16). A read that carries an application token uses
+// ListForRead so the token receives no page actions (KOSD-C-85).
 func (s *Service) List(session identity.Session) []Summary {
+	return s.ListForRead(context.Background(), session)
+}
+
+// ListForRead returns the pages one read may see. An application token read
+// omits page actions; a console session keeps the actions its role may submit
+// (C-22, KOSD-C-53, KOSD-C-85).
+func (s *Service) ListForRead(ctx context.Context, session identity.Session) []Summary {
 	declared := s.declared().Pages()
 	summaries := make([]Summary, 0, len(declared))
 	seen := map[string]bool{}
+	appToken := appTokenRead(ctx)
 	for _, page := range declared {
 		if !page.Allows(session.Role) || seen[page.ID] {
 			continue
 		}
 		seen[page.ID] = true
-		summary := summaryOf(page, session.Role)
+		summary := summaryOf(page, session.Role, appToken)
 		summary.Banner = s.banner()
 		summaries = append(summaries, summary)
 	}
@@ -264,6 +273,7 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 	if !found {
 		return Page{}, pageNotFound()
 	}
+	appToken := appTokenRead(ctx)
 	// One read, one identity: the caller's context may be shared with another
 	// read in flight, so each item read is handed the identity of this read.
 	ctx, scope := startReadIdentity(ctx)
@@ -278,7 +288,7 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		Banner:         s.banner(),
 	}
 	entries := map[string]Entry{}
-	if !page.ReadOnly {
+	if !page.ReadOnly && !appToken {
 		rendered.Actions = actionsOf(page.Actions, session.Role)
 		for _, action := range rendered.Actions {
 			entries[action.ID] = action.Entry
@@ -301,10 +311,16 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 			}
 		}
 		entry, hasEntry := entries[item.Action]
+		if appToken {
+			hasEntry = false
+		}
 		if item.Source == extension.PageSourceLocal {
 			renderedItem.Store = item.Store
 			if hasEntry {
 				renderedItem.Entry = &entry
+			}
+			if appToken && renderedItem.Action != "" && strings.TrimSpace(renderedItem.Reason) == "" {
+				renderedItem.Reason = appTokenReadOnlyReason
 			}
 			rendered.Items = append(rendered.Items, renderedItem)
 			continue
@@ -320,12 +336,19 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 			return Page{}, sourceWithoutObservation(item.Source)
 		}
 		observedAt := reading.ObservedAt.UTC()
-		renderedItem.Value = reading.Value
+		value := reading.Value
+		if appToken {
+			value = appTokenValue(value)
+		}
+		renderedItem.Value = value
 		renderedItem.ObservedAt = &observedAt
 		renderedItem.Stale = now.Sub(reading.ObservedAt) > controlplane.StaleThreshold
 		if len(reading.Rows) == 0 {
 			if hasEntry {
 				renderedItem.Entry = &entry
+			}
+			if appToken && renderedItem.Action != "" && strings.TrimSpace(renderedItem.Reason) == "" {
+				renderedItem.Reason = appTokenReadOnlyReason
 			}
 			rendered.Items = append(rendered.Items, renderedItem)
 			continue
@@ -333,12 +356,17 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		// The item's modification entry is judged row by row: an entry appears
 		// only on the rows this session may write, and an item with no writable
 		// row is presented read-only with a reason, without making the rest of
-		// the page read-only (C-53).
+		// the page read-only (C-53). An application token receives every row
+		// read-only with the fixed reason (KOSD-C-85).
 		renderedItem.RowWise = true
 		renderedItem.Action = ""
 		renderedItem.Entry = nil
-		renderedItem.Rows = rowsOf(reading.Rows, entry, hasEntry, item.Reason)
-		if !anyWritableRow(renderedItem.Rows) && strings.TrimSpace(renderedItem.Reason) == "" {
+		renderedItem.Rows = rowsOf(reading.Rows, entry, hasEntry, item.Reason, appToken)
+		if appToken {
+			if strings.TrimSpace(renderedItem.Reason) == "" {
+				renderedItem.Reason = appTokenReadOnlyReason
+			}
+		} else if !anyWritableRow(renderedItem.Rows) && strings.TrimSpace(renderedItem.Reason) == "" {
 			renderedItem.Reason = readOnlyRowsReason
 		}
 		rendered.Items = append(rendered.Items, renderedItem)
@@ -393,7 +421,7 @@ func (emptyDeclarations) PageFor(string, write.Role) (extension.Page, bool) {
 }
 
 // summaryOf describes one declared page without resolving item values.
-func summaryOf(page extension.Page, role write.Role) Summary {
+func summaryOf(page extension.Page, role write.Role, appToken bool) Summary {
 	summary := Summary{
 		ID:             page.ID,
 		Title:          page.Title,
@@ -413,7 +441,7 @@ func summaryOf(page extension.Page, role write.Role) Summary {
 			ID: item.ID, Label: item.Label, Source: item.Source, Store: item.Store,
 		})
 	}
-	if !page.ReadOnly {
+	if !page.ReadOnly && !appToken {
 		summary.Actions = actionsOf(page.Actions, role)
 	}
 	return summary
@@ -502,10 +530,19 @@ const missingRowEntryReason = "该动作对当前角色没有修改入口"
 
 // rowsOf renders the rows of a row-judged item: the modification entry appears
 // only on a row the session may write, and every other row carries a reason
-// (C-53).
-func rowsOf(rows []Row, entry Entry, hasEntry bool, itemReason string) []ItemRow {
+// (C-53). An application token receives every row read-only with the window
+// read reason (KOSD-C-85).
+func rowsOf(rows []Row, entry Entry, hasEntry bool, itemReason string, appToken bool) []ItemRow {
 	rendered := make([]ItemRow, 0, len(rows))
 	for _, row := range rows {
+		if appToken {
+			rendered = append(rendered, ItemRow{
+				Value:    appTokenValue(row.Value),
+				Writable: false,
+				Reason:   appTokenReadOnlyReason,
+			})
+			continue
+		}
 		item := ItemRow{Value: row.Value, Writable: row.Writable}
 		if !row.Writable {
 			item.Reason = firstText(row.Reason, itemReason, readOnlyRowsReason)
