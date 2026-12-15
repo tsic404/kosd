@@ -332,6 +332,35 @@ func TestApplicationTokenGate__admits_page_reads(t *testing.T) {
 	}
 }
 
+// TestApplicationTokenGate__refuses_instance_preflights_and_change_records
+// pins KOSD-C-85 and APPSTORE-C-86: the instance preflight writes and the
+// change-history read stay outside an application token's read surface.
+func TestApplicationTokenGate__refuses_instance_preflights_and_change_records(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("%s %s reached the handler with an application token", r.Method, r.URL.Path)
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+	})
+	_, _, server := openTokenAPI(t,
+		windowVerifier{binding: memberBinding("https://shop.example.test"), value: "window-1"},
+		nil, next)
+	requests := []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodPost, path: "/api/v1/instances/apps/shared/rollback-preflight"},
+		{method: http.MethodPost, path: "/api/v1/instances/apps/shared/uninstall-preflight"},
+		{method: http.MethodGet, path: "/api/v1/instances/apps/shared/changes"},
+		{method: http.MethodGet, path: "/api/v1/instances/apps/shared/rollback-preflight"},
+	}
+	for _, request := range requests {
+		status, body := tokenCall(t, server.URL, request.method, request.path, "window-1",
+			map[string]string{"Origin": "https://shop.example.test"})
+		if status != http.StatusForbidden || failureCodeOf(t, body) != controlplane.CodePermissionDenied {
+			t.Fatalf("%s %s = %d %v, want 403 permission_denied", request.method, request.path, status, body)
+		}
+	}
+}
+
 // TestAuthorizerDecideApp__judges_the_token_and_reports_its_failure_class is
 // KOSD-TC-153 / KOSD-AC-71 at the authorization seam: a missing rule set is
 // unavailable, a collection filter hides an item, a named out-of-scope object

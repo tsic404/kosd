@@ -131,14 +131,15 @@ func (a *API) writeRefusal(id string) *controlplane.Error {
 	}
 }
 
-// list returns the pages the caller's role may see (C-22).
+// list returns the pages the caller's role may see (C-22). An application
+// token receives no page actions (KOSD-C-85).
 func (a *API) list(w http.ResponseWriter, r *http.Request) {
 	session, failure := a.readIdentity(r.Context())
 	if failure != nil {
 		controlplane.WriteError(w, failure)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": a.service.List(session)})
+	writeJSON(w, http.StatusOK, map[string]any{"items": a.service.ListForRead(r.Context(), session)})
 }
 
 // read renders one page, trimmed to the caller's role (C-22, C-53).
@@ -169,8 +170,9 @@ func (a *API) read(w http.ResponseWriter, r *http.Request) {
 // application identity is admitted by the control plane's rule set first, so a
 // token whose declaration was withdrawn, whose role the account lost, or whose
 // request origin is not the declared entry origin is refused instead of
-// rendered. The page then renders for the token's account, and the readers
-// apply the token's issue-time range to the objects they project.
+// rendered. The page then renders for the token's account: readers apply the
+// token's issue-time range to the objects they project, and the page projection
+// omits write entries and narrows links (KOSD-C-85).
 func (a *API) readIdentity(ctx context.Context) (identity.Session, *controlplane.Error) {
 	if session, ok := identity.FromContext(ctx); ok {
 		return session, nil
