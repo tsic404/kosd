@@ -250,7 +250,7 @@ func TestPreflightUpgrade__blocks_only_the_extension_that_cannot_survive(t *test
 		t.Fatalf("preflight: %v", err)
 	}
 	if !reflect.DeepEqual(preflight.Target, []string{"2.0"}) ||
-		!reflect.DeepEqual(preflight.Removed, []string{FrameworkVersion}) {
+		!reflect.DeepEqual(preflight.Removed, SupportedFrameworks()) {
 		t.Fatalf("preflight = %+v, want the served version removed", preflight)
 	}
 	want := []FrameworkDependent{
@@ -264,7 +264,7 @@ func TestPreflightUpgrade__blocks_only_the_extension_that_cannot_survive(t *test
 		t.Fatal("the preflight is not blocked while an extension cannot survive")
 	}
 
-	cleared, err := PreflightUpgrade([]string{FrameworkVersion}, installed)
+	cleared, err := PreflightUpgrade(SupportedFrameworks(), installed)
 	if err != nil {
 		t.Fatalf("preflight against the served version: %v", err)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/pages"
+	"github.com/tsic404/kosd/pkg/write"
 )
 
 // Readings is the minimal reader the two kernel cases need: it lists the
@@ -27,13 +28,66 @@ type Readings struct {
 	Now func() time.Time
 }
 
-// Read implements pages.Readings.
-func (r *Readings) Read(ctx context.Context, _ identity.Session, item extension.PageItem) (pages.Reading, *controlplane.Error) {
+// Read implements pages.Readings. The two modification items are row-wise: each
+// existing volume reaches the shell as one row carrying the target identity and
+// the session's write judgement, and a read with no visible target still returns
+// a row collection so the item stays row-wise (KOSD-C-53).
+func (r *Readings) Read(ctx context.Context, session identity.Session, item extension.PageItem) (pages.Reading, *controlplane.Error) {
+	switch item.ID {
+	case ItemDeletion:
+		rows, failure := r.volumeTargets(ctx, session)
+		if failure != nil {
+			return pages.Reading{}, failure
+		}
+		values := make([]any, 0, len(rows))
+		for _, row := range rows {
+			values = append(values, row.Value)
+		}
+		return pages.Reading{Value: map[string]any{"volumes": values}, ObservedAt: r.clock(), Rows: rows}, nil
+	case ItemMigration:
+		// This double offers no migration target, so the collection is empty and
+		// the item keeps the row semantics the page declared.
+		return pages.Reading{Value: map[string]any{"targets": []any{}}, ObservedAt: r.clock(), Rows: []pages.Row{}}, nil
+	}
 	value, failure := r.value(ctx, item)
 	if failure != nil {
 		return pages.Reading{}, failure
 	}
 	return pages.Reading{Value: value, ObservedAt: r.clock()}, nil
+}
+
+// volumeTargets renders the volumes as row-wise modification targets: the row
+// value is the identity the write route needs, and the row states whether this
+// session may write that one volume (KOSD-C-53, KOSD-C-59).
+func (r *Readings) volumeTargets(ctx context.Context, session identity.Session) ([]pages.Row, *controlplane.Error) {
+	objects, failure := r.list(ctx, kernelResource("Volume"), metav1.NamespaceAll)
+	if failure != nil {
+		return nil, failure
+	}
+	rows := make([]pages.Row, 0, len(objects))
+	for _, object := range objects {
+		writable, reason := volumeWrite(session, object)
+		rows = append(rows, pages.Row{
+			Value:    map[string]any{"namespace": object.GetNamespace(), "name": object.GetName()},
+			Writable: writable,
+			Reason:   reason,
+		})
+	}
+	return rows, nil
+}
+
+// volumeWrite judges one target: the Owner writes every volume, a Member only
+// the volume it owns, and any other session gets the explicit refusal.
+func volumeWrite(session identity.Session, object unstructured.Unstructured) (bool, string) {
+	switch session.Role {
+	case write.RoleOwner:
+		return true, ""
+	case write.RoleMember:
+		if text(object, "spec", "owner") == session.Username {
+			return true, ""
+		}
+	}
+	return false, "当前会话无权修改该目标"
 }
 
 // value returns the one value the page item needs.
@@ -60,7 +114,7 @@ func (r *Readings) value(ctx context.Context, item extension.PageItem) (any, *co
 			classRows = append(classRows, map[string]any{"name": object.GetName()})
 		}
 		return map[string]any{"devices": deviceRows, "storageClasses": classRows}, nil
-	case ItemVolumes, ItemDeletion:
+	case ItemVolumes:
 		return r.volumes(ctx)
 	case ItemUsage:
 		return map[string]any{
@@ -69,8 +123,6 @@ func (r *Readings) value(ctx context.Context, item extension.PageItem) (any, *co
 		}, nil
 	case ItemBackups:
 		return r.backups(ctx)
-	case ItemMigration:
-		return map[string]any{"targets": []any{}}, nil
 	default:
 		return nil, unknownItem(item.ID)
 	}

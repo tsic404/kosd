@@ -290,12 +290,17 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 		result.Version = loaded.Version
 		result.FrameworkVersion = loaded.FrameworkVersion
 		result.Dependencies = loaded.Dependencies
+		// The role set raises the floor above what the served-versions
+		// intersection alone says, so it is judged first and again even when the
+		// range already overlaps this kernel (KOSD-C-16, KOSD-C-28).
+		if loaded.UsesRequiredRoles {
+			if ok, problem := compatiblePageActions(loaded.FrameworkVersion); !ok {
+				incompatibleFramework(result, []string{problem})
+				continue
+			}
+		}
 		if ok, incompatible := compatibleFramework(loaded.FrameworkVersion, frameworks); !ok {
-			result.Incompatible = incompatible
-			result.Phase = PhaseIncompatible
-			result.Health = v1beta1.HealthStateUnavailable
-			result.Reason = ReasonIncompatibleFramework
-			result.Message = frameworkMessage(incompatible)
+			incompatibleFramework(result, incompatible)
 			continue
 		}
 		if owner, taken := identifiers[loaded.Identifier]; taken {
@@ -563,6 +568,17 @@ func activate(candidates []candidate) ([]activated, []candidate) {
 		}
 		pending = remaining
 	}
+}
+
+// incompatibleFramework records a declaration this kernel cannot activate: the
+// component reports the supplied diagnosis and activates no contribution
+// (KOSD-C-16).
+func incompatibleFramework(result *ComponentResult, incompatible []string) {
+	result.Incompatible = incompatible
+	result.Phase = PhaseIncompatible
+	result.Health = v1beta1.HealthStateUnavailable
+	result.Reason = ReasonIncompatibleFramework
+	result.Message = frameworkMessage(incompatible)
 }
 
 // unavailable marks a result that cannot contribute anything.

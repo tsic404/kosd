@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"reflect"
 	"testing"
 	"time"
 )
@@ -138,12 +139,13 @@ func disableConsumer(name, identifier, capability string) candidate {
 // TestSupportedFrameworksReturnsACopy keeps the served set from being mutated by
 // a caller that sorts or edits the returned slice.
 func TestSupportedFrameworksReturnsACopy(t *testing.T) {
+	served := []string{FrameworkVersion, FrameworkVersionPageActions}
 	first := SupportedFrameworks()
-	if len(first) != 1 || first[0] != FrameworkVersion {
-		t.Fatalf("supported frameworks = %v, want [%s]", first, FrameworkVersion)
+	if !reflect.DeepEqual(first, served) {
+		t.Fatalf("supported frameworks = %v, want %v", first, served)
 	}
 	first[0] = "9.9"
-	if second := SupportedFrameworks(); len(second) != 1 || second[0] != FrameworkVersion {
+	if second := SupportedFrameworks(); !reflect.DeepEqual(second, served) {
 		t.Fatalf("a caller changed the shared set: %v", second)
 	}
 }

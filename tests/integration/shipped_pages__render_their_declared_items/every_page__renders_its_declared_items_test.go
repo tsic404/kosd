@@ -126,6 +126,12 @@ func TestEveryPage__renders_its_declared_items(t *testing.T) {
 	shell := cluster.StartShell(t, func(config *panel.Config) {
 		config.Artifacts = artifacts
 		config.Resolver = fixedResolver{}
+		// The storage page's row-wise entries come from the double beside its
+		// declaration, so the case reads the row contract and not the module's
+		// pre-1.2 reader (KOSD-C-53).
+		config.Products = []panel.Product{
+			{Identifier: kosstorage.Identifier, Readings: &kosstorage.Readings{Dynamic: config.Dynamic, Now: config.Now}},
+		}
 	})
 
 	cluster.InstallPackageWith(t, "taskmanager", harness.TaskmanagerDeclaration(t), artifacts, shell.Retention())
@@ -285,8 +291,25 @@ func assertStorage(t *testing.T, shell *harness.Shell, token string) {
 		kosstorage.ItemMigration:          extension.PageSourceObject,
 		kosstorage.ItemDeletion:           extension.PageSourceObject,
 	})
-	assertEntry(t, page, kosstorage.ItemMigration, kosstorage.ActionMigration)
-	assertEntry(t, page, kosstorage.ItemDeletion, kosstorage.ActionDeleteVolume)
+	assertRowWiseItem(t, page, kosstorage.ItemMigration, kosstorage.ActionMigration, 0)
+	assertRowWiseItem(t, page, kosstorage.ItemDeletion, kosstorage.ActionDeleteVolume, 1)
+	deletion := itemsByID(t, page)[kosstorage.ItemDeletion]
+	row := deletion["rows"].([]any)[0].(map[string]any)
+	target, ok := row["value"].(map[string]any)
+	if !ok || harness.String(target, "namespace") != harness.Namespace || harness.String(target, "name") != volumeName {
+		t.Fatalf("deletion row = %v, want the stored volume identity", row["value"])
+	}
+	if writable, _ := row["writable"].(bool); !writable || row["reason"] != nil {
+		t.Fatalf("deletion row = %v, want a writable row without a reason", row)
+	}
+	// The row's entry is the declared generic route; the row identity completes
+	// it into the write of the stored volume (KOSD-C-53).
+	entry, ok := row["entry"].(map[string]any)
+	if !ok || harness.String(entry, "method") == "" ||
+		!strings.Contains(harness.String(entry, "path"), "{name}") ||
+		!strings.Contains(harness.String(entry, "path"), "{namespace}") {
+		t.Fatalf("deletion row entry = %v, want the row-scoped write route", row["entry"])
+	}
 	if count(t, valueOf(t, page, kosstorage.ItemVolumes), "volumes") != 1 {
 		t.Fatalf("volumes = %v, want the one stored volume", valueOf(t, page, kosstorage.ItemVolumes))
 	}
@@ -629,6 +652,42 @@ func assertReadOnly(t *testing.T, page map[string]any) {
 		if item["entry"] != nil {
 			t.Errorf("read-only item %q carries a modification entry", id)
 		}
+	}
+}
+
+// assertRowWiseItem checks an API 1.2 item judged per row: the page action keeps
+// its generic route, the item carries no entry of its own, and a zero-length
+// collection still says the item is row-wise (KOSD-C-53).
+func assertRowWiseItem(t *testing.T, page map[string]any, id, action string, rows int) {
+	t.Helper()
+	item, known := itemsByID(t, page)[id]
+	if !known {
+		t.Fatalf("page %q has no item %q", harness.String(page, "id"), id)
+	}
+	if item["rowWise"] != true {
+		t.Errorf("item %q rowWise = %v, want true", id, item["rowWise"])
+	}
+	if _, found := item["action"]; found {
+		t.Errorf("item %q action = %v, want it omitted on a row-wise item", id, item["action"])
+	}
+	if _, found := item["entry"]; found {
+		t.Errorf("item %q entry = %v, want it omitted on a row-wise item", id, item["entry"])
+	}
+	rendered, _ := item["rows"].([]any)
+	if len(rendered) != rows {
+		t.Fatalf("item %q rows = %v, want %d", id, item["rows"], rows)
+	}
+	if rows == 0 && harness.String(item, "reason") != "该会话没有可写的行" {
+		t.Errorf("item %q reason = %q, want the no-writable-row reason", id, harness.String(item, "reason"))
+	}
+	route := false
+	for _, candidate := range actionsOf(t, page) {
+		if harness.String(candidate, "id") == action {
+			route = harness.String(candidate, "entry", "method") != "" && harness.String(candidate, "entry", "path") != ""
+		}
+	}
+	if !route {
+		t.Errorf("page carries no generic route for %q", action)
 	}
 }
 

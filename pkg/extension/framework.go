@@ -7,14 +7,74 @@ import (
 	"strings"
 )
 
-// FrameworkVersion is the framework API version this kernel serves (C-16). A
-// declaration whose target range admits none of it is incompatible.
+// FrameworkVersion is the framework API version the extension declaration was
+// first served under (C-16). A declaration whose target range admits none of the
+// served versions is incompatible.
 const FrameworkVersion = "1.1"
+
+// FrameworkVersionPageActions is the framework API version that first carries
+// the exact action role set, which is the floor a package declaring
+// requiredRoles must target (KOSD-C-16).
+const FrameworkVersionPageActions = "1.2"
 
 // SupportedFrameworks returns the served framework API version set. It returns
 // a fresh slice, so a caller that sorts or edits it cannot race another reader.
 func SupportedFrameworks() []string {
-	return []string{FrameworkVersion}
+	return []string{FrameworkVersion, FrameworkVersionPageActions}
+}
+
+// pageActionProjection reports whether a declared range leaves the 1.1 framework
+// out, which is what "migrated to the API 1.2 projection" means for a package
+// that carries no role set (KOSD-C-18). An empty or unreadable range admits the
+// earlier projection.
+func pageActionProjection(target string) bool {
+	constraint, err := ParseConstraint(strings.TrimSpace(target))
+	if err != nil {
+		return false
+	}
+	return !constraint.Allows(FrameworkVersion)
+}
+
+// compatiblePageActions reports why a declared range cannot carry the exact
+// role set (KOSD-C-16): such a package must name a present, readable and
+// satisfiable range whose major.minor floor is 1.2, because that is the first
+// framework API version serving the field. Every refusal names the submitted
+// range and the 1.2 floor.
+func compatiblePageActions(target string) (bool, string) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return false, "声明没有给出框架版本范围，requiredRoles 要求最低 " + FrameworkVersionPageActions
+	}
+	constraint, err := ParseConstraint(trimmed)
+	if err != nil {
+		return false, "目标框架版本 " + trimmed + " 无法解析：" + err.Error() +
+			"；requiredRoles 要求最低 " + FrameworkVersionPageActions
+	}
+	bounds := constraint.bounds()
+	if !bounds.satisfiable() {
+		return false, "目标框架版本 " + trimmed + " 不包含任何版本；requiredRoles 要求最低 " +
+			FrameworkVersionPageActions
+	}
+	// The range must admit a version on the major.minor axis at or above the
+	// floor. A range can start above 1.1 and still stop inside the 1.1 line, as
+	// >1.1 <1.2 does: it is not empty, but the axis has no version left in it,
+	// so the field's first served version is never admitted (KOSD-C-16).
+	floor, bounded := bounds.pageActionFloor()
+	if !bounded || compareVersions(floor, version{1, 2}) < 0 {
+		return false, "目标框架版本 " + trimmed + " 允许低于 " + FrameworkVersionPageActions +
+			" 的版本，requiredRoles 要求最低 " + FrameworkVersionPageActions
+	}
+	// A range can start above 1.1 and still stop inside the 1.1 line, as
+	// >1.1 <1.2 does: it is not empty, yet the major.minor axis has no version
+	// left in it, so the field's first served version is never admitted. The
+	// diagnosis has to name the floor instead of leaving it to the plain
+	// served-versions intersection (KOSD-C-16).
+	if !constraint.Allows(floor.text()) {
+		return false, "目标框架版本 " + trimmed + " 在框架 API 主次版本轴上没有 " +
+			FrameworkVersionPageActions + " 及以上的可选版本，requiredRoles 要求最低 " +
+			FrameworkVersionPageActions
+	}
+	return true, ""
 }
 
 // IsFrameworkVersion reports whether text names one framework API version as
