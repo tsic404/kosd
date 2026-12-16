@@ -303,6 +303,12 @@ type Page struct {
 	ReadOnlyReason string     `json:"readOnlyReason,omitempty"`
 	Items          []PageItem `json:"items,omitempty"`
 	Actions        []Action   `json:"actions,omitempty"`
+	// Projection12 reports that this page uses the framework API 1.2 action
+	// projection (KOSD-C-53): it declares an action role set, or its package
+	// stops at 1.2 and later. The loader derives it from the declaration and the
+	// artifact never carries it, so a page built for 1.1 keeps the earlier
+	// projection.
+	Projection12 bool `json:"-"`
 }
 
 // Source types a page item declares (C-53): the shell renders every item by the
@@ -357,14 +363,34 @@ type PageItem struct {
 
 // Action is one executable action of a page (C-22). It names the control-plane
 // API write the shell offers; the browser submits it with its own session, so
-// the shell never proxies a native resource write. RequiredRole narrows the
-// action to one role, for an entry C-59 gives a single role to; empty admits
-// every role the page admits.
+// the shell never proxies a native resource write.
+//
+// The role admission is either the legacy single role or the exact set C-18
+// adds, and the declaration keeps the two apart: an absent requiredRoles key
+// leaves requiredRole in force, while a declared empty set admits nobody. The
+// decoder records which keys the artifact carried so packing, loading and
+// admission never read an empty set as a missing key (KOSD-C-18, ADR-057).
 type Action struct {
-	ID           string `json:"id"`
-	Method       string `json:"method"`
-	Path         string `json:"path"`
+	ID     string `json:"id"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	// RequiredRole narrows the action to exactly one role, for an entry C-59
+	// gives a single role to; empty admits every role the page admits.
 	RequiredRole string `json:"requiredRole,omitempty"`
+	// RequiredRoles is the exact role set the action admits. A nil slice with
+	// HasRequiredRoles false means the key is absent; an empty, not nil slice
+	// admits no role at all (KOSD-C-18).
+	RequiredRoles []string `json:"-"`
+	// HasRequiredRoles reports that the artifact carried the requiredRoles key,
+	// whatever its value, so an explicit null stays invalid instead of reading
+	// as an absent key.
+	HasRequiredRoles bool `json:"-"`
+	// HasRequiredRole reports that the artifact carried the requiredRole key.
+	// Declaring both keys is invalid even when the legacy one is empty.
+	HasRequiredRole bool `json:"-"`
+	// roleSetProblem explains a carried requiredRoles value that is not a role
+	// array; loadPages rejects the page that holds it (KOSD-C-28).
+	roleSetProblem string
 }
 
 // roleRank orders the three session roles; an unknown or empty role is
@@ -393,9 +419,222 @@ func (p Page) Allows(role write.Role) bool {
 	return session >= minimum
 }
 
-// Allows reports whether a session role may submit this action (C-59). An empty
-// required role admits every role the page itself admits.
+// ActionRoles declares the exact role set an action admits, as requiredRoles
+// does in an artifact (KOSD-C-18). Passing no role declares the empty set,
+// which admits nobody; an action that leaves the key out keeps RequiredRoles
+// nil.
+func ActionRoles(roles ...write.Role) []string {
+	declared := make([]string, 0, len(roles))
+	for _, role := range roles {
+		declared = append(declared, string(role))
+	}
+	return declared
+}
+
+// declaresRoles reports that the action carries the requiredRoles key. An
+// explicit empty set counts, because C-18 keeps it apart from an absent key.
+func (a Action) declaresRoles() bool {
+	return a.HasRequiredRoles || a.RequiredRoles != nil
+}
+
+// MarshalJSON writes the action with the role keys the declaration carried, so
+// a declared empty set stays an empty array instead of becoming a missing key
+// (KOSD-C-18).
+func (a Action) MarshalJSON() ([]byte, error) {
+	type actionJSON struct {
+		ID            string    `json:"id"`
+		Method        string    `json:"method"`
+		Path          string    `json:"path"`
+		RequiredRole  *string   `json:"requiredRole,omitempty"`
+		RequiredRoles *[]string `json:"requiredRoles,omitempty"`
+	}
+	encoded := actionJSON{ID: a.ID, Method: a.Method, Path: a.Path}
+	if a.HasRequiredRole || a.RequiredRole != "" {
+		role := a.RequiredRole
+		encoded.RequiredRole = &role
+	}
+	if a.declaresRoles() {
+		roles := a.RequiredRoles
+		encoded.RequiredRoles = &roles
+	}
+	return json.Marshal(encoded)
+}
+
+// UnmarshalJSON reads the action in two halves. Values keep the semantics the
+// earlier struct decoder gave them, so a later null leaves the string an
+// earlier member assigned and a type error from an earlier member is not hidden
+// by a later one. Key presence is judged on the raw members instead, because an
+// explicit null is not an absent key: it still collides with the requiredRoles
+// key (KOSD-C-18).
+//
+// A role value that is not a string, or a role array that is not one, is kept as
+// a problem for loadPages instead of failing the whole package, so only the page
+// that holds the action is rejected (KOSD-C-28).
+func (a *Action) UnmarshalJSON(content []byte) error {
+	fields, err := actionMembers(content)
+	if err != nil {
+		return err
+	}
+	var values actionValues
+	valueErr := json.Unmarshal(content, &values)
+	*a = Action{ID: values.ID, Method: values.Method, Path: values.Path, RequiredRole: values.RequiredRole}
+	if _, present := fields["requiredRole"]; present {
+		a.HasRequiredRole = true
+	}
+	if value, present := fields["requiredRoles"]; present {
+		a.HasRequiredRoles = true
+		a.RequiredRoles, a.roleSetProblem = readRequiredRoles(value)
+	}
+	if valueErr != nil {
+		// A legacy role value that is not a string is reported beside a valid
+		// role set as the two-key conflict, so only the page that holds it is
+		// isolated instead of the package failing.
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(valueErr, &typeErr) || !strings.EqualFold(typeErr.Field, "requiredRole") ||
+			!a.HasRequiredRoles {
+			return valueErr
+		}
+	}
+	return nil
+}
+
+// actionValues is the value half of an action. The declaration decoder used to
+// be a struct, and an earlier artifact's values depend on how a struct decoder
+// reads them: case-insensitive names assigned member by member in document
+// order (KOSD-C-18).
+type actionValues struct {
+	ID           string `json:"id"`
+	Method       string `json:"method"`
+	Path         string `json:"path"`
+	RequiredRole string `json:"requiredRole"`
+}
+
+// actionMembers reads the declared member names in document order and keeps the
+// last value written for each field, so key presence is judged on the artifact
+// rather than on the decoded value.
+func actionMembers(content []byte) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	opening, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := opening.(json.Delim); !ok || delim != '{' {
+		return nil, fmt.Errorf("json: cannot unmarshal %v into Go value of type extension.Action", opening)
+	}
+	fields := map[string]json.RawMessage{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := token.(string)
+		if !ok {
+			return nil, fmt.Errorf("json: action field name is %v, not a string", token)
+		}
+		name, known := actionField(key)
+		if !known {
+			// Keep the decoder's wording so a mistyped action field reads the
+			// same as before this type decoded itself.
+			return nil, fmt.Errorf("json: unknown field %q", key)
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[name] = value
+	}
+	return fields, nil
+}
+
+// actionField maps one declared action key to its field name. The earlier
+// decoder compared field names case-insensitively, so an old artifact that
+// spells RequiredRole or Method differently still loads.
+func actionField(key string) (string, bool) {
+	names := []string{"id", "method", "path", "requiredRole", "requiredRoles"}
+	for _, name := range names {
+		if strings.EqualFold(key, name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// readRequiredRoles reads the declared role set and reports a value that is not
+// one. The elements are checked against the three session roles and for repeats
+// when the page is judged, so a programmatically built declaration gets the same
+// answer as a parsed one (KOSD-C-18).
+func readRequiredRoles(content []byte) ([]string, string) {
+	if bytes.Equal(bytes.TrimSpace(content), []byte("null")) {
+		return nil, "requiredRoles is null, not a role array"
+	}
+	var roles []string
+	if err := json.Unmarshal(content, &roles); err != nil {
+		return nil, "requiredRoles is not a role array"
+	}
+	return roles, ""
+}
+
+// isRoleSetMember reports whether role is one of the three names an exact role
+// set accepts. The names are case-sensitive and no other value is a role.
+func isRoleSetMember(role string) bool {
+	switch write.Role(role) {
+	case write.RoleOwner, write.RoleMember, write.RoleGuest:
+		return true
+	default:
+		return false
+	}
+}
+
+// roleSetProblems reports how a declared role set breaks KOSD-C-18: an element
+// outside the three roles or a repeated element.
+func roleSetProblems(roles []string) []string {
+	var problems []string
+	seen := map[string]bool{}
+	for index, role := range roles {
+		if !isRoleSetMember(role) {
+			problems = append(problems, fmt.Sprintf("requiredRoles[%d] %q is not a session role", index, role))
+			continue
+		}
+		if seen[role] {
+			problems = append(problems, "requiredRoles declares "+role+" twice")
+		}
+		seen[role] = true
+	}
+	return problems
+}
+
+// checkActionRoles reports how one action's role declaration breaks KOSD-C-18.
+// Both keys together, a value that is not a role array, an element outside the
+// three roles and a repeat all make the action invalid, so the page is rejected
+// rather than an action silently widening.
+func checkActionRoles(action Action) []string {
+	var problems []string
+	if action.roleSetProblem != "" {
+		problems = append(problems, action.roleSetProblem)
+	}
+	// A declaration built in Go names the legacy key by carrying a value, so the
+	// two-key rule reads the value as well as the artifact's key record.
+	if action.declaresRoles() && (action.HasRequiredRole || action.RequiredRole != "") {
+		problems = append(problems, "requiredRole and requiredRoles are declared together")
+	}
+	if action.declaresRoles() && action.roleSetProblem == "" {
+		problems = append(problems, roleSetProblems(action.RequiredRoles)...)
+	}
+	if !action.declaresRoles() && !isDeclaredRole(action.RequiredRole) {
+		problems = append(problems, "requiredRole "+action.RequiredRole+" is not a session role")
+	}
+	return problems
+}
+
+// Allows reports whether a session role may submit this action (C-59,
+// KOSD-C-18). A declared exact set admits only the roles it lists and the empty
+// set admits none, so no role gets an entry the declaration did not give it. An
+// absent set leaves the legacy single role in force, whose empty value admits
+// every role the page admits.
 func (a Action) Allows(role write.Role) bool {
+	if a.declaresRoles() {
+		return slices.Contains(a.RequiredRoles, string(role))
+	}
 	if a.RequiredRole == "" {
 		return true
 	}
@@ -614,6 +853,11 @@ type Loaded struct {
 	Configuration    Configuration
 	Retention        []Retention
 	Problems         []ClassProblem
+	// UsesRequiredRoles reports that an action of the declaration carries the
+	// requiredRoles key, whatever the page turned out to be worth. The framework
+	// version gate reads it even when the page itself is rejected, because the
+	// version floor belongs to the artifact (KOSD-C-16).
+	UsesRequiredRoles bool
 }
 
 // Marshal encodes a declaration as the artifact a package carries.
@@ -708,18 +952,48 @@ func (d Declaration) Load() (Loaded, error) {
 		return Loaded{}, err
 	}
 	contributions, problems := d.Contributions.load(d.Identifier, apiGroup)
+	// A page that uses the exact role set or a package that stops at 1.2 and
+	// later reads the API 1.2 action projection; a package that still runs on
+	// 1.1 keeps the earlier one (KOSD-C-18, KOSD-C-53).
+	projection12 := pageActionProjection(d.FrameworkVersion)
+	for index := range contributions.Pages {
+		contributions.Pages[index].Projection12 = projection12 || declaresRoleSet(contributions.Pages[index])
+	}
 	return Loaded{
-		Identifier:       d.Identifier,
-		Version:          d.Version,
-		FrameworkVersion: strings.TrimSpace(d.FrameworkVersion),
-		APIGroup:         apiGroup,
-		Contributions:    contributions,
-		Dependencies:     dependencies,
-		Permissions:      append([]Permission(nil), d.Permissions...),
-		Configuration:    d.Configuration,
-		Retention:        append([]Retention(nil), d.Retention...),
-		Problems:         problems,
+		Identifier:        d.Identifier,
+		Version:           d.Version,
+		FrameworkVersion:  strings.TrimSpace(d.FrameworkVersion),
+		APIGroup:          apiGroup,
+		Contributions:     contributions,
+		Dependencies:      dependencies,
+		Permissions:       append([]Permission(nil), d.Permissions...),
+		Configuration:     d.Configuration,
+		Retention:         append([]Retention(nil), d.Retention...),
+		Problems:          problems,
+		UsesRequiredRoles: usesRequiredRoles(d.Contributions.Pages),
 	}, nil
+}
+
+// declaresRoleSet reports that one page carries the exact role set, so its
+// projection follows the API 1.2 rules whatever the package targets.
+func declaresRoleSet(page Page) bool {
+	for _, action := range page.Actions {
+		if action.declaresRoles() {
+			return true
+		}
+	}
+	return false
+}
+
+// usesRequiredRoles reports that any action of the declaration carries the
+// requiredRoles key, including one a page was rejected for (KOSD-C-16).
+func usesRequiredRoles(pages []Page) bool {
+	for _, page := range pages {
+		if declaresRoleSet(page) {
+			return true
+		}
+	}
+	return false
 }
 
 // load validates every contribution class independently (C-28).
@@ -1130,9 +1404,7 @@ func loadPages(entries []Page) ([]Page, []string) {
 			if !isControlPlanePath(action.Path) {
 				actionProblems = append(actionProblems, "path "+action.Path+" is not a control-plane API path")
 			}
-			if !isDeclaredRole(action.RequiredRole) {
-				actionProblems = append(actionProblems, "requiredRole "+action.RequiredRole+" is not a session role")
-			}
+			actionProblems = append(actionProblems, checkActionRoles(action)...)
 			entryProblems = append(entryProblems, where(fmt.Sprintf("actions[%d]", actionIndex), actionProblems)...)
 		}
 		itemIDs := map[string]bool{}

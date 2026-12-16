@@ -43,8 +43,10 @@ type Reading struct {
 	// ObservedAt is when the source observed the value; it must be set.
 	ObservedAt time.Time
 	// Rows are the item's per-row values when the source judges its
-	// modification entry row by row (C-53); nil keeps one entry for the whole
-	// item and leaves the value in Value.
+	// modification entry row by row (C-53). A nil slice keeps one entry for the
+	// whole item and leaves the value in Value; a non-nil collection is row-wise
+	// even when it is empty, so a source with no visible target still preserves
+	// the row semantics the page declared.
 	Rows []Row
 }
 
@@ -288,11 +290,27 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		Banner:         s.banner(),
 	}
 	entries := map[string]Entry{}
+	declaredActions := map[string]bool{}
+	for _, action := range page.Actions {
+		declaredActions[action.ID] = true
+	}
+	admitted := make([]string, 0, len(page.Actions))
 	if !page.ReadOnly && !appToken {
 		rendered.Actions = actionsOf(page.Actions, session.Role)
 		for _, action := range rendered.Actions {
 			entries[action.ID] = action.Entry
+			admitted = append(admitted, action.ID)
 		}
+	}
+	// The domain projection filters the target write links it puts into a row
+	// value by the actions this read offers the session (KOSD-C-53).
+	ctx = withAdmittedActions(ctx, admitted)
+	// A read-only page keeps its own reason on every projected row, but only
+	// where the API 1.2 projection applies: a 1.1 page keeps the row's own
+	// reason, which is what C-53's earlier contract served (KOSD-C-18).
+	pageRowReason := ""
+	if page.Projection12 {
+		pageRowReason = page.ReadOnlyReason
 	}
 	now := s.now()
 	sources := map[string]bool{}
@@ -311,6 +329,14 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 			}
 		}
 		entry, hasEntry := entries[item.Action]
+		// KOSD-C-53: an action the role may not submit drops the item's
+		// reference and entry with the action. A non-row-wise item states the
+		// missing entry; a row-wise item states it on every row and keeps the
+		// no-writable-row reason at the item level.
+		roleRefused := page.Projection12 && !appToken && item.Action != "" && declaredActions[item.Action] && !hasEntry
+		if roleRefused {
+			renderedItem.Action = ""
+		}
 		if appToken {
 			hasEntry = false
 		}
@@ -319,7 +345,10 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 			if hasEntry {
 				renderedItem.Entry = &entry
 			}
-			if appToken && renderedItem.Action != "" && strings.TrimSpace(renderedItem.Reason) == "" {
+			switch {
+			case roleRefused:
+				renderedItem.Reason = missingRowEntryReason
+			case appToken && renderedItem.Action != "" && strings.TrimSpace(renderedItem.Reason) == "":
 				renderedItem.Reason = appTokenReadOnlyReason
 			}
 			rendered.Items = append(rendered.Items, renderedItem)
@@ -343,25 +372,32 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		renderedItem.Value = value
 		renderedItem.ObservedAt = &observedAt
 		renderedItem.Stale = now.Sub(reading.ObservedAt) > controlplane.StaleThreshold
-		if len(reading.Rows) == 0 {
+		// The item's modification entry is judged row by row: an entry appears
+		// only on the rows this session may write, and an item with no writable
+		// row is presented read-only with a reason, without making the rest of
+		// the page read-only (C-53). A zero-length row collection keeps the row
+		// semantics, so a source with no visible target still says the item is
+		// judged per row; the earlier projection read a missing entry into the
+		// item instead. An application token receives every row read-only with
+		// the fixed reason (KOSD-C-85).
+		rowWise := reading.Rows != nil && (len(reading.Rows) > 0 || page.Projection12)
+		if !rowWise {
 			if hasEntry {
 				renderedItem.Entry = &entry
 			}
-			if appToken && renderedItem.Action != "" && strings.TrimSpace(renderedItem.Reason) == "" {
+			switch {
+			case roleRefused:
+				renderedItem.Reason = missingRowEntryReason
+			case appToken && renderedItem.Action != "" && strings.TrimSpace(renderedItem.Reason) == "":
 				renderedItem.Reason = appTokenReadOnlyReason
 			}
 			rendered.Items = append(rendered.Items, renderedItem)
 			continue
 		}
-		// The item's modification entry is judged row by row: an entry appears
-		// only on the rows this session may write, and an item with no writable
-		// row is presented read-only with a reason, without making the rest of
-		// the page read-only (C-53). An application token receives every row
-		// read-only with the fixed reason (KOSD-C-85).
 		renderedItem.RowWise = true
 		renderedItem.Action = ""
 		renderedItem.Entry = nil
-		renderedItem.Rows = rowsOf(reading.Rows, entry, hasEntry, item.Reason, appToken)
+		renderedItem.Rows = rowsOf(reading.Rows, entry, hasEntry, roleRefused, pageRowReason, item.Reason, appToken)
 		if appToken {
 			if strings.TrimSpace(renderedItem.Reason) == "" {
 				renderedItem.Reason = appTokenReadOnlyReason
@@ -530,9 +566,10 @@ const missingRowEntryReason = "该动作对当前角色没有修改入口"
 
 // rowsOf renders the rows of a row-judged item: the modification entry appears
 // only on a row the session may write, and every other row carries a reason
-// (C-53). An application token receives every row read-only with the window
-// read reason (KOSD-C-85).
-func rowsOf(rows []Row, entry Entry, hasEntry bool, itemReason string, appToken bool) []ItemRow {
+// (C-53). A role the action does not admit overrides the target's own write
+// state, a read-only page keeps its reason on every row, and an application
+// token receives every row read-only with the window reason (KOSD-C-85).
+func rowsOf(rows []Row, entry Entry, hasEntry, roleRefused bool, pageReason, itemReason string, appToken bool) []ItemRow {
 	rendered := make([]ItemRow, 0, len(rows))
 	for _, row := range rows {
 		if appToken {
@@ -544,21 +581,27 @@ func rowsOf(rows []Row, entry Entry, hasEntry bool, itemReason string, appToken 
 			continue
 		}
 		item := ItemRow{Value: row.Value, Writable: row.Writable}
-		if !row.Writable {
+		switch {
+		case roleRefused:
+			// The role is not admitted to the action, which wins over the
+			// target's write judgement (KOSD-C-53, KOSD-C-59).
+			item.Writable = false
+			item.Reason = missingRowEntryReason
+		case pageReason != "":
+			item.Writable = false
+			item.Reason = pageReason
+		case !row.Writable:
+			item.Writable = false
 			item.Reason = firstText(row.Reason, itemReason, readOnlyRowsReason)
-			rendered = append(rendered, item)
-			continue
-		}
-		if !hasEntry {
+		case !hasEntry:
 			// The page offers no entry for this action to this role, so a row
 			// it would not be able to write is read-only too.
 			item.Writable = false
 			item.Reason = firstText(row.Reason, missingRowEntryReason)
-			rendered = append(rendered, item)
-			continue
+		default:
+			copied := entry
+			item.Entry = &copied
 		}
-		copied := entry
-		item.Entry = &copied
 		rendered = append(rendered, item)
 	}
 	return rendered

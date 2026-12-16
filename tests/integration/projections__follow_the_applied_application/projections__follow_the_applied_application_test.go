@@ -8,6 +8,7 @@ package projections
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,10 +153,24 @@ func TestProjections__follow_the_applied_application(t *testing.T) {
 		kosstorage.ItemMigration:          extension.PageSourceObject,
 		kosstorage.ItemDeletion:           extension.PageSourceObject,
 	})
-	assertEntries(t, storage, map[string]string{
-		kosstorage.ItemMigration: kosstorage.ActionMigration,
-		kosstorage.ItemDeletion:  kosstorage.ActionDeleteVolume,
-	})
+	assertRowWiseItem(t, storage, kosstorage.ItemDeletion, kosstorage.ActionDeleteVolume, 1)
+	assertRowWiseItem(t, storage, kosstorage.ItemMigration, kosstorage.ActionMigration, 0)
+	deletion := itemsByID(t, storage)[kosstorage.ItemDeletion]
+	row := deletion["rows"].([]any)[0].(map[string]any)
+	target, ok := row["value"].(map[string]any)
+	if !ok || harness.String(target, "namespace") != harness.Namespace || harness.String(target, "name") != volumeName {
+		t.Fatalf("deletion row = %v, want the stored volume identity", row["value"])
+	}
+	if writable, _ := row["writable"].(bool); !writable {
+		t.Fatalf("deletion row = %v, want it writable for the Owner", row)
+	}
+	// The row's entry is the declared generic route; the row identity completes
+	// it into the write of the stored volume (KOSD-C-53).
+	if entry, ok := row["entry"].(map[string]any); !ok || harness.String(entry, "method") == "" ||
+		!strings.Contains(harness.String(entry, "path"), "{name}") ||
+		!strings.Contains(harness.String(entry, "path"), "{namespace}") {
+		t.Fatalf("deletion row entry = %v, want the row-scoped write route", row["entry"])
+	}
 	volumes := itemValue(t, storage, kosstorage.ItemVolumes)
 	if !containsName(t, volumes, "volumes", volumeName) {
 		t.Fatalf("volumes = %v, want %s", volumes, volumeName)
@@ -209,6 +224,33 @@ func assertItems(t *testing.T, page map[string]any, want map[string]string) {
 		if item["stale"] == true {
 			t.Errorf("item %q is marked stale on a live read", id)
 		}
+	}
+}
+
+// assertRowWiseItem checks an API 1.2 item judged per row: the page action keeps
+// its generic route, the item carries no entry of its own, and a zero-length
+// collection still says the item is row-wise (KOSD-C-53).
+func assertRowWiseItem(t *testing.T, page map[string]any, id, action string, rows int) {
+	t.Helper()
+	item, known := itemsByID(t, page)[id]
+	if !known {
+		t.Fatalf("page %q has no item %q", harness.String(page, "id"), id)
+	}
+	if item["rowWise"] != true {
+		t.Errorf("item %q rowWise = %v, want true", id, item["rowWise"])
+	}
+	if _, found := item["action"]; found {
+		t.Errorf("item %q action = %v, want it omitted on a row-wise item", id, item["action"])
+	}
+	if _, found := item["entry"]; found {
+		t.Errorf("item %q entry = %v, want it omitted on a row-wise item", id, item["entry"])
+	}
+	rendered, _ := item["rows"].([]any)
+	if len(rendered) != rows {
+		t.Fatalf("item %q rows = %v, want %d", id, item["rows"], rows)
+	}
+	if rows == 0 && harness.String(item, "reason") != "该会话没有可写的行" {
+		t.Errorf("item %q reason = %q, want the no-writable-row reason", id, harness.String(item, "reason"))
 	}
 }
 

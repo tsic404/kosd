@@ -13,6 +13,7 @@ import (
 	"net/http"
 
 	"github.com/tsic404/kosd/pkg/extension"
+	"github.com/tsic404/kosd/pkg/write"
 )
 
 // Identifier is the product's extension identity across versions (C-17).
@@ -57,8 +58,9 @@ const (
 // page and its migration entry.
 func Declaration() extension.Declaration {
 	return extension.Declaration{
-		Identifier: Identifier,
-		Version:    "1.0.0",
+		Identifier:       Identifier,
+		Version:          "1.0.0",
+		FrameworkVersion: ">=1.2 <2.0",
 		Contributions: extension.Contributions{
 			Pages: []extension.Page{storagePage()},
 		},
@@ -81,8 +83,10 @@ func storagePage() extension.Page {
 			{ID: ItemDeletion, Label: "删除卷", Source: extension.PageSourceObject, Reference: reference(ItemDeletion), Action: ActionDeleteVolume},
 		},
 		Actions: []extension.Action{
-			{ID: ActionMigration, Method: http.MethodPost, Path: pathMigrations + "?namespace={namespace}&volume={name}"},
-			{ID: ActionDeleteVolume, Method: http.MethodDelete, Path: pathVolumes + "/{name}?namespace={namespace}"},
+			{ID: ActionMigration, Method: http.MethodPost, Path: pathMigrations + "?namespace={namespace}&volume={name}",
+				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
+			{ID: ActionDeleteVolume, Method: http.MethodDelete, Path: pathVolumes + "/{name}?namespace={namespace}",
+				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
 		},
 	}
 }
