@@ -144,11 +144,59 @@ func (s *Service) UninstallPreview(ctx context.Context, namespace, name string) 
 	if err != nil {
 		return UninstallPreview{}, clusterFailure(err, ref)
 	}
+	blocked := make([]v1beta1.ObjectRef, 0)
+	if application.Status.Uninstall != nil {
+		blocked = append(blocked, application.Status.Uninstall.Blocked...)
+	}
+	projection := controlplane.ProjectUninstallBlockers(ctx, s.authorizer, blocked, s.blockerLookup(ctx))
+	filtered := *application
+	if application.Status.Uninstall != nil {
+		status := *application.Status.Uninstall
+		status.Blocked = append([]v1beta1.ObjectRef(nil), projection.Visible...)
+		filtered.Status.Uninstall = &status
+	}
+	plan := app.PlanUninstall(&filtered, endpoints)
+	if len(blocked) > 0 && projection.Message != "" {
+		replaced := false
+		for index := range plan.Warnings {
+			if plan.Warnings[index].Code == app.UninstallWarningBlocked {
+				plan.Warnings[index].Message = projection.Message
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			plan.Warnings = append([]app.PlanWarning{{
+				Code:    app.UninstallWarningBlocked,
+				Message: projection.Message,
+			}}, plan.Warnings...)
+		}
+	}
 	return UninstallPreview{
 		Application: ref,
 		ObservedAt:  observed.ObservedAt.UTC(),
-		Plan:        app.PlanUninstall(application, endpoints),
+		Plan:        plan,
 	}, nil
+}
+
+// blockerLookup reads a desktop entry for the session projection's per-object
+// rule. Other extension classes are judged from the class declaration and need
+// no object read (KOSD-C-33, DASH-C-84).
+func (s *Service) blockerLookup(ctx context.Context) controlplane.BlockerLookup {
+	return func(ref controlplane.ObjectRef) (map[string]any, bool) {
+		if ref.Group != controlplane.DesktopEntryGroup || ref.Kind != controlplane.DesktopEntryKind {
+			return nil, false
+		}
+		version := "v1alpha1"
+		observed, err := s.source.Get(ctx, controlplane.ObjectType{
+			Group: ref.Group, Version: version, Kind: ref.Kind,
+			Resource: "desktopentries", Namespaced: true,
+		}, ref.Namespace, ref.Name)
+		if err != nil {
+			return nil, false
+		}
+		return observed.Object, true
+	}
 }
 
 // Changes is the instance change history (C-123). While the instance exists it

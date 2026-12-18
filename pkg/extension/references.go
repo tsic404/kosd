@@ -67,9 +67,18 @@ func referencesTarget(object *unstructured.Unstructured, declarations []Referenc
 		if candidate.Group != target.Group || candidate.Kind != target.Kind || candidate.Name != target.Name {
 			continue
 		}
-		if candidate.Namespace == target.Namespace {
-			return true
+		if candidate.Namespace != target.Namespace {
+			continue
 		}
+		if candidate.MatchTargetUID && candidate.Basis.UID != "" {
+			// A complete reference matches only the UID it recorded. A stored
+			// reference without a UID stays on the name key and still blocks a
+			// same-name instance (KOSD-C-98).
+			if target.UID == "" || candidate.Basis.UID != target.UID {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -79,7 +88,10 @@ func referencesTarget(object *unstructured.Unstructured, declarations []Referenc
 func references(object *unstructured.Unstructured, declarations []Reference) []reference.Target {
 	declared := make([]reference.Reference, 0, len(declarations))
 	for _, declaration := range declarations {
-		declared = append(declared, reference.Reference{Path: declaration.Path, Group: declaration.Group, Kind: declaration.Kind})
+		declared = append(declared, reference.Reference{
+			Path: declaration.Path, Group: declaration.Group, Kind: declaration.Kind,
+			MatchTargetUID: declaration.MatchTargetUID,
+		})
 	}
 	return reference.At(object, declared)
 }

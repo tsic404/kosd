@@ -175,6 +175,31 @@ func TestWriteGrants__WithdrawWhenTheComponentIsDisabledOrRemoved(t *testing.T) 
 	}
 }
 
+func TestWriteGrants__WithdrawsAnIncompatibleComponentsGrant(t *testing.T) {
+	component := grantComponent("kos-dashboard", []ObjectClass{namespacedEntry()},
+		map[string]RoleSet{"DesktopEntry": {write.RoleOwner}})
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), grantListKinds)
+	options := WriteGrantOptions{Namespaces: []string{"kos-system"}, ExecutorNamespace: "kos-system"}
+	if err := ReconcileWriteGrants(context.Background(), client, []InstalledComponent{component}, options); err != nil {
+		t.Fatalf("reconcile the active component: %v", err)
+	}
+
+	incompatible := component
+	incompatible.Phase = PhaseIncompatible
+	if err := ReconcileWriteGrants(context.Background(), client, []InstalledComponent{incompatible}, options); err != nil {
+		t.Fatalf("reconcile the incompatible component: %v", err)
+	}
+	name := WriteGrantPrefix + "kos-dashboard"
+	if _, err := client.Resource(schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}).
+		Namespace("kos-system").Get(context.Background(), name, metav1.GetOptions{}); err == nil {
+		t.Fatal("an incompatible component kept its write grant")
+	}
+	if _, err := client.Resource(schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}).
+		Namespace("kos-system").Get(context.Background(), name, metav1.GetOptions{}); err == nil {
+		t.Fatal("an incompatible component kept its write binding")
+	}
+}
+
 func TestWriteGrants__WithdrawEveryGrantOfARemovedComponent(t *testing.T) {
 	component := grantComponent("kos-dashboard", []ObjectClass{namespacedEntry()},
 		map[string]RoleSet{"DesktopEntry": {write.RoleOwner}})

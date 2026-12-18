@@ -189,10 +189,10 @@ func clientConfig(endpoint WebhookEndpoint) map[string]any {
 // IntroducesExpression renders the match condition of one class: true when the
 // write adds a reference edge to the class's declared paths that the stored
 // object does not already carry. The cell compares the edge's identity — group,
-// kind, namespace and name — so refreshing the basis of a retained edge and
-// removing an edge do not match, exactly as Introduced treats them (C-19,
-// C-98, C-99). A value of another class, and a value that is not a reference,
-// do not match either.
+// kind, namespace and name, plus the target UID when the path opted into UID
+// matching — so refreshing the basis of a retained edge and removing an edge
+// do not match, exactly as Introduced treats them (C-19, C-98, C-99). A value
+// of another class, and a value that is not a reference, do not match either.
 func IntroducesExpression(declarations []Reference) (string, error) {
 	if len(declarations) == 0 {
 		return "", fmt.Errorf("a reference match condition needs at least one declared path")
@@ -249,7 +249,11 @@ func introducesExpression(declaration Reference) (string, error) {
 		return "(" + match + ")"
 	}
 	key := func(value string) string {
-		return "((has(" + value + ".group) ? " + value + ".group : \"\") + \"/\" + " + value + ".kind + \"/\" + (has(" + value + ".namespace) ? " + value + ".namespace : \"\") + \"/\" + " + value + ".name)"
+		expression := "((has(" + value + ".group) ? " + value + ".group : \"\") + \"/\" + " + value + ".kind + \"/\" + (has(" + value + ".namespace) ? " + value + ".namespace : \"\") + \"/\" + " + value + ".name)"
+		if declaration.MatchTargetUID {
+			expression += " + (has(" + value + ".uid) && " + value + ".uid != \"\" ? \"|\" + " + value + ".uid : \"\")"
+		}
+		return expression
 	}
 	retained := oldPrefix + "has(" + oldAccess + ") && type(" + oldAccess + ") == list && " +
 		oldAccess + ".exists(previous, " + classMatch("previous") + " && " + key("previous") + " == " + key("item") + ")"

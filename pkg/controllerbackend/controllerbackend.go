@@ -148,6 +148,12 @@ type RetainedRegistration struct {
 	CABundle string
 	// PermissionsVerified reports the installation's permission check.
 	PermissionsVerified bool
+	// PermissionsProblem explains a declaration or approval the installation
+	// could not grant; empty when the declaration was grantable (KOSD-C-108).
+	PermissionsProblem string
+	// PermissionsUnverifiable reports that the permission check could not be
+	// answered rather than answered as denied (KOSD-C-110).
+	PermissionsUnverifiable bool
 	// Reads is the read range the round that wrote the entry resolved, kept as
 	// it was while the declaration is unreadable (KOSD-C-118).
 	Reads []ReadGrant `json:"reads,omitempty"`
@@ -183,6 +189,9 @@ type ReadGrant struct {
 	Resource string `json:"resource"`
 	// Scope is "Namespaced" or "Cluster", matching where the grant lives.
 	Scope string `json:"scope"`
+	// Namespaces lists the approved namespaces a namespaced read grant covers
+	// (KOSD-C-118); cluster-scoped grants carry none.
+	Namespaces []string `json:"namespaces,omitempty"`
 }
 
 // Backend is one installation-approved extension controller backend
@@ -216,6 +225,12 @@ type Backend struct {
 	// PermissionsVerified reports that the installation checked the account's
 	// effective permissions against the declared scope.
 	PermissionsVerified bool
+	// PermissionsProblem explains a declaration or approval the installation
+	// could not grant; it keeps the backend unready (KOSD-C-108).
+	PermissionsProblem string
+	// PermissionsUnverifiable reports that the permission check could not be
+	// answered; readiness is unobserved rather than unavailable (KOSD-C-110).
+	PermissionsUnverifiable bool
 	// ClientCertificate is the already-issued client identity of this backend.
 	// Nil mints a new one; a resident round passes the stored one so the
 	// binding fingerprint stays the one the running backend presents.
@@ -234,6 +249,20 @@ type Class struct {
 	// authorization is a Role. A cluster-scoped class needs a ClusterRole: a
 	// Role grants nothing outside its namespace (KOSD-C-107).
 	Namespaced bool
+	// Exclusive reports that the class's main resource is written only by
+	// this controller and its declared user writer set is explicitly empty
+	// (KOSD-C-107). Only an exclusive class gets the main-resource write verbs.
+	Exclusive bool
+	// Status reports that the class definition provides the status subresource
+	// the controller may update or patch (KOSD-C-107).
+	Status bool
+	// DeleteNamespaces lists the approved namespaces where the ADR-059
+	// single-object delete exception was granted for a namespaced shared class.
+	DeleteNamespaces []string
+	// ReadNamespaces lists the approved namespaces a namespaced read class is
+	// granted in (KOSD-C-118). Empty keeps the pre-1.3 unrestricted form: every
+	// approved namespace.
+	ReadNamespaces []string
 }
 
 // Certificate is issued identity material: the certificate and its private
@@ -353,15 +382,17 @@ func Documents(spec Spec) ([]Document, error) {
 		)
 		documents = append(documents, backendAuthorization(backend, grantNamespaces(spec), backendLabels)...)
 		registrations = append(registrations, map[string]any{
-			"component":           backend.Component,
-			"identifier":          backend.Identifier,
-			"controller":          backend.Controller,
-			"install":             spec.Install,
-			"endpoint":            backend.Endpoint,
-			"caBundle":            base64String(authority.certPEM),
-			"permissionsVerified": backend.PermissionsVerified,
-			"reads":               readGrants(backend.Reads),
-			"observedAt":          observationTime(spec.ObservedAt),
+			"component":               backend.Component,
+			"identifier":              backend.Identifier,
+			"controller":              backend.Controller,
+			"install":                 spec.Install,
+			"endpoint":                backend.Endpoint,
+			"caBundle":                base64String(authority.certPEM),
+			"permissionsVerified":     backend.PermissionsVerified,
+			"permissionsProblem":      backend.PermissionsProblem,
+			"permissionsUnverifiable": backend.PermissionsUnverifiable,
+			"reads":                   readGrants(backend.Reads),
+			"observedAt":              observationTime(spec.ObservedAt),
 		})
 		bindings = append(bindings, map[string]any{
 			"install":           spec.Install,
@@ -377,15 +408,17 @@ func Documents(spec Spec) ([]Document, error) {
 	// (KOSD-C-102, KOSD-C-116).
 	for _, retained := range spec.RetainedRegistrations {
 		registrations = append(registrations, map[string]any{
-			"component":           retained.Component,
-			"identifier":          retained.Identifier,
-			"controller":          retained.Controller,
-			"install":             retained.Install,
-			"endpoint":            retained.Endpoint,
-			"caBundle":            retained.CABundle,
-			"permissionsVerified": retained.PermissionsVerified,
-			"reads":               retained.Reads,
-			"observedAt":          retained.ObservedAt,
+			"component":               retained.Component,
+			"identifier":              retained.Identifier,
+			"controller":              retained.Controller,
+			"install":                 retained.Install,
+			"endpoint":                retained.Endpoint,
+			"caBundle":                retained.CABundle,
+			"permissionsVerified":     retained.PermissionsVerified,
+			"permissionsProblem":      retained.PermissionsProblem,
+			"permissionsUnverifiable": retained.PermissionsUnverifiable,
+			"reads":                   retained.Reads,
+			"observedAt":              retained.ObservedAt,
 		})
 	}
 	for _, retained := range spec.RetainedBindings {
@@ -811,32 +844,34 @@ func backendAuthorization(backend Backend, namespaces []string, backendLabels ma
 		Reads:    clusterScopedClasses(backend.Reads),
 	}
 	var documents []Document
-	if rules := backendRules(namespaced); len(rules) > 0 {
-		for _, namespace := range namespaces {
-			documents = append(documents,
-				Document{
-					GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
-					Object: object("rbac.authorization.k8s.io/v1", "Role", backend.ServiceAccount, namespace, map[string]any{
-						"metadata": map[string]any{"labels": backendLabels},
-						"rules":    rules,
-					}),
-				},
-				Document{
-					GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
-					Object: object("rbac.authorization.k8s.io/v1", "RoleBinding", backend.ServiceAccount, namespace, map[string]any{
-						"metadata": map[string]any{"labels": backendLabels},
-						"roleRef": map[string]any{
-							"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": backend.ServiceAccount,
-						},
-						"subjects": []any{map[string]any{
-							"kind": "ServiceAccount", "name": backend.ServiceAccount, "namespace": backend.Namespace,
-						}},
-					}),
-				},
-			)
+	for _, namespace := range namespaces {
+		rules := backendRules(namespaced, namespace)
+		if len(rules) == 0 {
+			continue
 		}
+		documents = append(documents,
+			Document{
+				GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
+				Object: object("rbac.authorization.k8s.io/v1", "Role", backend.ServiceAccount, namespace, map[string]any{
+					"metadata": map[string]any{"labels": backendLabels},
+					"rules":    rules,
+				}),
+			},
+			Document{
+				GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
+				Object: object("rbac.authorization.k8s.io/v1", "RoleBinding", backend.ServiceAccount, namespace, map[string]any{
+					"metadata": map[string]any{"labels": backendLabels},
+					"roleRef": map[string]any{
+						"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": backend.ServiceAccount,
+					},
+					"subjects": []any{map[string]any{
+						"kind": "ServiceAccount", "name": backend.ServiceAccount, "namespace": backend.Namespace,
+					}},
+				}),
+			},
+		)
 	}
-	if rules := backendRules(clusterScoped); len(rules) > 0 {
+	if rules := backendRules(clusterScoped, ""); len(rules) > 0 {
 		documents = append(documents,
 			Document{
 				GVR: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"},
@@ -862,16 +897,46 @@ func backendAuthorization(backend Backend, namespaces []string, backendLabels ma
 	return documents
 }
 
-// backendRules renders the write and read grants of one scope, or nothing when
-// the backend declares no class in it. Reading is granted only for the
-// declared read scope: an observed class triggers a round but carries no read
-// grant of its own (KOSD-C-078, KOSD-C-118).
-func backendRules(backend Backend) []any {
+// backendRules renders the write and read grants of one scope and namespace, or
+// nothing when the backend declares no class there. Reading is granted only for
+// the declared read scope: an observed class triggers a round but carries no
+// read grant of its own (KOSD-C-078, KOSD-C-118). Main-resource verbs are
+// granted only to an exclusive class; a shared class gets at most its status
+// subresource and the explicitly approved single-object delete exception
+// (KOSD-C-107).
+func backendRules(backend Backend, namespace string) []any {
+	exclusive := make([]Class, 0)
+	status := make([]Class, 0)
+	deletes := make([]Class, 0)
+	for _, class := range backend.Manages {
+		if class.Exclusive {
+			exclusive = append(exclusive, class)
+		}
+		if class.Status {
+			status = append(status, class)
+		}
+		if !class.Exclusive && namespace != "" && containsString(class.DeleteNamespaces, namespace) {
+			deletes = append(deletes, class)
+		}
+	}
 	rules := []any{}
-	if write := classRules(backend.Manages, []any{"get", "list", "watch", "create", "update", "patch"}); len(write) > 0 {
+	if write := classRules(exclusive, []any{"create", "update", "patch"}); len(write) > 0 {
 		rules = append(rules, write...)
 	}
-	if read := classRules(backend.Reads, []any{"get", "list", "watch"}); len(read) > 0 {
+	if write := classSubresourceRules(status, "status", []any{"update", "patch"}); len(write) > 0 {
+		rules = append(rules, write...)
+	}
+	if write := classRules(deletes, []any{"delete"}); len(write) > 0 {
+		rules = append(rules, write...)
+	}
+	reads := make([]Class, 0, len(backend.Reads))
+	for _, class := range backend.Reads {
+		if class.Namespaced && len(class.ReadNamespaces) > 0 && !containsString(class.ReadNamespaces, namespace) {
+			continue
+		}
+		reads = append(reads, class)
+	}
+	if read := classRules(reads, []any{"get", "list", "watch"}); len(read) > 0 {
 		rules = append(rules, read...)
 	}
 	return rules
@@ -889,7 +954,13 @@ func readGrants(classes []Class) []ReadGrant {
 		if class.Namespaced {
 			scope = "Namespaced"
 		}
-		grants = append(grants, ReadGrant{Group: class.Group, Resource: class.Resource, Scope: scope})
+		var namespaces []string
+		if class.Namespaced && len(class.ReadNamespaces) > 0 {
+			namespaces = append([]string(nil), class.ReadNamespaces...)
+		}
+		grants = append(grants, ReadGrant{
+			Group: class.Group, Resource: class.Resource, Scope: scope, Namespaces: namespaces,
+		})
 	}
 	return grants
 }
@@ -941,6 +1012,30 @@ func classRules(classes []Class, verbs []any) []any {
 		})
 	}
 	return rules
+}
+
+// classSubresourceRules groups classes by API group into one rule per
+// subresource (KOSD-C-107).
+func classSubresourceRules(classes []Class, subresource string, verbs []any) []any {
+	scoped := make([]Class, 0, len(classes))
+	for _, class := range classes {
+		copied := class
+		if copied.Resource != "" {
+			copied.Resource = copied.Resource + "/" + subresource
+		}
+		scoped = append(scoped, copied)
+	}
+	return classRules(scoped, verbs)
+}
+
+// containsString reports whether list contains value.
+func containsString(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
 }
 
 // organizationSlice keeps the certificate subject shape stable when no

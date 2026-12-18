@@ -510,6 +510,9 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		if !visible {
 			continue
 		}
+		if objectType.IsKernel() && objectType.Kind == "Application" {
+			masked = s.ProjectUninstallObject(r.Context(), masked)
+		}
 		projection := newProjection(refOf(masked, objectType), masked, item.ObservedAt, now)
 		projection.Sources = s.discoverySources(projection.Ref)
 		projections = append(projections, projection)
@@ -581,6 +584,9 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	if _, failure := s.authorize(r.Context(), VerbRead, ref, masked, nil); failure != nil {
 		writeError(w, failure)
 		return
+	}
+	if objectType.IsKernel() && objectType.Kind == "Application" {
+		masked = s.ProjectUninstallObject(r.Context(), masked)
 	}
 	page := []Projection{newProjection(refOf(masked, objectType), masked, observed.ObservedAt, s.now())}
 	if failure := s.attachVolumeBindings(r.Context(), page); failure != nil {

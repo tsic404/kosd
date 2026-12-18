@@ -408,3 +408,37 @@ func TestRuntimeManagerProbeVerdict__TreatsMissingAndAgedEvidenceAsUnverified(t 
 		t.Fatalf("message = %q, want the expiry reason", verdict.message)
 	}
 }
+
+// TestControllerReady__DistinguishesPermissionProblemsFromUnverifiableEvidence
+// pins KOSD-C-110 and KOSD-C-116: a confirmed authorization gap reports False
+// with the diagnostic, while an unanswered SubjectAccessReview reports Unknown
+// because the evidence is missing rather than proven absent (KOSD-TC-209).
+func TestControllerReady__DistinguishesPermissionProblemsFromUnverifiableEvidence(t *testing.T) {
+	now := time.Now()
+	manager := runtimeManager(k8sfake.NewSimpleClientset(), nil, false, func() time.Time { return now })
+	manager.registrations = []ControllerRegistration{{
+		Identifier: "demo.widgets", Controller: "widget", Endpoint: "https://backend.test",
+		PermissionsVerified: false, PermissionsProblem: "shared class gadgets lacks delete in team-a",
+		ObservedAt: now.UTC().Format(time.RFC3339),
+	}}
+	manager.registrationsAt = now
+	manager.evidence = map[string]controllerEvidence{
+		controllerEvidenceKey("demo.widgets", "widget"): {
+			observed: now, endpoint: "https://backend.test", status: metav1.ConditionTrue,
+		},
+	}
+	condition := manager.ControllerReady(context.Background(), runtimeComponent())
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != extension.ReasonControllerUnavailable {
+		t.Fatalf("condition = %+v, want False/%s", condition, extension.ReasonControllerUnavailable)
+	}
+	if !strings.Contains(condition.Message, "shared class gadgets lacks delete in team-a") {
+		t.Fatalf("condition message = %q, want the permission diagnostic", condition.Message)
+	}
+
+	manager.registrations[0].PermissionsProblem = ""
+	manager.registrations[0].PermissionsUnverifiable = true
+	condition = manager.ControllerReady(context.Background(), runtimeComponent())
+	if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != extension.ReasonControllerUnobserved {
+		t.Fatalf("condition = %+v, want Unknown/%s", condition, extension.ReasonControllerUnobserved)
+	}
+}

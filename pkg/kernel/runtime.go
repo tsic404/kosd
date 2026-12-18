@@ -73,6 +73,13 @@ type ControllerRegistration struct {
 	// KOSD-C-110). The kernel does not grant or infer permissions, so a
 	// registration without this confirmation is unavailable rather than ready.
 	PermissionsVerified bool `json:"permissionsVerified"`
+	// PermissionsProblem names the declaration or approval the installation
+	// could not grant; it keeps the controller unavailable (KOSD-C-108).
+	PermissionsProblem string `json:"permissionsProblem,omitempty"`
+	// PermissionsUnverifiable reports that the permission check could not be
+	// answered, so the condition is Unknown rather than unavailable
+	// (KOSD-C-110, KOSD-C-116).
+	PermissionsUnverifiable bool `json:"permissionsUnverifiable,omitempty"`
 	// Reads is the read range the installation resolved for this backend. The
 	// kernel does not grant or enforce it; the installation's RBAC does. It is
 	// carried so the handoff shape names what the declaration produced
@@ -94,6 +101,9 @@ type ControllerReadGrant struct {
 	Resource string `json:"resource"`
 	// Scope is "Namespaced" or "Cluster".
 	Scope string `json:"scope"`
+	// Namespaces lists the approved namespaces a namespaced read grant covers
+	// (KOSD-C-118); cluster-scoped grants carry none.
+	Namespaces []string `json:"namespaces,omitempty"`
 }
 
 // RuntimeManagerOptions assembles the kernel side of ADR-049.
@@ -415,11 +425,23 @@ func (m *RuntimeManager) controllerVerdict(identifier string, contribution exten
 	verdict, registration, found := m.probeVerdict(identifier, contribution.ID)
 	verdict.controller = contribution.ID
 	if found && verdict.status == metav1.ConditionTrue && !registration.PermissionsVerified {
+		message := "安装未确认控制器权限覆盖声明（KOSD-C-107）"
+		if registration.PermissionsProblem != "" {
+			message = registration.PermissionsProblem
+		}
+		if registration.PermissionsUnverifiable {
+			return runtimeVerdict{
+				controller: contribution.ID,
+				status:     metav1.ConditionUnknown,
+				reason:     extension.ReasonControllerUnobserved,
+				message:    "无法核实控制器权限：" + message,
+			}
+		}
 		return runtimeVerdict{
 			controller: contribution.ID,
 			status:     metav1.ConditionFalse,
 			reason:     extension.ReasonControllerUnavailable,
-			message:    "安装未确认控制器权限覆盖声明（KOSD-C-107）",
+			message:    message,
 		}
 	}
 	return verdict

@@ -2,11 +2,14 @@ package extension
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/tsic404/kosd/api"
 )
 
 // TestCompatibleFramework checks the target range against the served set
@@ -231,6 +234,82 @@ func TestEvaluateLifecycleStates(t *testing.T) {
 	// hold it are gone (C-28, C-29).
 	if !terminating.Registry.IsServing("widgets.example.test", "Widget") {
 		t.Fatal("a held uninstall withdrew its class while a dependent holds it")
+	}
+}
+
+// TestCompatibleSharedClassDelete__requires_the_13_floor pins the range a
+// package carrying runtime.sharedClassDelete or matchTargetUID must declare
+// (KOSD-C-16): it must name a satisfiable range whose major.minor floor is
+// 1.3, so a range that admits 1.2 is refused even when the kernel serves 1.3.
+func TestCompatibleSharedClassDelete__requires_the_13_floor(t *testing.T) {
+	cases := map[string]bool{
+		"1.3":         true,
+		"1.3.0":       true,
+		">=1.3 <2.0":  true,
+		">1.2 <2.0":   true,
+		">=1.2 <2.0":  false,
+		">=1.0 <2.0":  false,
+		">1.1 <1.2":   false,
+		">=1.3 <1.3":  false,
+		"":            false,
+		"not a range": false,
+	}
+	for target, want := range cases {
+		got, problem := compatibleSharedClassDelete(target)
+		if got != want {
+			t.Fatalf("compatibleSharedClassDelete(%q) = %v (%q), want %v", target, got, problem, want)
+		}
+	}
+}
+
+// TestEvaluate__judges_the_13_fields_at_load pins the two framework 1.3 fields:
+// a package that declares either with a range admitting 1.2 is rejected even
+// when this kernel serves 1.3, while the same package targeting 1.3 loads
+// (KOSD-C-16, KOSD-C-28).
+func TestEvaluate__judges_the_13_fields_at_load(t *testing.T) {
+	matchUID := func(target string) Declaration {
+		declaration := fullDeclaration("demo.uid")
+		declaration.FrameworkVersion = target
+		declaration.Contributions.ObjectClasses[0].References = []Reference{{
+			Path: "spec.applicationRef", Group: api.Group, Kind: "Application", MatchTargetUID: true,
+		}}
+		return declaration
+	}
+	sharedDelete := func(target string) Declaration {
+		declaration := fullDeclaration("demo.delete")
+		declaration.FrameworkVersion = target
+		declaration.Contributions.Controllers[0].Runtime = &ControllerRuntime{
+			Image: "registry.example.test/demo@sha256:" + strings.Repeat("a", 64),
+			SharedClassDelete: []SharedClassDelete{{
+				Group: declaration.Contributions.ObjectClasses[0].Group, Resource: declaration.Contributions.ObjectClasses[0].Resource,
+			}},
+		}
+		return declaration
+	}
+	for name, build := range map[string]func(string) Declaration{"uid": matchUID, "shared-delete": sharedDelete} {
+		low := Evaluate([]Request{packageRequest(t, name, build(">=1.2 <2.0"), time.Now())})
+		result := low.Components[0]
+		if result.Phase != PhaseIncompatible || result.Reason != ReasonIncompatibleFramework {
+			t.Fatalf("%s below the floor = %s/%s, want %s/%s", name, result.Phase, result.Reason, PhaseIncompatible, ReasonIncompatibleFramework)
+		}
+		if !strings.Contains(result.Message, FrameworkVersionSharedClassDelete) {
+			t.Fatalf("%s diagnosis %q does not name the 1.3 floor", name, result.Message)
+		}
+		high := Evaluate([]Request{packageRequest(t, name, build(">=1.3 <2.0"), time.Now())})
+		if got := high.Components[0]; got.Phase != PhaseReady && got.Phase != PhaseDegraded {
+			t.Fatalf("%s at 1.3 = %s/%s, want the package to load", name, got.Phase, got.Reason)
+		}
+		// A framework that only serves 1.1 and 1.2 rejects the same compliant
+		// 1.3 package (KOSD-TC-205).
+		old := EvaluateWith([]Request{packageRequest(t, name+"-old", build(">=1.3 <2.0"), time.Now())}, []string{"1.1", "1.2"})
+		if got := old.Components[0]; got.Phase != PhaseIncompatible || got.Reason != ReasonIncompatibleFramework {
+			t.Fatalf("%s on an old framework = %s/%s, want incompatible", name, got.Phase, got.Reason)
+		}
+	}
+	// The served set itself now includes 1.3, so a package that needs it is not
+	// refused by the served-versions intersection alone.
+	if !slices.Contains(SupportedFrameworks(), FrameworkVersionSharedClassDelete) {
+		t.Fatalf("supported frameworks = %v, want 1.3", SupportedFrameworks())
 	}
 }
 

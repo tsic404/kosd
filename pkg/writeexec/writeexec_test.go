@@ -272,6 +272,15 @@ func TestServer__RejectsADisabledComponent(t *testing.T) {
 	}
 }
 
+func TestServer__RejectsAnIncompatibleComponent(t *testing.T) {
+	component := desktopComponent()
+	component.Phase = extension.PhaseIncompatible
+	server, _ := testServer(t, component)
+	if status, _ := call(t, server, entryRequest()); status != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for an incompatible component", status)
+	}
+}
+
 func TestServer__RejectsAnExplicitlyEmptyWriterSet(t *testing.T) {
 	component := desktopComponent()
 	component.Loaded.Permissions = []extension.Permission{{

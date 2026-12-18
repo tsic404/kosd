@@ -177,6 +177,7 @@ func (r *Registry) ReadScopes(identifier string) []access.DeclaredRead {
 		out = append(out, access.DeclaredRead{
 			Grants:       append([]apptoken.Grant(nil), read.Grants...),
 			RequiredRole: read.RequiredRole,
+			Namespaces:   append([]string(nil), read.Namespaces...),
 		})
 	}
 	return out
@@ -250,6 +251,7 @@ func referenceDeclarations(declarations []Reference) []reference.Reference {
 	for _, declaration := range declarations {
 		converted = append(converted, reference.Reference{
 			Path: declaration.Path, Group: declaration.Group, Kind: declaration.Kind,
+			MatchTargetUID: declaration.MatchTargetUID,
 		})
 	}
 	return converted
@@ -651,6 +653,7 @@ func declaredReads(permissions []Permission) []access.DeclaredRead {
 		reads = append(reads, access.DeclaredRead{
 			Grants:       grants,
 			RequiredRole: write.Role(permission.RequiredRole),
+			Namespaces:   append([]string(nil), permission.ReadScope.Namespaces...),
 		})
 	}
 	return reads

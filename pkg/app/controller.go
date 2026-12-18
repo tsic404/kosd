@@ -821,7 +821,7 @@ func (c *Controller) referenceBlockers(ctx context.Context, application *v1beta1
 	}
 	target := write.Ref{
 		Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: "Application",
-		Namespace: application.Namespace, Name: application.Name,
+		Namespace: application.Namespace, Name: application.Name, UID: string(application.UID),
 	}
 	referrers, err := c.references.Referrers(ctx, target)
 	if err != nil {
@@ -1055,7 +1055,7 @@ func (c *Controller) releaseFinalizer(ctx context.Context, application *v1beta1.
 	}
 	target := write.Ref{
 		Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: "Application",
-		Namespace: application.Namespace, Name: application.Name,
+		Namespace: application.Namespace, Name: application.Name, UID: string(application.UID),
 	}
 	if settler, ok := c.references.(ReferenceRelease); ok {
 		stored := func(ctx context.Context) ([]v1beta1.ObjectRef, error) {

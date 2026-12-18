@@ -58,8 +58,8 @@ type AppSession struct {
 	Objects []apptoken.Object
 }
 
-// DeclaredRead is one declared read permission: the classes it covers and the
-// role it requires (KOSD-C-85).
+// DeclaredRead is one declared read permission: the classes and namespaces it
+// covers and the role it requires (KOSD-C-18, KOSD-C-85).
 type DeclaredRead struct {
 	// Grants are the group and kind pairs the permission covers. An empty kind
 	// covers every kind of the group.
@@ -67,6 +67,9 @@ type DeclaredRead struct {
 	// RequiredRole is the session role the permission needs; empty admits every
 	// signed-in role.
 	RequiredRole write.Role
+	// Namespaces narrows the grant to the listed namespaces. An empty list
+	// leaves the class scope unrestricted (KOSD-C-18).
+	Namespaces []string
 }
 
 // signedIn reports whether the session carries a usable role.
@@ -176,7 +179,12 @@ func (p *Policy) Decide(ctx context.Context, session Session, request controlpla
 	}
 	switch request.Verb {
 	case controlplane.VerbRead:
-		if request.Object == nil {
+		// A kernel or core reference without an object carries no per-object
+		// visibility rule. An extension reference still asks its class-level
+		// read rule even when only the reference is at hand, so a missing or
+		// unreadable declaration answers hidden instead of disclosed
+		// (KOSD-C-18, KOSD-C-33).
+		if request.Object == nil && (request.Ref.Group == api.Group || request.Ref.Group == "") {
 			return grant, nil
 		}
 		visible, err := p.visible(ctx, session, request.Ref, request.Object)
@@ -339,7 +347,25 @@ func (p *Policy) appMayRead(session Session, ref controlplane.ObjectRef) bool {
 		if !roleSatisfies(session.Role, read.RequiredRole) {
 			continue
 		}
-		if covers(read.Grants, ref.Group, ref.Kind) {
+		if declaredReadCovers(read, ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// declaredReadCovers reports whether one declared read admits the class and
+// namespace of a reference. A grant without a namespace list covers every
+// namespace of the class (KOSD-C-18).
+func declaredReadCovers(read DeclaredRead, ref controlplane.ObjectRef) bool {
+	if !covers(read.Grants, ref.Group, ref.Kind) {
+		return false
+	}
+	if len(read.Namespaces) == 0 {
+		return true
+	}
+	for _, namespace := range read.Namespaces {
+		if namespace == ref.Namespace {
 			return true
 		}
 	}
@@ -402,10 +428,17 @@ func roleSatisfies(role, required write.Role) bool {
 	return known && rank >= minimum
 }
 
-// visible applies C-59's visibility predicate. Only applications have one:
-// every other class is visible to every signed-in role.
+// visible applies C-59's visibility predicate to kernel objects and C-18's
+// class-level rule to extension objects. Only applications have a kernel
+// per-object rule; every other kernel class is visible to every signed-in role.
+// An extension class is readable only when its current declaration carries a
+// read scope that covers the class, its namespace and a role the session holds
+// (KOSD-C-18).
 func (p *Policy) visible(ctx context.Context, session Session, ref controlplane.ObjectRef, object map[string]any) (bool, error) {
-	if ref.Group != api.Group || ref.Kind != "Application" {
+	if ref.Group != api.Group {
+		return p.extensionVisible(session, ref, object), nil
+	}
+	if ref.Kind != "Application" {
 		return true, nil
 	}
 	spec, _ := object["spec"].(map[string]any)
@@ -424,6 +457,74 @@ func (p *Policy) visible(ctx context.Context, session Session, ref controlplane.
 	// account. An entry that names no account never matches a signed-in
 	// username, so unresolvable names drop out without a lookup (C-59).
 	return namesMember(visibility, session.Username), nil
+}
+
+// DesktopEntryGroup and DesktopEntryKind name the one domain class whose read
+// rule filters objects after the class-level grant (DASH-C-84).
+const (
+	DesktopEntryGroup = "desktop.kos.tsic.top"
+	DesktopEntryKind  = "DesktopEntry"
+)
+
+// extensionVisible applies one extension object class's console-session read
+// rule (KOSD-C-18). The class must be declared by an active component, and the
+// declaration must carry a read scope covering the exact class, namespace and
+// a role the session holds. A desktop entry is then narrowed to the session's
+// own entry, which is the domain rule DASH-C-84 adds; an unverifiable entry is
+// unreadable rather than disclosed.
+func (p *Policy) extensionVisible(session Session, ref controlplane.ObjectRef, object map[string]any) bool {
+	if p.Extensions == nil {
+		return false
+	}
+	if session.App != nil {
+		// The application-token path already judged the current declaration's
+		// read scope and the token's issue-time range; only the domain rule can
+		// narrow the result further (KOSD-C-85).
+		return !isDesktopEntry(ref) || desktopEntryVisible(session, object, p.Extensions)
+	}
+	identifier, ok := p.Extensions.DeclaredBy(ref.Group, ref.Kind)
+	if !ok || identifier == "" {
+		return false
+	}
+	for _, read := range p.Extensions.ReadScopes(identifier) {
+		if !roleSatisfies(session.Role, read.RequiredRole) || !declaredReadCovers(read, ref) {
+			continue
+		}
+		if isDesktopEntry(ref) && !desktopEntryVisible(session, object, p.Extensions) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// isDesktopEntry reports whether a reference names a desktop entry.
+func isDesktopEntry(ref controlplane.ObjectRef) bool {
+	return ref.Group == DesktopEntryGroup && ref.Kind == DesktopEntryKind
+}
+
+// desktopEntryVisible applies DASH-C-84's per-object rule: only the entry's
+// recorded owner, holding the current Owner role and the class's declared entry
+// write permission, may read it. A missing object or an unverifiable
+// declaration fails closed.
+func desktopEntryVisible(session Session, object map[string]any, declarations ExtensionRoles) bool {
+	if object == nil || !session.isOwner() {
+		return false
+	}
+	owner, has := ownerOf(object)
+	if !has || owner == "" || owner != session.Username {
+		return false
+	}
+	writers, declared := declarations.ObjectWriters(DesktopEntryGroup, DesktopEntryKind)
+	if !declared {
+		return session.isOwner()
+	}
+	for _, writer := range writers {
+		if writer == session.Role {
+			return true
+		}
+	}
+	return false
 }
 
 // namesMember reports whether a member list names one username.
