@@ -511,3 +511,75 @@ func TestParse__KeepsTheVolumeNamesACatalogueEntryDeclares(t *testing.T) {
 		t.Fatal("a misspelled declaration field was accepted")
 	}
 }
+
+// TestParse__carries_the_13_fields pins the framework 1.3 declaration shape:
+// the controller's sharedClassDelete requests, a reference's matchTargetUID and
+// a read scope's namespaces survive parsing and are visible to the load and
+// authorization paths (KOSD-C-16, KOSD-C-18, KOSD-C-107).
+func TestParse__carries_the_13_fields(t *testing.T) {
+	document := `{
+		"identifier": "demo.thirteen",
+		"version": "1.0.0",
+		"frameworkVersion": ">=1.3 <2.0",
+		"apiGroup": "widgets.example.test",
+		"contributions": {
+			"objectClasses": [{
+				"group": "widgets.example.test", "kind": "Widget", "resource": "widgets",
+				"versions": ["v1"], "namespaced": true,
+				"references": [{"path": "spec.applicationRef", "group": "kos.tsic.top",
+					"kind": "Application", "matchTargetUID": true}]
+			}],
+			"controllers": [{
+				"id": "widget",
+				"manages": [{"group": "widgets.example.test", "kind": "Widget"}],
+				"runtime": {"image": "registry.example.test/widgets@sha256:` + strings.Repeat("a", 64) + `",
+					"sharedClassDelete": [{"group": "widgets.example.test", "resource": "widgets"}]}
+			}]
+		},
+		"permissions": [{
+			"contribution": "Widget",
+			"readScope": {"groups": ["widgets.example.test"], "namespaces": ["team-a"]},
+			"objectWriters": []
+		}]
+	}`
+	parsed, err := Parse([]byte(document))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	loaded, err := parsed.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !loaded.UsesSharedClassDelete || !loaded.UsesMatchTargetUID {
+		t.Fatalf("13 fields = sharedDelete %v matchUID %v, want both set",
+			loaded.UsesSharedClassDelete, loaded.UsesMatchTargetUID)
+	}
+	runtime := loaded.Contributions.Controllers[0].Runtime
+	if runtime == nil || len(runtime.SharedClassDelete) != 1 ||
+		runtime.SharedClassDelete[0].Group != "widgets.example.test" || runtime.SharedClassDelete[0].Resource != "widgets" {
+		t.Fatalf("runtime = %+v, want the shared class delete request", runtime)
+	}
+	reference := loaded.Contributions.ObjectClasses[0].References[0]
+	if !reference.MatchTargetUID {
+		t.Fatal("matchTargetUID did not survive parsing")
+	}
+	if got := loaded.Permissions[0].ReadScope.Namespaces; len(got) != 1 || got[0] != "team-a" {
+		t.Fatalf("read scope namespaces = %v, want [team-a]", got)
+	}
+
+	// An explicit null is not an empty request: it grants nothing and keeps the
+	// backend unready (KOSD-C-107).
+	nullDocument := strings.Replace(document, `[{"group": "widgets.example.test", "resource": "widgets"}]`, `null`, 1)
+	nullParsed, err := Parse([]byte(nullDocument))
+	if err != nil {
+		t.Fatalf("parse the null form: %v", err)
+	}
+	nullLoaded, err := nullParsed.Load()
+	if err != nil {
+		t.Fatalf("load the null form: %v", err)
+	}
+	nullRuntime := nullLoaded.Contributions.Controllers[0].Runtime
+	if !nullLoaded.UsesSharedClassDelete || nullRuntime == nil || !nullRuntime.HasSharedClassDelete || !nullRuntime.SharedClassDeleteInvalid {
+		t.Fatalf("null runtime = %+v (uses %v), want a present invalid request", nullRuntime, nullLoaded.UsesSharedClassDelete)
+	}
+}

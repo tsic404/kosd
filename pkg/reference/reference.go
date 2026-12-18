@@ -43,6 +43,8 @@ type Reference struct {
 	// Group and Kind name the referenced object class.
 	Group string
 	Kind  string
+	// MatchTargetUID enables UID matching for this path (KOSD-C-98).
+	MatchTargetUID bool
 }
 
 // Basis is what a write says it read about the object it references.
@@ -61,12 +63,26 @@ type Target struct {
 	Namespace string
 	Name      string
 	Basis     Basis
+	// MatchTargetUID is the declaration's matching rule for this value: a
+	// complete reference is matched by UID, and one without a UID stays on the
+	// name key (KOSD-C-98).
+	MatchTargetUID bool
 }
 
 // Key names the referenced object without its basis, so a retained reference is
 // recognized as the same edge.
 func (t Target) Key() string {
 	return t.Group + "/" + t.Kind + "/" + t.Namespace + "/" + t.Name
+}
+
+// EdgeKey names the reference edge for introduction and retention. A path that
+// opted into UID matching treats a complete reference to another UID as a new
+// edge; a reference without a UID keeps the name key (KOSD-C-98).
+func (t Target) EdgeKey() string {
+	if t.MatchTargetUID && t.Basis.UID != "" {
+		return t.Key() + "|" + t.Basis.UID
+	}
+	return t.Key()
 }
 
 // Judgement failures. The caller maps them to its own error surface: the
@@ -148,23 +164,21 @@ func At(object *unstructured.Unstructured, declared []Reference) []Target {
 			if target.Namespace == "" {
 				target.Namespace = object.GetNamespace()
 			}
+			target.MatchTargetUID = declaration.MatchTargetUID
 			targets = append(targets, target)
 		}
 	}
 	return targets
 }
 
-// Introduced returns the targets desired carries that stored does not, keyed
-// without the basis. A reference the stored object already carries is retained:
-// it keeps blocking a removal and is not judged again (C-19).
 func Introduced(desired, stored *unstructured.Unstructured, declared []Reference) []Target {
 	known := make(map[string]bool)
 	for _, target := range At(stored, declared) {
-		known[target.Key()] = true
+		known[target.EdgeKey()] = true
 	}
 	introduced := make([]Target, 0)
 	for _, target := range At(desired, declared) {
-		if known[target.Key()] {
+		if known[target.EdgeKey()] {
 			continue
 		}
 		introduced = append(introduced, target)

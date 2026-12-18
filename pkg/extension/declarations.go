@@ -35,10 +35,10 @@ type InstalledComponent struct {
 }
 
 // Active reports whether the component may serve and authorize writes: a
-// component whose deletion began or whose contributions were withdrawn serves
+// component whose deletion began or whose contributions are not active serves
 // nothing (C-28, KOSD-C-103).
 func (c InstalledComponent) Active() bool {
-	return !c.Deleting && c.Phase != PhaseDisabled
+	return !c.Deleting && phaseContributing(c.Phase)
 }
 
 // Class returns the declared class the component serves.

@@ -17,10 +17,15 @@ const FrameworkVersion = "1.1"
 // requiredRoles must target (KOSD-C-16).
 const FrameworkVersionPageActions = "1.2"
 
+// FrameworkVersionSharedClassDelete is the framework API version that first
+// supports controller runtime.sharedClassDelete and reference matchTargetUID
+// (KOSD-C-16).
+const FrameworkVersionSharedClassDelete = "1.3"
+
 // SupportedFrameworks returns the served framework API version set. It returns
 // a fresh slice, so a caller that sorts or edits it cannot race another reader.
 func SupportedFrameworks() []string {
-	return []string{FrameworkVersion, FrameworkVersionPageActions}
+	return []string{FrameworkVersion, FrameworkVersionPageActions, FrameworkVersionSharedClassDelete}
 }
 
 // pageActionProjection reports whether a declared range leaves the 1.1 framework
@@ -41,38 +46,53 @@ func pageActionProjection(target string) bool {
 // framework API version serving the field. Every refusal names the submitted
 // range and the 1.2 floor.
 func compatiblePageActions(target string) (bool, string) {
+	return compatibleFieldFloor(target, version{1, 2}, FrameworkVersionPageActions, "requiredRoles")
+}
+
+// compatibleSharedClassDelete reports why a declared range cannot carry the
+// controller shared class delete or UID reference field (KOSD-C-16): such a
+// package must name a present, readable and satisfiable range whose
+// major.minor floor is 1.3. Every refusal names the submitted range and the
+// 1.3 floor.
+func compatibleSharedClassDelete(target string) (bool, string) {
+	return compatibleFieldFloor(target, version{1, 3}, FrameworkVersionSharedClassDelete,
+		"runtime.sharedClassDelete 与 matchTargetUID")
+}
+
+// compatibleFieldFloor reports why a declared range cannot carry a field first
+// served at floor. The range must be present, readable and satisfiable and its
+// major.minor floor must admit no version below floor (KOSD-C-16).
+func compatibleFieldFloor(target string, floorVersion version, floorText, field string) (bool, string) {
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" {
-		return false, "声明没有给出框架版本范围，requiredRoles 要求最低 " + FrameworkVersionPageActions
+		return false, "声明没有给出框架版本范围，" + field + " 要求最低 " + floorText
 	}
 	constraint, err := ParseConstraint(trimmed)
 	if err != nil {
 		return false, "目标框架版本 " + trimmed + " 无法解析：" + err.Error() +
-			"；requiredRoles 要求最低 " + FrameworkVersionPageActions
+			"；" + field + " 要求最低 " + floorText
 	}
 	bounds := constraint.bounds()
 	if !bounds.satisfiable() {
-		return false, "目标框架版本 " + trimmed + " 不包含任何版本；requiredRoles 要求最低 " +
-			FrameworkVersionPageActions
+		return false, "目标框架版本 " + trimmed + " 不包含任何版本；" + field + " 要求最低 " + floorText
 	}
 	// The range must admit a version on the major.minor axis at or above the
-	// floor. A range can start above 1.1 and still stop inside the 1.1 line, as
-	// >1.1 <1.2 does: it is not empty, but the axis has no version left in it,
-	// so the field's first served version is never admitted (KOSD-C-16).
+	// floor. A range can start above an earlier floor and still stop inside its
+	// line, as >1.1 <1.2 does: it is not empty, but the axis has no version left
+	// in it, so the field's first served version is never admitted (KOSD-C-16).
 	floor, bounded := bounds.pageActionFloor()
-	if !bounded || compareVersions(floor, version{1, 2}) < 0 {
-		return false, "目标框架版本 " + trimmed + " 允许低于 " + FrameworkVersionPageActions +
-			" 的版本，requiredRoles 要求最低 " + FrameworkVersionPageActions
+	if !bounded || compareVersions(floor, floorVersion) < 0 {
+		return false, "目标框架版本 " + trimmed + " 允许低于 " + floorText +
+			" 的版本，" + field + " 要求最低 " + floorText
 	}
-	// A range can start above 1.1 and still stop inside the 1.1 line, as
-	// >1.1 <1.2 does: it is not empty, yet the major.minor axis has no version
-	// left in it, so the field's first served version is never admitted. The
-	// diagnosis has to name the floor instead of leaving it to the plain
+	// A range can start above an earlier floor and still stop inside its line,
+	// as >1.1 <1.2 does: it is not empty, yet the major.minor axis has no
+	// version left in it, so the field's first served version is never admitted.
+	// The diagnosis has to name the floor instead of leaving it to the plain
 	// served-versions intersection (KOSD-C-16).
 	if !constraint.Allows(floor.text()) {
 		return false, "目标框架版本 " + trimmed + " 在框架 API 主次版本轴上没有 " +
-			FrameworkVersionPageActions + " 及以上的可选版本，requiredRoles 要求最低 " +
-			FrameworkVersionPageActions
+			floorText + " 及以上的可选版本，" + field + " 要求最低 " + floorText
 	}
 	return true, ""
 }

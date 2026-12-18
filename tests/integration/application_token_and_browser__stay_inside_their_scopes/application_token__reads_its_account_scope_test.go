@@ -162,10 +162,10 @@ func TestApplicationToken__reads_its_account_scope(t *testing.T) {
 		t.Fatalf("owner session read = %v, want both applications %v", got, want)
 	}
 
-	// The installed class the package does not grant reads belongs to the
-	// member's session but not to the application token's issue-time range, so
-	// the token is refused with the permission category and no object content
-	// (KOSD-C-85, KOSD-C-86).
+	// The installed class has no read scope in the current declaration, so
+	// neither the application token nor the member's console session may read
+	// it (KOSD-C-18, KOSD-C-85, KOSD-C-86); the token refusal keeps the
+	// permission category and no object content.
 	widgetsPath := "/api/v1/resources/Widget?apiVersion=" + widgetsGroup +
 		"/v1&namespace=" + harness.Namespace
 	status, appBody = appTokenCall(t, server, http.MethodGet, widgetsPath, window.Token, nil)
@@ -177,10 +177,9 @@ func TestApplicationToken__reads_its_account_scope(t *testing.T) {
 		t.Fatalf("the refused read returned object content: %v", appBody)
 	}
 	status, memberBody = appTokenCall(t, server, http.MethodGet, widgetsPath, memberToken, nil)
-	if status != http.StatusOK {
-		t.Fatalf("the member session cannot read the modeled class = %d %v", status, memberBody)
+	if status != http.StatusNotFound {
+		t.Fatalf("the member session read an undeclared class = %d %v, want 404 not_found", status, memberBody)
 	}
-
 	// A write with the application token is refused before any handler runs,
 	// and the cluster keeps its two applications.
 	status, appBody = appTokenCall(t, server, http.MethodPost,

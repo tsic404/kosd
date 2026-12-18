@@ -299,6 +299,16 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 				continue
 			}
 		}
+		// The two framework 1.3 fields raise the floor above what the
+		// served-versions intersection alone says. A package that carries either
+		// must not admit a version below 1.3, even when the running kernel serves
+		// 1.3 (KOSD-C-16).
+		if loaded.UsesSharedClassDelete || loaded.UsesMatchTargetUID {
+			if ok, problem := compatibleSharedClassDelete(loaded.FrameworkVersion); !ok {
+				incompatibleFramework(result, []string{problem})
+				continue
+			}
+		}
 		if ok, incompatible := compatibleFramework(loaded.FrameworkVersion, frameworks); !ok {
 			incompatibleFramework(result, incompatible)
 			continue
