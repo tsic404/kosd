@@ -4,13 +4,13 @@ go 1.27.3
 
 require (
 	github.com/prometheus/client_golang v1.24.0
-	github.com/tsic404/kos-appstore v0.0.0-20261213010218-075b94be4c2f
+	github.com/tsic404/kos-appstore v0.0.0-20261218033010-66c3eb0da562
 	github.com/tsic404/kos-console v0.0.0-20261204051612-6481edb1d7ee
 	github.com/tsic404/kos-devicemanager v0.0.0-20261123022335-c1bd2da390fa
 	github.com/tsic404/kos-diagnostics v0.0.0-20261119100421-a6dfef2c3a62
 	github.com/tsic404/kos-network v0.0.0-20261204042729-b5f756a36eba
 	github.com/tsic404/kos-notification v0.0.0-20261207131021-073f797985ba
-	github.com/tsic404/kos-sdk v0.0.0-20261207055547-edae5bf0ea34
+	github.com/tsic404/kos-sdk v0.0.0-20261216062231-0e4b048026b8
 	github.com/tsic404/kos-settings v0.0.0-20261204073208-675753f7f3f8
 	github.com/tsic404/kos-storage v0.0.0-20261204045833-4324dd5d2c7c
 	github.com/tsic404/kos-taskmanager v0.0.0-20261123082841-27bc8004826d
