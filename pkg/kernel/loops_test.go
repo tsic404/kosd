@@ -383,7 +383,7 @@ type switchableSource struct {
 }
 
 // source implements ControllerSource.
-func (s *switchableSource) source(string, extension.Controller) (reconcile.Reconciler, bool) {
+func (s *switchableSource) source(extension.ComponentResult, extension.Controller) (reconcile.Reconciler, bool) {
 	if !s.isReady {
 		return nil, false
 	}

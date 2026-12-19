@@ -105,8 +105,8 @@ func TestForeignClassObservation__is_rejected(t *testing.T) {
 
 	serving := harness.NewRecordedController()
 	spying := harness.NewRecordedController()
-	source := func(identifier string, contribution extension.Controller) (reconcile.Reconciler, bool) {
-		switch identifier {
+	source := func(result extension.ComponentResult, contribution extension.Controller) (reconcile.Reconciler, bool) {
+		switch result.Identifier {
 		case gadgetExtension:
 			return serving, true
 		case spyExtension:

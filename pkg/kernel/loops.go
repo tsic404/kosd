@@ -361,7 +361,7 @@ func (l *kernelLoops) installPass(ctx context.Context, installer *extension.Inst
 // ControllerSource resolves the reconcile loop this process hosts for one
 // declared extension controller (C-20). ok is false for a contribution whose
 // implementation this binary does not link.
-type ControllerSource func(identifier string, contribution extension.Controller) (reconcile.Reconciler, bool)
+type ControllerSource func(result extension.ComponentResult, contribution extension.Controller) (reconcile.Reconciler, bool)
 
 // syncControllers brings the controller set in line with one install pass: an
 // active component's declared controllers are registered with the
@@ -427,7 +427,7 @@ func (l *kernelLoops) startController(result extension.ComponentResult, contribu
 		return
 	}
 	if l.config.ControllerSource != nil {
-		if reconciler, ok := l.config.ControllerSource(result.Identifier, contribution); ok {
+		if reconciler, ok := l.config.ControllerSource(result, contribution); ok {
 			if err := l.config.Controllers.Register(result.Name, contribution, reconciler); err != nil {
 				l.config.Logger.Error("extension controller did not register",
 					"component", result.Name, "controller", contribution.ID, "error", err)

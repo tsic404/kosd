@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/approval"
 	"github.com/tsic404/kosd/pkg/controllerbackend"
 	"github.com/tsic404/kosd/pkg/markers"
 )
@@ -41,11 +43,46 @@ type ControllerBackendOptions struct {
 	// are the only source of the shared class delete exception; a declaration
 	// request without a matching approval grants nothing (ADR-059).
 	Approvals []ControllerApproval
+	// SharedClassDeleteApprovals is the strict ADM-C-71 startup argument.
+	SharedClassDeleteApprovals *approval.Input
 	// Artifacts resolves a component's package reference to its bytes.
 	Artifacts ArtifactSource
 	// Now overrides the clock that stamps each reconciled registration entry;
 	// nil uses time.Now.
 	Now func() time.Time
+	// approvalData carries the validated ledger and diagnostics rendered into
+	// the run registration in shared-approval mode.
+	approvalData map[string]string
+	// excludeComponents keeps a component whose old enablement is still being
+	// stopped out of this round's rendered backends, so a revocation round
+	// never writes the replacement before the old account and workload are
+	// confirmed gone (KOSD-C-111, KOSD-C-127).
+	excludeComponents map[string]bool
+	// sharedApprovals marks a round whose shared-class delete decisions are
+	// owned by the approval round; an absent grant is then reported through
+	// the approval diagnostics instead of a backend declaration problem
+	// (KOSD-C-126).
+	sharedApprovals bool
+	// grantApplications are the approved application namespaces observed to
+	// exist for this round, so a vanished or unobservable namespace only
+	// affects itself. Revocation keeps the full Applications list so a grant
+	// in a temporarily unreadable namespace is still withdrawn (KOSD-C-126,
+	// KOSD-C-127).
+	grantApplications []string
+	// approvalRevision is the accepted approval revision this round renders
+	// into its authorization objects. Stamping it makes a new revision rewrite
+	// every object that still carries an older one, so a stale round's pending
+	// update fails the server's resourceVersion precondition (KOSD-C-127).
+	approvalRevision string
+}
+
+// grantableApplications are the application namespaces this round may render
+// grants into.
+func (o ControllerBackendOptions) grantableApplications() []string {
+	if o.grantApplications != nil {
+		return o.grantApplications
+	}
+	return o.Applications
 }
 
 // ControllerApproval is one installation approval of a controller backend. It
@@ -54,12 +91,18 @@ type ControllerBackendOptions struct {
 // ADR-059 single-object delete exception applies. A changed package digest
 // therefore revokes the old approval (KOSD-C-107, KOSD-C-108).
 type ControllerApproval struct {
+	// Component is the target SystemComponent when the approval came from the
+	// six-field installation input; empty keeps the legacy package-wide form.
+	Component string
 	// Digest is the verified package digest in its sha256:<hex> wire form.
 	Digest string
 	// Controller is the declared controller ID.
 	Controller string
 	// SharedClassDelete lists the approved class grants.
 	SharedClassDelete []SharedClassDeleteApproval
+	// ServiceAccount is the dedicated account of the enablement this grant
+	// belongs to. Empty keeps the legacy component-derived account name.
+	ServiceAccount string
 }
 
 // SharedClassDeleteApproval is one approved namespaced shared class and the
@@ -117,15 +160,136 @@ func ReconcileControllerBackends(ctx context.Context, client dynamic.Interface, 
 	if install == "" {
 		install = options.Namespace
 	}
+	snapshot, err := readApprovalSnapshot(ctx, client, options.Namespace)
+	if err != nil {
+		return err
+	}
+	sharedMode := options.SharedClassDeleteApprovals != nil || snapshot.hasLedgerData
+	var round *approvalRound
+	basis := approvalBasisOf(snapshot)
+	guard := func() error { return nil }
+	registrationGuard := guard
+	if sharedMode {
+		if token := snapshotFence(snapshot); token != "" {
+			if !approvalFenceExpired(token, controllerBackendClock(options)()) {
+				return errors.New("another approval round is applying authorization")
+			}
+			if err := clearApprovalFence(ctx, client, options.Namespace, token); err != nil {
+				return err
+			}
+			snapshot, err = readApprovalSnapshot(ctx, client, options.Namespace)
+			if err != nil {
+				return err
+			}
+			// A contender may have taken the fence between our clear and this
+			// read; never overwrite a live round's fence (KOSD-C-127).
+			if snapshotFence(snapshot) != "" {
+				return errors.New("another approval round is applying authorization")
+			}
+			basis = approvalBasisOf(snapshot)
+		}
+		round, err = prepareApprovalRound(ctx, client, options, snapshot)
+		if err != nil {
+			return err
+		}
+		defer round.releaseWriteFence()
+		options.grantApplications = round.existingApplications()
+		if round.ledger != nil {
+			options.approvalRevision = round.ledger.LastAcceptedRevision
+		}
+		registrationGuard = func() error {
+			current, err := readApprovalSnapshot(ctx, client, options.Namespace)
+			if err != nil {
+				return err
+			}
+			if basis.matches(current) {
+				return nil
+			}
+			candidate := basis
+			candidate.resourceVersion = current.resourceVersion
+			if candidate.matches(current) {
+				basis = approvalBasisOf(current)
+				return nil
+			}
+			return errors.New("the run registration changed after this round was prepared")
+		}
+		guard = func() error {
+			if err := round.ensureWriteFence(&basis); err != nil {
+				return err
+			}
+			return requireApprovalBasis(ctx, client, options.Namespace, basis)
+		}
+		if round.ledgerWrite {
+			if err := round.ensureWriteFence(&basis); err != nil {
+				return err
+			}
+			// Invalidate every existing authorization target before the new
+			// revision reaches lastAcceptedRevision. A stale round that already
+			// passed its last guard still sends an Update conditioned only on
+			// the target's resourceVersion; bumping it first makes the API
+			// server refuse that commit once the switch is visible
+			// (KOSD-C-127).
+			if err := invalidateAuthorizationTargetsBeforeAcceptance(ctx, client, options, install, round, &basis, guard); err != nil {
+				return err
+			}
+			next, err := persistApprovalData(ctx, client, options.Namespace, basis, round.ledgerData())
+			if err != nil {
+				return err
+			}
+			basis = next
+			round.ledgerWrite = false
+			round.newBindings = nil
+		}
+		if len(round.retire) > 0 {
+			confirmed, err := revokeRetiredApprovals(ctx, client, options, install, round, &basis, guard)
+			if err != nil {
+				return err
+			}
+			if !confirmed {
+				round.blockReplacements()
+				return settleBlockedRound(ctx, client, options, install, round, &basis, registrationGuard)
+			}
+			round.confirmRevocations()
+			next, err := persistApprovalData(ctx, client, options.Namespace, basis, round.ledgerData())
+			if err != nil {
+				return err
+			}
+			basis = next
+		} else if len(round.newBindings) > 0 {
+			next, err := persistApprovalData(ctx, client, options.Namespace, basis, round.ledgerData())
+			if err != nil {
+				return err
+			}
+			basis = next
+		}
+		options.Approvals = round.grants
+		options.approvalData = round.configData()
+		options.sharedApprovals = true
+		// Persist the semantic rejections before any object write, so a later
+		// apply failure cannot swallow them (KOSD-C-126).
+		diagnostics := approval.DiagnosticsJSON(round.mergedDiagnostics(round.diags))
+		if diagnostics != snapshot.data[approval.DiagnosticsKey] {
+			next, err := persistApprovalData(ctx, client, options.Namespace, basis, map[string]string{
+				approval.DiagnosticsKey: diagnostics,
+			})
+			if err != nil {
+				return err
+			}
+			basis = next
+		}
+	}
 	step, err := controllerBackendStepFor(ctx, client, options, install)
 	if err != nil {
 		return err
+	}
+	if sharedMode {
+		step.spec.ApprovalData = options.approvalData
 	}
 	for _, document := range step.documents {
 		if registrationDocument(document) {
 			continue
 		}
-		if err := applyControllerBackendDocument(ctx, client, document); err != nil {
+		if err := applyControllerBackendDocument(ctx, client, document, guard); err != nil {
 			return err
 		}
 	}
@@ -134,15 +298,51 @@ func ReconcileControllerBackends(ctx context.Context, client dynamic.Interface, 
 		// runs after them and before the registration entry claims a backend
 		// is runnable (KOSD-C-107, KOSD-C-110). A refused or failed check
 		// records the backend unverified instead of aborting the round.
-		granted := append([]string{options.Namespace}, options.Applications...)
+		granted := append([]string{options.Namespace}, options.grantableApplications()...)
 		for index := range step.spec.Backends {
-			verified, unverifiable, problem := controllerPermissionsVerified(ctx, client, step.spec.Backends[index], granted)
+			backend := step.spec.Backends[index]
+			if round != nil {
+				verified, unverifiable, problem := controllerBasePermissionsVerified(ctx, client, backend, granted)
+				round.recordBase(backend, verified, unverifiable, problem)
+				for _, entry := range round.grantKeys {
+					if entry.Component != backend.Component || entry.Controller != backend.Controller {
+						continue
+					}
+					allowed, unanswered, problem := verifyEntryDeletePermission(ctx, client, backend, entry)
+					round.recordEntry(entry, allowed, unanswered, problem)
+				}
+				continue
+			}
+			verified, unverifiable, problem := controllerPermissionsVerified(ctx, client, backend, granted)
 			step.spec.Backends[index].PermissionsVerified = verified
 			step.spec.Backends[index].PermissionsUnverifiable = unverifiable
 			if problem != "" {
 				step.spec.Backends[index].PermissionsProblem = problem
 			}
 		}
+	}
+	if sharedMode {
+		if _, err := round.finalize(); err != nil {
+			return err
+		}
+		for index := range step.spec.Backends {
+			backend := &step.spec.Backends[index]
+			verified, unverifiable, problem := round.backendProblem(*backend)
+			backend.PermissionsVerified = verified
+			backend.PermissionsUnverifiable = unverifiable
+			backend.PermissionsProblem = problem
+		}
+		data := round.configData()
+		step.spec.ApprovalData = data
+		next, err := persistApprovalData(ctx, client, options.Namespace, basis, data)
+		if err != nil {
+			return err
+		}
+		basis = next
+	} else {
+		step.spec.ApprovalData = options.approvalData
+	}
+	if len(step.spec.Backends) > 0 || sharedMode {
 		rendered, err := controllerbackend.Documents(step.spec)
 		if err != nil {
 			return fmt.Errorf("render controller registrations: %w", err)
@@ -153,11 +353,430 @@ func ReconcileControllerBackends(ctx context.Context, client dynamic.Interface, 
 		if !registrationDocument(document) {
 			continue
 		}
-		if err := applyControllerBackendDocument(ctx, client, document); err != nil {
+		documentGuard := registrationGuard
+		if sharedMode && document.Object.GetName() == controllerbackend.ControllerRuntimeConfigMap {
+			documentGuard = approvalRegistrationGuard(ctx, client, options.Namespace, step.spec.ApprovalData, &basis)
+		}
+		if err := applyControllerBackendDocument(ctx, client, document, documentGuard); err != nil {
 			return err
 		}
 	}
-	return revokeControllerBackendObjects(ctx, client, options, install, step)
+	if sharedMode && round != nil && round.ledger != nil {
+		for _, binding := range round.ledger.Bindings {
+			if binding.ServiceAccount != "" {
+				step.accounts[binding.ServiceAccount] = true
+			}
+		}
+	}
+	return revokeControllerBackendObjects(ctx, client, options, install, step, guard, nil)
+}
+
+// approvalRegistrationGuard admits the round's own registration write as the
+// new basis, but only when the stored approval fields are exactly what this
+// round rendered; another revision written in between still refuses the round
+// and leaves its undo to compare the object it wrote (KOSD-C-127).
+func approvalRegistrationGuard(ctx context.Context, client dynamic.Interface, namespace string, expected map[string]string, basis *approvalBasis) func() error {
+	written := approvalBasis{exists: true, values: map[string]string{}, fence: expected[approvalFenceKey]}
+	for _, key := range approvalConfigKeys {
+		if value, ok := expected[key]; ok {
+			written.values[key] = value
+		}
+	}
+	preWrite := true
+	return func() error {
+		if preWrite {
+			preWrite = false
+			return requireApprovalBasis(ctx, client, namespace, *basis)
+		}
+		snapshot, err := readApprovalSnapshot(ctx, client, namespace)
+		if err != nil {
+			return err
+		}
+		if !written.matches(snapshot) {
+			return fmt.Errorf("the run registration changed after this round was prepared")
+		}
+		*basis = approvalBasisOf(snapshot)
+		return nil
+	}
+}
+
+// controllerBasePermissionsVerified checks the write/status/read grants of one
+// backend. Shared-class delete is verified per approval entry instead, so a
+// non-delete permission failure is never reported as a delete denial
+// (KOSD-C-107, KOSD-C-126).
+func controllerBasePermissionsVerified(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, namespaces []string) (bool, bool, string) {
+	if len(backend.Manages) == 0 && len(backend.Observes) == 0 && len(backend.Reads) == 0 {
+		return false, false, ""
+	}
+	if backend.PermissionsProblem != "" {
+		return false, false, backend.PermissionsProblem
+	}
+	for _, class := range backend.Manages {
+		if class.Exclusive {
+			for _, verb := range []string{"create", "update", "patch"} {
+				if ok, unverifiable, problem := verifyPermission(ctx, client, backend, class, "", verb, classNamespaces(class, namespaces)); !ok {
+					return false, unverifiable, problem
+				}
+			}
+		}
+		if class.Status {
+			for _, verb := range []string{"update", "patch"} {
+				if ok, unverifiable, problem := verifyPermission(ctx, client, backend, class, "status", verb, classNamespaces(class, namespaces)); !ok {
+					return false, unverifiable, problem
+				}
+			}
+		}
+	}
+	type readCheck struct {
+		class      controllerbackend.Class
+		namespaces []string
+	}
+	checks := make([]readCheck, 0, len(backend.Reads))
+	seenReads := map[string]bool{}
+	for _, class := range backend.Reads {
+		key := class.Group + "/" + class.Resource + "/" + fmt.Sprint(class.Namespaced)
+		if seenReads[key] {
+			continue
+		}
+		seenReads[key] = true
+		checks = append(checks, readCheck{class: class, namespaces: readClassNamespaces(class, namespaces)})
+	}
+	for _, check := range checks {
+		for _, verb := range controllerReadVerbs {
+			if ok, unverifiable, problem := verifyPermission(ctx, client, backend, check.class, "", verb, check.namespaces); !ok {
+				return false, unverifiable, problem
+			}
+		}
+	}
+	return true, false, ""
+}
+
+// verifyEntryDeletePermission asks the API server whether the approval's exact
+// account may delete its group, resource and namespace (KOSD-C-125,
+// KOSD-C-126). Only that one question decides the entry's delete diagnostic.
+func verifyEntryDeletePermission(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, entry approval.Entry) (bool, bool, string) {
+	class := controllerbackend.Class{Group: entry.Group, Resource: entry.Resource, Namespaced: true}
+	allowed, answered := permissionIn(ctx, client, backend, class, "", "delete", entry.Namespace)
+	if !answered {
+		return false, true, ""
+	}
+	if allowed {
+		return true, false, ""
+	}
+	return false, false, approval.CodePermissionDenied + ": 缺少 " + entry.Group + "/" + entry.Resource +
+		" 的 delete 授权（命名空间 " + entry.Namespace + "）"
+}
+
+// revokeRetiredApprovals withdraws every old binding's delete grant and stops
+// an old enablement whose replacement is pending. It reports whether the old
+// account's delete was confirmed denied on every retired scope and, for a
+// terminated enablement, the old workload and credential were confirmed gone
+// (KOSD-C-111, KOSD-C-127). A deletion request alone is not confirmation.
+func revokeRetiredApprovals(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, install string, round *approvalRound, basis *approvalBasis, guard func() error) (bool, error) {
+	activeOptions := options
+	activeOptions.Approvals = round.activeGrants()
+	activeOptions.approvalData = round.configData()
+	activeOptions.excludeComponents = round.stoppedComps
+	activeOptions.sharedApprovals = true
+	step, err := controllerBackendStepFor(ctx, client, activeOptions, install)
+	if err != nil {
+		return false, err
+	}
+	// A stopped enablement's objects are revoked by name even when no backend
+	// document names them any more.
+	for _, binding := range round.retire {
+		step.accounts[binding.ServiceAccount] = true
+	}
+	if round.ledger != nil {
+		for _, binding := range round.ledger.Bindings {
+			if binding.ServiceAccount != "" {
+				step.accounts[binding.ServiceAccount] = true
+			}
+		}
+	}
+	if err := guard(); err != nil {
+		return false, err
+	}
+	for _, document := range step.documents {
+		if registrationDocument(document) {
+			continue
+		}
+		if err := applyControllerBackendDocument(ctx, client, document, guard); err != nil {
+			return false, err
+		}
+	}
+	// The retiring workload stays observable until its termination is
+	// confirmed; its delete grant, credentials and identity are withdrawn
+	// immediately (KOSD-C-111, KOSD-C-127).
+	keepDeployments := map[string]bool{}
+	for _, binding := range round.retire {
+		if !round.retireRetainsBackend(binding) {
+			keepDeployments[binding.ServiceAccount] = true
+		}
+	}
+	if err := revokeControllerBackendObjects(ctx, client, activeOptions, install, step, guard, keepDeployments); err != nil {
+		return false, err
+	}
+	confirmed := true
+	for _, binding := range round.retire {
+		if err := guard(); err != nil {
+			return false, err
+		}
+		allowed, answered := permissionIn(ctx, client, controllerbackend.Backend{
+			Namespace: options.Namespace, ServiceAccount: binding.ServiceAccount,
+		}, controllerbackend.Class{Group: binding.Entry.Group, Resource: binding.Entry.Resource, Namespaced: true},
+			"", "delete", binding.Entry.Namespace)
+		if !answered || allowed {
+			confirmed = false
+			continue
+		}
+		if round.retireRetainsBackend(binding) {
+			continue
+		}
+		if !binding.StopConfirmed {
+			stopped, err := stopRetiredWorkload(ctx, client, options.Namespace, binding.ServiceAccount, guard)
+			if err != nil {
+				return false, err
+			}
+			if !stopped {
+				confirmed = false
+				continue
+			}
+			round.markStopConfirmed(binding)
+			next, err := persistApprovalData(ctx, client, options.Namespace, *basis, round.ledgerData())
+			if err != nil {
+				return false, err
+			}
+			*basis = next
+		}
+		if err := deleteRetiredWorkload(ctx, client, options.Namespace, binding.ServiceAccount, guard); err != nil {
+			return false, err
+		}
+		absent, err := oldEnablementAbsent(ctx, client, options, binding)
+		if err != nil {
+			return false, err
+		}
+		if !absent {
+			confirmed = false
+		}
+	}
+	return confirmed, nil
+}
+
+// retireRetainsBackend reports whether another active approval still runs the
+// same backend enablement. A shrink keeps that backend running and only loses
+// the retired scope's delete grant; any other change stops the old enablement.
+func (r *approvalRound) retireRetainsBackend(binding approval.Binding) bool {
+	identity := r.serviceAccountIdentity(binding.ServiceAccount)
+	if !identity.known || identity.uid == "" || binding.ServiceAccountUID != identity.uid {
+		return false
+	}
+	for key := range r.active {
+		entry := r.entryPermNames[key]
+		component := r.components[entry.Component]
+		if component == nil {
+			continue
+		}
+		if entry.Component == binding.Entry.Component &&
+			entry.Controller == binding.Controller &&
+			binding.ComponentUID == component.uid &&
+			binding.PackageDigest == entry.PackageDigest &&
+			binding.ServiceAccount != "" {
+			if active, ok := r.bindingFor(key); ok && active.ServiceAccount == binding.ServiceAccount {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stopRetiredWorkload scales a retiring Deployment to zero and confirms the
+// controller reported no remaining replicas for the current generation. An
+// object that is already gone without that observation is not confirmation
+// (KOSD-C-111).
+func stopRetiredWorkload(ctx context.Context, client dynamic.Interface, namespace, serviceAccount string, guard func() error) (bool, error) {
+	resource := client.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}).Namespace(namespace)
+	object, err := resource.Get(ctx, serviceAccount, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	replicas, found, err := unstructured.NestedInt64(object.Object, "spec", "replicas")
+	if err != nil {
+		return false, err
+	}
+	if !found || replicas != 0 {
+		desired := object.DeepCopy()
+		if err := unstructured.SetNestedField(desired.Object, int64(0), "spec", "replicas"); err != nil {
+			return false, err
+		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				return false, err
+			}
+		}
+		updated, err := resource.Update(ctx, desired, metav1.UpdateOptions{FieldManager: InstallerServiceAccount})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		object = updated
+	}
+	generation := object.GetGeneration()
+	observed, observedFound, err := unstructured.NestedInt64(object.Object, "status", "observedGeneration")
+	if err != nil || !observedFound || observed < generation {
+		return false, nil
+	}
+	// The API omits zero-valued integer status fields, so a missing replicas
+	// count is zero. terminatingReplicas is a feature-gated optional pointer
+	// field: absent may mean the API did not report the observation, not that
+	// zero pods are terminating. Stop is confirmed only when the field is
+	// present and zero and every other replica count is absent or zero.
+	current, currentFound, err := unstructured.NestedInt64(object.Object, "status", "replicas")
+	if err != nil || (currentFound && current != 0) {
+		return false, nil
+	}
+	terminating, terminatingFound, err := unstructured.NestedInt64(object.Object, "status", "terminatingReplicas")
+	if err != nil || !terminatingFound || terminating != 0 {
+		return false, nil
+	}
+	for _, field := range []string{"updatedReplicas", "readyReplicas", "availableReplicas", "unavailableReplicas"} {
+		value, fieldFound, err := unstructured.NestedInt64(object.Object, "status", field)
+		if err != nil {
+			return false, err
+		}
+		if fieldFound && value != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// deleteRetiredWorkload removes the Deployment object after its termination
+// has been confirmed.
+func deleteRetiredWorkload(ctx context.Context, client dynamic.Interface, namespace, serviceAccount string, guard func() error) error {
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	object, err := controllerBackendResource(client, gvr, namespace).Get(ctx, serviceAccount, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read controller backend deployments %s/%s: %w", namespace, serviceAccount, err)
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
+	return deleteObject(ctx, client, gvr, namespace, serviceAccount, deletePreconditions(object))
+}
+
+// oldEnablementAbsent reads back the objects a stopped enablement owned. The
+// loop only treats the old instance as stopped when every one of them is gone.
+func oldEnablementAbsent(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, binding approval.Binding) (bool, error) {
+	checks := []struct {
+		gvr       schema.GroupVersionResource
+		namespace string
+		name      string
+	}{
+		{schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, options.Namespace, binding.ServiceAccount},
+		{schema.GroupVersionResource{Version: "v1", Resource: "services"}, options.Namespace, binding.ServiceAccount},
+		{schema.GroupVersionResource{Version: "v1", Resource: "serviceaccounts"}, options.Namespace, binding.ServiceAccount},
+		{schema.GroupVersionResource{Version: "v1", Resource: "secrets"}, options.Namespace, binding.ServiceAccount + "-client"},
+		{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}, "", binding.ServiceAccount},
+		{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}, "", binding.ServiceAccount},
+	}
+	namespaces := append([]string{options.Namespace}, options.Applications...)
+	for _, namespace := range namespaces {
+		checks = append(checks,
+			struct {
+				gvr       schema.GroupVersionResource
+				namespace string
+				name      string
+			}{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}, namespace, binding.ServiceAccount},
+			struct {
+				gvr       schema.GroupVersionResource
+				namespace string
+				name      string
+			}{schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}, namespace, binding.ServiceAccount},
+		)
+	}
+	for _, check := range checks {
+		object, err := controllerBackendResource(client, check.gvr, check.namespace).Get(ctx, check.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("read controller backend %s %s/%s: %w", check.gvr.Resource, check.namespace, check.name, err)
+		}
+		// RBAC binds the account by name, so a same-name rebuild still
+		// matches the old RoleBinding until revocation; the ledger identifies
+		// this enablement by UID. Once the binding is revoked and the
+		// same-username SAR is denied, a same-name account with another UID
+		// is not the retired enablement and must not keep its retirement
+		// open (KOSD-C-127).
+		if check.gvr.Resource == "serviceaccounts" && binding.ServiceAccountUID != "" &&
+			object.GetUID() != "" && string(object.GetUID()) != binding.ServiceAccountUID {
+			continue
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+// settleBlockedRound persists the round's diagnostics and registration while
+// the old enablement's revocation is unconfirmed. No replacement workload or
+// delete grant is enabled and affected backends stay unconfirmed
+// (KOSD-C-111, KOSD-C-127).
+func settleBlockedRound(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, install string, round *approvalRound, basis *approvalBasis, guard func() error) error {
+	blockedOptions := options
+	blockedOptions.Approvals = round.grants
+	blockedOptions.approvalData = round.configData()
+	blockedOptions.sharedApprovals = true
+	step, err := controllerBackendStepFor(ctx, client, blockedOptions, install)
+	if err != nil {
+		return err
+	}
+	if _, err := round.finalize(); err != nil {
+		return err
+	}
+	for index := range step.spec.Backends {
+		backend := &step.spec.Backends[index]
+		if round.blockedComps[backend.Component] {
+			backend.PermissionsVerified = false
+			backend.PermissionsUnverifiable = true
+			backend.PermissionsProblem = ReasonControllerStopUnconfirmed
+			continue
+		}
+		verified, unverifiable, problem := round.backendProblem(*backend)
+		backend.PermissionsVerified = verified
+		backend.PermissionsUnverifiable = unverifiable
+		backend.PermissionsProblem = problem
+	}
+	data := round.configData()
+	step.spec.ApprovalData = data
+	next, err := persistApprovalData(ctx, client, options.Namespace, *basis, data)
+	if err != nil {
+		return err
+	}
+	*basis = next
+	rendered, err := controllerbackend.Documents(step.spec)
+	if err != nil {
+		return fmt.Errorf("render controller registrations: %w", err)
+	}
+	for _, document := range rendered {
+		if !registrationDocument(document) {
+			continue
+		}
+		if err := applyControllerBackendDocument(ctx, client, document, guard); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // controllerReadVerbs are the verbs the read grants carry; the permission check
@@ -277,8 +896,12 @@ func verifyPermission(ctx context.Context, client dynamic.Interface, backend con
 			if namespace != "" {
 				scope = "命名空间 " + namespace
 			}
-			return false, false, fmt.Sprintf("缺少 %s/%s%s 的 %s 授权（%s）", class.Group, class.Resource,
+			message := fmt.Sprintf("缺少 %s/%s%s 的 %s 授权（%s）", class.Group, class.Resource,
 				subresourceSuffix(subresource), verb, scope)
+			if verb == "delete" && subresource == "" {
+				message = approval.CodePermissionDenied + ": " + message
+			}
+			return false, false, message
 		}
 	}
 	return true, false, ""
@@ -348,16 +971,22 @@ func permissionIn(ctx context.Context, client dynamic.Interface, backend control
 // (KOSD-C-102, KOSD-C-106).
 func controllerBackendStepFor(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, install string) (controllerBackendStep, error) {
 	step := controllerBackendStep{desired: map[objectKey]bool{}, accounts: map[string]bool{}, known: map[string]bool{}, held: map[string]bool{}}
-	backends, err := declaredControllerBackends(ctx, client, options.Artifacts, options.Namespace, install, step.held, options.Approvals, options.Applications)
+	existingRegistrations, existingBindings, err := storedBackendEntries(ctx, client, options.Namespace)
+	if err != nil {
+		return step, err
+	}
+	applications := options.grantableApplications()
+	backends, err := declaredControllerBackends(ctx, client, options.Artifacts, options.Namespace, install, step.held, options.Approvals, applications, options.excludeComponents, options.sharedApprovals)
 	if err != nil {
 		return step, err
 	}
 	spec := controllerbackend.Spec{
 		Namespace:    options.Namespace,
 		Install:      install,
-		Applications: options.Applications,
+		Applications: applications,
 		Backends:     backends,
 		ObservedAt:   controllerBackendClock(options)(),
+		ApprovalData: options.approvalData,
 	}
 	// The entry material is reused when the installation already holds it, so
 	// a round without backends does not rotate the control plane's identity.
@@ -371,9 +1000,15 @@ func controllerBackendStepFor(ctx context.Context, client dynamic.Interface, opt
 		// binding fingerprint and every workload's mounted material.
 		spec.Backends[index].ClientCertificate = storedCertificate(ctx, client, options.Namespace, spec.Backends[index].ServiceAccount+"-client")
 	}
-	existingRegistrations, existingBindings, err := storedBackendEntries(ctx, client, options.Namespace)
-	if err != nil {
-		return step, err
+	for _, registration := range existingRegistrations {
+		if !step.held[registration.Component] || (registration.Install != "" && registration.Install != install) {
+			continue
+		}
+		for _, binding := range existingBindings {
+			if (binding.Install == "" || binding.Install == install) && binding.Controller == registration.Controller {
+				step.held[binding.ServiceAccount] = true
+			}
+		}
 	}
 	for _, entry := range existingBindings {
 		if entry.ServiceAccount == "" || (entry.Install != "" && entry.Install != install) {
@@ -406,6 +1041,11 @@ func controllerBackendStepFor(ctx context.Context, client dynamic.Interface, opt
 	// certificate behind the workload that already mounted the first one.
 	if err := adoptIssuedCertificates(&spec, documents); err != nil {
 		return step, err
+	}
+	if options.approvalRevision != "" {
+		for index := range documents {
+			documents[index] = stampGrantRevision(documents[index], options.approvalRevision)
+		}
 	}
 	step.spec = spec
 	step.documents = documents
@@ -537,7 +1177,7 @@ func retainedBackendEntries(registrations []controllerbackend.RetainedRegistrati
 		if entry.Install != "" && entry.Install != install {
 			continue
 		}
-		if held[entry.Component+"-controller"] {
+		if held[entry.Component] || held[entry.Component+"-controller"] {
 			retainedRegistrations = append(retainedRegistrations, entry)
 		}
 	}
@@ -602,7 +1242,7 @@ func storedBindings(ctx context.Context, configMaps dynamic.ResourceInterface) (
 // does not serve is refused rather than guessed. The accounts of components
 // whose package cannot be verified are reported as held, so the revocation
 // step leaves them alone (KOSD-C-102).
-func declaredControllerBackends(ctx context.Context, client dynamic.Interface, artifacts ArtifactSource, namespace, install string, held map[string]bool, approvals []ControllerApproval, applications []string) ([]controllerbackend.Backend, error) {
+func declaredControllerBackends(ctx context.Context, client dynamic.Interface, artifacts ArtifactSource, namespace, install string, held map[string]bool, approvals []ControllerApproval, applications []string, excluded map[string]bool, sharedApprovals bool) ([]controllerbackend.Backend, error) {
 	plural, known := api.ResourceName("SystemComponent")
 	if !known {
 		return nil, fmt.Errorf("no resource name for SystemComponent")
@@ -621,6 +1261,9 @@ func declaredControllerBackends(ctx context.Context, client dynamic.Interface, a
 		if err != nil || attribution != markers.AttributionManaged {
 			continue
 		}
+		if excluded[object.GetName()] {
+			continue
+		}
 		// A component whose contributions are withdrawn runs no backend; the
 		// revocation step removes what it had (KOSD-C-111).
 		phase, _, err := unstructured.NestedString(object.Object, "status", "phase")
@@ -632,10 +1275,11 @@ func declaredControllerBackends(ctx context.Context, client dynamic.Interface, a
 			// An unreadable declaration is not a withdrawal: its backends stay
 			// exactly as they are until the package verifies again
 			// (KOSD-C-102).
+			held[object.GetName()] = true
 			held[object.GetName()+"-controller"] = true
 			continue
 		}
-		backends = append(backends, controllerBackendsOf(object.GetName(), declaration, digest, namespace, install, approvals, installationNamespaces)...)
+		backends = append(backends, controllerBackendsOfMode(object.GetName(), string(object.GetUID()), declaration, digest, namespace, install, approvals, installationNamespaces, sharedApprovals)...)
 	}
 	sort.Slice(backends, func(left, right int) bool {
 		if backends[left].ServiceAccount != backends[right].ServiceAccount {
@@ -653,8 +1297,11 @@ func declaredControllerBackends(ctx context.Context, client dynamic.Interface, a
 // KOSD-C-110). Each managed class is classified as exclusive or shared, and
 // the ADR-059 delete exception is granted only where the declaration requests
 // it and the independent installation approval matches (KOSD-C-107).
-func controllerBackendsOf(component string, declaration Loaded, digest, namespace, install string, approvals []ControllerApproval, installationNamespaces []string) []controllerbackend.Backend {
-	serviceAccount := component + "-controller"
+func controllerBackendsOf(component, componentUID string, declaration Loaded, digest, namespace, install string, approvals []ControllerApproval, installationNamespaces []string) []controllerbackend.Backend {
+	return controllerBackendsOfMode(component, componentUID, declaration, digest, namespace, install, approvals, installationNamespaces, false)
+}
+
+func controllerBackendsOfMode(component, componentUID string, declaration Loaded, digest, namespace, install string, approvals []ControllerApproval, installationNamespaces []string, sharedApprovals bool) []controllerbackend.Backend {
 	served := make(map[schema.GroupKind]controllerbackend.Class, len(declaration.Contributions.ObjectClasses))
 	classes := make(map[schema.GroupKind]ObjectClass, len(declaration.Contributions.ObjectClasses))
 	for _, class := range declaration.Contributions.ObjectClasses {
@@ -673,7 +1320,8 @@ func controllerBackendsOf(component string, declaration Loaded, digest, namespac
 		if !managed || !observed {
 			continue
 		}
-		deleteGrants, problems := sharedClassDeleteGrants(controller, declaration, digest, approvals, installationNamespaces)
+		serviceAccount := approvedServiceAccount(approvals, component, digest, controller.ID)
+		deleteGrants, problems := sharedClassDeleteGrants(component, controller, declaration, digest, serviceAccount, approvals, installationNamespaces, sharedApprovals)
 		for index := range manages {
 			resolved := manages[index]
 			class, ok := classes[schema.GroupKind{Group: resolved.Group, Kind: resolved.Kind}]
@@ -687,6 +1335,7 @@ func controllerBackendsOf(component string, declaration Loaded, digest, namespac
 		}
 		backends = append(backends, controllerbackend.Backend{
 			Component:          component,
+			ComponentUID:       componentUID,
 			Identifier:         declaration.Identifier,
 			Controller:         controller.ID,
 			Group:              declaration.APIGroup,
@@ -694,6 +1343,7 @@ func controllerBackendsOf(component string, declaration Loaded, digest, namespac
 			Observes:           observes,
 			Reads:              readClasses(declaration, served, installationNamespaces),
 			Image:              controller.Runtime.Image,
+			PackageDigest:      digest,
 			Endpoint:           "https://" + serviceAccount + "." + namespace + ".svc:8443",
 			ServiceAccount:     serviceAccount,
 			Namespace:          namespace,
@@ -701,6 +1351,24 @@ func controllerBackendsOf(component string, declaration Loaded, digest, namespac
 		})
 	}
 	return backends
+}
+
+// approvedServiceAccount returns the dedicated account this controller's
+// approved enablement runs as. A legacy approval without an explicit account
+// keeps the component-derived name (KOSD-C-127).
+func approvedServiceAccount(approvals []ControllerApproval, component, digest, controller string) string {
+	for _, approval := range approvals {
+		if approval.Digest != digest || approval.Controller != controller {
+			continue
+		}
+		if approval.Component != "" && approval.Component != component {
+			continue
+		}
+		if approval.ServiceAccount != "" {
+			return approval.ServiceAccount
+		}
+	}
+	return component + "-controller"
 }
 
 // classIsExclusive reports whether a class's main resource is written only by
@@ -734,7 +1402,7 @@ func classIsExclusive(declaration Loaded, class ObjectClass) bool {
 // requests with the installation approvals and the installation namespaces
 // (KOSD-C-107). Every invalid or unapproved request becomes one diagnostic and
 // grants nothing; the backend stays unready.
-func sharedClassDeleteGrants(controller Controller, declaration Loaded, digest string, approvals []ControllerApproval, installationNamespaces []string) (map[string][]string, []string) {
+func sharedClassDeleteGrants(component string, controller Controller, declaration Loaded, digest, serviceAccount string, approvals []ControllerApproval, installationNamespaces []string, sharedApprovals bool) (map[string][]string, []string) {
 	grants := map[string][]string{}
 	var problems []string
 	runtime := controller.Runtime
@@ -802,9 +1470,14 @@ func sharedClassDeleteGrants(controller Controller, declaration Loaded, digest s
 			continue
 		}
 		seen[label] = true
-		namespaces := approvedDeleteNamespaces(approvals, digest, controller.ID, request.Group, request.Resource, installation)
+		namespaces := approvedDeleteNamespaces(approvals, component, digest, controller.ID, serviceAccount, request.Group, request.Resource, installation)
 		if len(namespaces) == 0 {
-			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 没有与包摘要和控制器匹配的安装批准及获准命名空间")
+			// In shared-approval mode the approval round owns the decision and
+			// records the per-entry diagnostic; the declaration itself is not
+			// at fault for an absent grant (KOSD-C-126).
+			if !sharedApprovals {
+				problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 没有与包摘要和控制器匹配的安装批准及获准命名空间")
+			}
 			continue
 		}
 		grants[label] = namespaces
@@ -814,11 +1487,17 @@ func sharedClassDeleteGrants(controller Controller, declaration Loaded, digest s
 
 // approvedDeleteNamespaces intersects the matching installation approval's
 // namespaces with the namespaces the installation approved (KOSD-C-107).
-func approvedDeleteNamespaces(approvals []ControllerApproval, digest, controller, group, resource string, installation map[string]bool) []string {
+func approvedDeleteNamespaces(approvals []ControllerApproval, component, digest, controller, serviceAccount, group, resource string, installation map[string]bool) []string {
 	seen := map[string]bool{}
 	var namespaces []string
 	for _, approval := range approvals {
 		if approval.Digest != digest || approval.Controller != controller {
+			continue
+		}
+		if approval.Component != "" && approval.Component != component {
+			continue
+		}
+		if approval.ServiceAccount != "" && approval.ServiceAccount != serviceAccount {
 			continue
 		}
 		for _, grant := range approval.SharedClassDelete {
@@ -1031,7 +1710,10 @@ func documentKey(document controllerbackend.Document) objectKey {
 // does not rewrite certificates or workloads every tick; a changed shape is
 // replaced, so a narrowed declaration takes effect instead of drifting
 // (KOSD-C-108).
-func applyControllerBackendDocument(ctx context.Context, client dynamic.Interface, document controllerbackend.Document) error {
+func applyControllerBackendDocument(ctx context.Context, client dynamic.Interface, document controllerbackend.Document, guard func() error) error {
+	if authorizationDocument(document) {
+		return applyAuthorizationDocument(ctx, client, document, guard)
+	}
 	writable := controllerBackendResource(client, document.GVR, document.Object.GetNamespace())
 	existing, err := writable.Get(ctx, document.Object.GetName(), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -1048,8 +1730,20 @@ func applyControllerBackendDocument(ctx context.Context, client dynamic.Interfac
 			}
 			return fmt.Errorf("%s %s is missing; re-run the installation to recreate it", document.GVR.Resource, document.Object.GetName())
 		}
-		if _, err := writable.Create(ctx, document.Object.DeepCopy(), metav1.CreateOptions{FieldManager: InstallerServiceAccount}); err != nil {
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		written, err := writable.Create(ctx, document.Object.DeepCopy(), metav1.CreateOptions{FieldManager: InstallerServiceAccount})
+		if err != nil {
 			return fmt.Errorf("create %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
+		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				undoControllerBackendWrite(ctx, client, document.GVR, document.Object.GetNamespace(), document.Object.GetName(), nil, written)
+				return err
+			}
 		}
 		return nil
 	}
@@ -1062,16 +1756,362 @@ func applyControllerBackendDocument(ctx context.Context, client dynamic.Interfac
 		return nil
 	}
 	updated.SetResourceVersion(existing.GetResourceVersion())
-	if _, err := writable.Update(ctx, updated, metav1.UpdateOptions{FieldManager: InstallerServiceAccount}); err != nil {
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
+	written, err := writable.Update(ctx, updated, metav1.UpdateOptions{FieldManager: InstallerServiceAccount})
+	if err != nil {
 		return fmt.Errorf("update %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
 	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			undoControllerBackendWrite(ctx, client, document.GVR, document.Object.GetNamespace(), document.Object.GetName(), existing, written)
+			return err
+		}
+	}
 	return nil
+}
+
+// approvalGrantRevisionAnnotation marks an authorization object with the
+// accepted approval revision it carries. A newer revision renders a different
+// value, so reconciliation rewrites the object even when its rules are
+// unchanged and invalidates any older round's pending update (KOSD-C-127).
+const approvalGrantRevisionAnnotation = "kos.tsic.top/approval-revision"
+
+// approvalGrantBumpAnnotation counts how often acceptance advanced this
+// authorization object. The revision annotation alone cannot prove a write
+// after an earlier attempt that stamped the same revision and then failed to
+// persist the ledger; the counter changes on every attempt so the retry still
+// advances resourceVersion and refuses a stale round's pending Update
+// (KOSD-C-127).
+const approvalGrantBumpAnnotation = "kos.tsic.top/approval-revision-bump"
+
+// authorizationDocument reports whether a rendered object grants permissions:
+// an RBAC Role, ClusterRole, RoleBinding or ClusterRoleBinding. These are the
+// objects whose writes must be committed only while the round's fence holds.
+func authorizationDocument(document controllerbackend.Document) bool {
+	if document.GVR.Group != "rbac.authorization.k8s.io" || document.GVR.Version != "v1" {
+		return false
+	}
+	switch document.GVR.Resource {
+	case "roles", "rolebindings", "clusterroles", "clusterrolebindings":
+		return true
+	}
+	return false
+}
+
+// stampGrantRevision returns the document with the round's accepted revision
+// recorded on its authorization objects.
+func stampGrantRevision(document controllerbackend.Document, revision string) controllerbackend.Document {
+	if revision == "" || !authorizationDocument(document) {
+		return document
+	}
+	object := document.Object.DeepCopy()
+	annotations := object.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[approvalGrantRevisionAnnotation] = revision
+	object.SetAnnotations(annotations)
+	document.Object = object
+	return document
+}
+
+// invalidateAuthorizationTargetsBeforeAcceptance bumps the revision annotation
+// on every existing authorization object a previous round could still be
+// updating, before the new revision is persisted as lastAcceptedRevision.
+// A stale round that already passed its last guard has only the target's
+// resourceVersion as its commit condition; once a new revision is accepted,
+// its pending Update must therefore find the target already advanced
+// (KOSD-C-127). The shape and rules stay as they were: revocation and new
+// grants still run after the new revision is registered.
+func invalidateAuthorizationTargetsBeforeAcceptance(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, install string, round *approvalRound, basis *approvalBasis, guard func() error) error {
+	revision := options.approvalRevision
+	if revision == "" {
+		return nil
+	}
+	pre := options
+	pre.Approvals = round.grants
+	pre.approvalData = round.configData()
+	pre.excludeComponents = round.stoppedComps
+	pre.sharedApprovals = true
+	step, err := controllerBackendStepFor(ctx, client, pre, install)
+	if err != nil {
+		return err
+	}
+	keys := map[objectKey]bool{}
+	for _, document := range step.documents {
+		if authorizationDocument(document) {
+			keys[documentKey(document)] = true
+		}
+	}
+	accounts := map[string]bool{}
+	for account := range step.accounts {
+		accounts[account] = true
+	}
+	for account := range step.known {
+		accounts[account] = true
+	}
+	if round.ledger != nil {
+		for _, binding := range round.ledger.Bindings {
+			if binding.ServiceAccount != "" {
+				accounts[binding.ServiceAccount] = true
+			}
+		}
+	}
+	for _, gvr := range []schema.GroupVersionResource{
+		{Group: "apps", Version: "v1", Resource: "deployments"},
+		{Version: "v1", Resource: "serviceaccounts"},
+	} {
+		list, err := client.Resource(gvr).Namespace(options.Namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: controllerbackend.ControllerBackendLabel + "=true",
+		})
+		if err != nil {
+			return fmt.Errorf("list controller backend %s: %w", gvr.Resource, err)
+		}
+		for index := range list.Items {
+			if belongsToInstall(&list.Items[index], install) {
+				accounts[list.Items[index].GetName()] = true
+			}
+		}
+	}
+	namespaces := append([]string{}, options.Namespace)
+	namespaces = append(namespaces, options.Applications...)
+	if round.ledger != nil {
+		for _, binding := range round.ledger.Bindings {
+			if binding.Entry.Namespace != "" {
+				namespaces = append(namespaces, binding.Entry.Namespace)
+			}
+		}
+	}
+	seenNamespaces := map[string]bool{}
+	for _, namespace := range namespaces {
+		if namespace == "" || seenNamespaces[namespace] {
+			continue
+		}
+		seenNamespaces[namespace] = true
+		for account := range accounts {
+			keys[objectKey{resource: "roles", namespace: namespace, name: account}] = true
+			keys[objectKey{resource: "rolebindings", namespace: namespace, name: account}] = true
+		}
+	}
+	for account := range accounts {
+		keys[objectKey{resource: "clusterroles", name: account}] = true
+		keys[objectKey{resource: "clusterrolebindings", name: account}] = true
+	}
+	ordered := make([]objectKey, 0, len(keys))
+	for key := range keys {
+		ordered = append(ordered, key)
+	}
+	sort.Slice(ordered, func(left, right int) bool {
+		if ordered[left].resource != ordered[right].resource {
+			return ordered[left].resource < ordered[right].resource
+		}
+		if ordered[left].namespace != ordered[right].namespace {
+			return ordered[left].namespace < ordered[right].namespace
+		}
+		return ordered[left].name < ordered[right].name
+	})
+	for _, key := range ordered {
+		if err := bumpAuthorizationTargetRevision(ctx, client, install, key, revision, guard); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bumpAuthorizationTargetRevision advances one install-owned authorization
+// object's revision annotation so an old round's resourceVersion-conditioned
+// Update is refused by the API server.
+func bumpAuthorizationTargetRevision(ctx context.Context, client dynamic.Interface, install string, key objectKey, revision string, guard func() error) error {
+	gvr := controllerBackendGVR(key.resource)
+	writable := controllerBackendResource(client, gvr, key.namespace)
+	for attempt := 0; attempt < 3; attempt++ {
+		existing, err := writable.Get(ctx, key.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read controller backend %s %s/%s: %w", key.resource, key.namespace, key.name, err)
+		}
+		if existing.GetLabels()[controllerbackend.ControllerBackendLabel] != "true" || !belongsToInstall(existing, install) {
+			return nil
+		}
+		annotations := map[string]string{}
+		for name, value := range existing.GetAnnotations() {
+			annotations[name] = value
+		}
+		annotations[approvalGrantRevisionAnnotation] = revision
+		bump, _ := strconv.ParseInt(annotations[approvalGrantBumpAnnotation], 10, 64)
+		annotations[approvalGrantBumpAnnotation] = strconv.FormatInt(bump+1, 10)
+		updated := existing.DeepCopy()
+		updated.SetAnnotations(annotations)
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		written, err := writable.Update(ctx, updated, metav1.UpdateOptions{FieldManager: InstallerServiceAccount})
+		if apierrors.IsConflict(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("update %s %s/%s: %w", key.resource, key.namespace, key.name, err)
+		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				undoControllerBackendWrite(ctx, client, gvr, key.namespace, key.name, existing, written)
+				return err
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("update %s %s/%s: the object kept changing underneath the round", key.resource, key.namespace, key.name)
+}
+
+// inertAuthorizationObject renders the shape that carries no permission: a
+// Role or ClusterRole without rules, and a RoleBinding or ClusterRoleBinding
+// without subjects. The round creates this placeholder before its last check
+// and then activates it with a resourceVersion-conditioned update, so a
+// takeover that already rewrote or removed the placeholder makes the update
+// fail instead of committing the old grant (KOSD-C-127).
+func inertAuthorizationObject(object *unstructured.Unstructured) *unstructured.Unstructured {
+	inert := object.DeepCopy()
+	switch object.GetKind() {
+	case "Role", "ClusterRole":
+		unstructured.RemoveNestedField(inert.Object, "rules")
+	case "RoleBinding", "ClusterRoleBinding":
+		unstructured.RemoveNestedField(inert.Object, "subjects")
+	}
+	return inert
+}
+
+// applyAuthorizationDocument writes one RBAC grant behind the round's commit
+// fence. An object that already exists is replaced through its observed
+// resourceVersion; a missing one is first created inert and only then
+// activated by a resourceVersion-conditioned update. Once a newer revision has
+// been accepted, its round has rewritten the object (new revision annotation)
+// or revoked it, so the stale update is rejected by the API server rather than
+// applied and withdrawn afterwards (KOSD-C-127).
+func applyAuthorizationDocument(ctx context.Context, client dynamic.Interface, document controllerbackend.Document, guard func() error) error {
+	writable := controllerBackendResource(client, document.GVR, document.Object.GetNamespace())
+	for attempt := 0; attempt < 3; attempt++ {
+		existing, err := writable.Get(ctx, document.Object.GetName(), metav1.GetOptions{})
+		if err == nil {
+			updated := document.Object.DeepCopy()
+			carryServerFields(existing, updated)
+			if sameObjectShape(existing, updated) {
+				return nil
+			}
+			updated.SetResourceVersion(existing.GetResourceVersion())
+			if guard != nil {
+				if err := guard(); err != nil {
+					return err
+				}
+			}
+			written, err := writable.Update(ctx, updated, metav1.UpdateOptions{FieldManager: InstallerServiceAccount})
+			if err != nil {
+				return fmt.Errorf("update %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
+			}
+			if guard != nil {
+				if err := guard(); err != nil {
+					undoControllerBackendWrite(ctx, client, document.GVR, document.Object.GetNamespace(), document.Object.GetName(), existing, written)
+					return err
+				}
+			}
+			return nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("read %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
+		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				return err
+			}
+		}
+		created, err := writable.Create(ctx, inertAuthorizationObject(document.Object), metav1.CreateOptions{FieldManager: InstallerServiceAccount})
+		if apierrors.IsAlreadyExists(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("create %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
+		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				undoControllerBackendWrite(ctx, client, document.GVR, document.Object.GetNamespace(), document.Object.GetName(), nil, created)
+				return err
+			}
+		}
+		final := document.Object.DeepCopy()
+		carryServerFields(created, final)
+		final.SetResourceVersion(created.GetResourceVersion())
+		written, err := writable.Update(ctx, final, metav1.UpdateOptions{FieldManager: InstallerServiceAccount})
+		if err != nil {
+			undoControllerBackendWrite(ctx, client, document.GVR, document.Object.GetNamespace(), document.Object.GetName(), nil, created)
+			return fmt.Errorf("update %s %s: %w", document.GVR.Resource, document.Object.GetName(), err)
+		}
+		if guard != nil {
+			if err := guard(); err != nil {
+				undoControllerBackendWrite(ctx, client, document.GVR, document.Object.GetNamespace(), document.Object.GetName(), nil, written)
+				return err
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("apply %s %s: the object kept changing underneath the round", document.GVR.Resource, document.Object.GetName())
+}
+
+// undoControllerBackendWrite withdraws a write the round made just before it
+// observed that a newer approval revision had been accepted, so a stale round
+// cannot leave its old authorization behind (KOSD-C-127). previous is nil when
+// the write created the object.
+func undoControllerBackendWrite(ctx context.Context, client dynamic.Interface, gvr schema.GroupVersionResource, namespace, name string, previous, written *unstructured.Unstructured) {
+	resource := controllerBackendResource(client, gvr, namespace)
+	current, err := resource.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return
+	}
+	if !sameWrittenObject(current, written) {
+		return
+	}
+	if previous == nil {
+		_ = resource.Delete(ctx, name, deleteOptionsFor(written))
+		return
+	}
+	restored := previous.DeepCopy()
+	restored.SetResourceVersion(current.GetResourceVersion())
+	_, _ = resource.Update(ctx, restored, metav1.UpdateOptions{FieldManager: InstallerServiceAccount})
+}
+
+// sameWrittenObject reports whether the stored object is still the write this
+// round made, so a newer round's object is never rolled back.
+func sameWrittenObject(current, written *unstructured.Unstructured) bool {
+	if written == nil {
+		return false
+	}
+	if written.GetUID() != "" || current.GetUID() != "" {
+		if written.GetUID() != current.GetUID() {
+			return false
+		}
+	}
+	if written.GetResourceVersion() != "" {
+		return current.GetResourceVersion() == written.GetResourceVersion()
+	}
+	if current.GetResourceVersion() != "" {
+		return false
+	}
+	return sameObjectShape(current, written)
 }
 
 // carryServerFields copies the fields the API server assigns and refuses to
 // change into the rendered object, so an update replaces the installation's
 // shape without rewriting an address.
 func carryServerFields(existing, updated *unstructured.Unstructured) {
+	if uid := existing.GetUID(); uid != "" {
+		updated.SetUID(uid)
+	}
 	if updated.GetKind() != "Service" {
 		return
 	}
@@ -1099,11 +2139,19 @@ func sameObjectShape(existing, updated *unstructured.Unstructured) bool {
 		unstructured.RemoveNestedField(object.Object, "metadata", "generation")
 		unstructured.RemoveNestedField(object.Object, "metadata", "managedFields")
 		unstructured.RemoveNestedField(object.Object, "metadata", "selfLink")
+		annotations := object.GetAnnotations()
 		if object.GetKind() == "Deployment" {
 			// The deployment controller owns this revision stamp; it is not
 			// part of the shape the installation rendered.
-			annotations := object.GetAnnotations()
 			delete(annotations, "deployment.kubernetes.io/revision")
+		}
+		// The acceptance bump counter is a write-fence stamp, not part of the
+		// rendered shape; without dropping it a stable round would rewrite
+		// every authorization object on each tick.
+		delete(annotations, approvalGrantBumpAnnotation)
+		if len(annotations) == 0 {
+			object.SetAnnotations(nil)
+		} else {
 			object.SetAnnotations(annotations)
 		}
 		stripServerNulls(object.Object)
@@ -1148,7 +2196,7 @@ func controllerBackendResource(client dynamic.Interface, gvr schema.GroupVersion
 // ClusterRoles, so those objects are addressed by the names a backend account
 // implies and read back before deletion; only Deployments and ServiceAccounts
 // are listed, which their grant allows (KOSD-C-115).
-func revokeControllerBackendObjects(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, install string, step controllerBackendStep) error {
+func revokeControllerBackendObjects(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, install string, step controllerBackendStep, guard func() error, keepDeployments map[string]bool) error {
 	namespace := options.Namespace
 	accounts := map[string]bool{}
 	for account := range step.accounts {
@@ -1177,6 +2225,9 @@ func revokeControllerBackendObjects(ctx context.Context, client dynamic.Interfac
 			}
 		}
 	}
+	// Revocation enumerates every declared application namespace, including
+	// ones whose probe is temporarily unreadable, so an issued grant cannot
+	// stay behind unseen (KOSD-C-126, KOSD-C-127).
 	grantNamespaces := append([]string{namespace}, options.Applications...)
 	for account := range accounts {
 		if step.held[account] {
@@ -1200,7 +2251,10 @@ func revokeControllerBackendObjects(ctx context.Context, client dynamic.Interfac
 			if step.desired[candidate] {
 				continue
 			}
-			if err := revokeControllerBackendObject(ctx, client, install, candidate); err != nil {
+			if candidate.resource == "deployments" && keepDeployments[candidate.name] {
+				continue
+			}
+			if err := revokeControllerBackendObject(ctx, client, install, candidate, guard); err != nil {
 				return err
 			}
 		}
@@ -1212,7 +2266,7 @@ func revokeControllerBackendObjects(ctx context.Context, client dynamic.Interfac
 // and belongs to this install instance. Reading it first is what keeps an
 // object another writer owns, or another instance's object of the same name,
 // from being deleted.
-func revokeControllerBackendObject(ctx context.Context, client dynamic.Interface, install string, key objectKey) error {
+func revokeControllerBackendObject(ctx context.Context, client dynamic.Interface, install string, key objectKey, guard func() error) error {
 	gvr := controllerBackendGVR(key.resource)
 	writable := controllerBackendResource(client, gvr, key.namespace)
 	object, err := writable.Get(ctx, key.name, metav1.GetOptions{})
@@ -1225,7 +2279,12 @@ func revokeControllerBackendObject(ctx context.Context, client dynamic.Interface
 	if object.GetLabels()[controllerbackend.ControllerBackendLabel] != "true" || !belongsToInstall(object, install) {
 		return nil
 	}
-	return deleteObject(ctx, client, gvr, key.namespace, key.name)
+	if guard != nil {
+		if err := guard(); err != nil {
+			return err
+		}
+	}
+	return deleteObject(ctx, client, gvr, key.namespace, key.name, deletePreconditions(object))
 }
 
 // controllerBackendGVR resolves the resource one revoked object lives under.
@@ -1248,10 +2307,43 @@ func belongsToInstall(object *unstructured.Unstructured, install string) bool {
 	return !found || value == "" || value == install
 }
 
+// deletePreconditions pins a delete to the exact object instance that was
+// read, so a late revocation cannot remove an object a newer round wrote
+// under the same name (KOSD-C-127).
+func deletePreconditions(object *unstructured.Unstructured) metav1.Preconditions {
+	preconditions := metav1.Preconditions{}
+	if object == nil {
+		return preconditions
+	}
+	if uid := object.GetUID(); uid != "" {
+		value := uid
+		preconditions.UID = &value
+	}
+	if resourceVersion := object.GetResourceVersion(); resourceVersion != "" {
+		value := resourceVersion
+		preconditions.ResourceVersion = &value
+	}
+	return preconditions
+}
+
+// deleteOptionsFor renders the delete options for one read object.
+func deleteOptionsFor(object *unstructured.Unstructured) metav1.DeleteOptions {
+	options := metav1.DeleteOptions{}
+	preconditions := deletePreconditions(object)
+	if preconditions.UID != nil || preconditions.ResourceVersion != nil {
+		options.Preconditions = &preconditions
+	}
+	return options
+}
+
 // deleteObject removes one object, treating an object already gone as success
 // so a repeated round converges.
-func deleteObject(ctx context.Context, client dynamic.Interface, gvr schema.GroupVersionResource, namespace, name string) error {
-	if err := controllerBackendResource(client, gvr, namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+func deleteObject(ctx context.Context, client dynamic.Interface, gvr schema.GroupVersionResource, namespace, name string, preconditions metav1.Preconditions) error {
+	options := metav1.DeleteOptions{}
+	if preconditions.UID != nil || preconditions.ResourceVersion != nil {
+		options.Preconditions = &preconditions
+	}
+	if err := controllerBackendResource(client, gvr, namespace).Delete(ctx, name, options); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete controller backend %s %s/%s: %w", gvr.Resource, namespace, name, err)
 	}
 	return nil

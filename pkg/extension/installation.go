@@ -125,7 +125,10 @@ type Request struct {
 
 // ComponentResult is what the install pipeline concluded about one component.
 type ComponentResult struct {
-	Name       string
+	Name string
+	// UID is the SystemComponent identity this result was evaluated for; a
+	// same-name rebuild is a different enablement (KOSD-C-127).
+	UID        string
 	Generation int64
 	Identifier string
 	Version    string
@@ -219,7 +222,7 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 	identifiers := map[string]string{}
 
 	for _, request := range ordered {
-		result := &ComponentResult{Name: request.Name, Generation: request.Generation}
+		result := &ComponentResult{Name: request.Name, UID: request.UID, Generation: request.Generation}
 		outcomes[request.Name] = result
 		order = append(order, request.Name)
 		if request.IsAdopted {

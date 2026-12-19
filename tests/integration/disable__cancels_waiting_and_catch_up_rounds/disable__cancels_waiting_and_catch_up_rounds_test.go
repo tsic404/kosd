@@ -82,8 +82,8 @@ func TestDisable__cancels_waiting_and_catch_up_rounds(t *testing.T) {
 	}
 
 	recorder := harness.NewRecordedController()
-	source := func(identifier string, contribution extension.Controller) (reconcile.Reconciler, bool) {
-		if identifier == gammaExtension {
+	source := func(result extension.ComponentResult, contribution extension.Controller) (reconcile.Reconciler, bool) {
+		if result.Identifier == gammaExtension {
 			return recorder, true
 		}
 		return nil, false

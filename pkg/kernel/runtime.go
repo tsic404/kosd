@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/approval"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/reconcile"
 )
@@ -57,12 +58,22 @@ const (
 type ControllerRegistration struct {
 	// Component is the SystemComponent object that declares the controller.
 	Component string `json:"component"`
+	// ComponentUID is the SystemComponent identity this registration describes;
+	// a same-name rebuild is a different enablement (KOSD-C-127).
+	ComponentUID string `json:"componentUID,omitempty"`
 	// Identifier is the extension identifier the declaration belongs to.
 	Identifier string `json:"identifier"`
 	// Controller is the declared controller ID.
 	Controller string `json:"controller"`
 	// Install names the install instance the backend was started for.
 	Install string `json:"install"`
+	// PackageDigest is the verified package digest of the enablement this
+	// entry describes; the kernel matches it to the current approval binding
+	// so an older enablement's evidence cannot serve a replacement
+	// (KOSD-C-110, KOSD-C-116).
+	PackageDigest string `json:"packageDigest,omitempty"`
+	// ServiceAccount is the dedicated account the enablement runs as.
+	ServiceAccount string `json:"serviceAccount,omitempty"`
 	// Endpoint is the backend's private HTTPS base URL.
 	Endpoint string `json:"endpoint"`
 	// CABundle is the PEM bundle that signs the backend certificate, as PEM or
@@ -158,6 +169,8 @@ type RuntimeManager struct {
 	registrations   []ControllerRegistration
 	registrationsAt time.Time
 	registrationErr error
+	ledger          *approval.Ledger
+	ledgerErr       error
 	certificate     *tls.Certificate
 	evidence        map[string]controllerEvidence
 	classes         map[schema.GroupKind]extension.ObjectClass
@@ -253,6 +266,8 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 			m.registrations = nil
 			m.registrationsAt = now
 			m.registrationErr = nil
+			m.ledger = nil
+			m.ledgerErr = nil
 			m.evidence = map[string]controllerEvidence{}
 		} else {
 			m.registrationErr = fmt.Errorf("read %s/%s: %w", api.SystemNamespace, ControllerRuntimeConfigMap, err)
@@ -268,6 +283,10 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 			m.mu.Unlock()
 			return
 		}
+	}
+	ledger, _, ledgerErr := approval.ParseLedger(configMap.Data)
+	if ledgerErr != nil {
+		ledger = nil
 	}
 	var certificate *tls.Certificate
 	var certificateErr error
@@ -300,6 +319,8 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 	m.registrations = registrations
 	m.registrationsAt = now
 	m.registrationErr = nil
+	m.ledger = ledger
+	m.ledgerErr = ledgerErr
 	m.certificate = certificate
 	m.evidence = evidence
 	m.mu.Unlock()
@@ -324,7 +345,7 @@ func (m *RuntimeManager) ControllerReady(ctx context.Context, result extension.C
 	unserved, unservedErr := m.unservedClasses(ctx, result.Contributions.ObjectClasses, controllers)
 	var chosen runtimeVerdict
 	for index, contribution := range controllers {
-		verdict := m.controllerVerdict(result.Identifier, contribution, unserved, unservedErr)
+		verdict := m.controllerVerdict(result, contribution, unserved, unservedErr)
 		if index == 0 || verdictRank(verdict) > verdictRank(chosen) {
 			chosen = verdict
 		}
@@ -387,7 +408,8 @@ func (m *RuntimeManager) stopVerdict(result extension.ComponentResult) (runtimeV
 
 // controllerVerdict concludes one declared controller without performing a
 // business write.
-func (m *RuntimeManager) controllerVerdict(identifier string, contribution extension.Controller, unserved map[extension.GroupKind]string, unservedErr error) runtimeVerdict {
+func (m *RuntimeManager) controllerVerdict(result extension.ComponentResult, contribution extension.Controller, unserved map[extension.GroupKind]string, unservedErr error) runtimeVerdict {
+	identifier := result.Identifier
 	if contribution.Runtime == nil || strings.TrimSpace(contribution.Runtime.Image) == "" {
 		return runtimeVerdict{
 			controller: contribution.ID,
@@ -424,6 +446,12 @@ func (m *RuntimeManager) controllerVerdict(identifier string, contribution exten
 	}
 	verdict, registration, found := m.probeVerdict(identifier, contribution.ID)
 	verdict.controller = contribution.ID
+	if found {
+		if gated, handled := m.enablementVerdict(result.Name, result.UID, result.Digest, registration, contribution.ID); handled {
+			gated.controller = contribution.ID
+			return gated
+		}
+	}
 	if found && verdict.status == metav1.ConditionTrue && !registration.PermissionsVerified {
 		message := "安装未确认控制器权限覆盖声明（KOSD-C-107）"
 		if registration.PermissionsProblem != "" {
@@ -445,6 +473,128 @@ func (m *RuntimeManager) controllerVerdict(identifier string, contribution exten
 		}
 	}
 	return verdict
+}
+
+// enablementVerdict refuses readiness evidence that cannot be matched to the
+// current approval enablement in the run-registration ledger. In the window
+// after a new revision is accepted but before the old enablement's revocation
+// and stop are confirmed, the registration still names the old package and
+// account; its fresh probe evidence must not make the replacement ready
+// (KOSD-C-110, KOSD-C-116, KOSD-C-127).
+func (m *RuntimeManager) enablementVerdict(component, componentUID, digest string, registration ControllerRegistration, controller string) (runtimeVerdict, bool) {
+	m.mu.Lock()
+	ledger := m.ledger
+	ledgerErr := m.ledgerErr
+	m.mu.Unlock()
+	if ledgerErr != nil {
+		return runtimeVerdict{
+			status:  metav1.ConditionUnknown,
+			reason:  extension.ReasonControllerUnobserved,
+			message: "无法核实控制器当前启用：" + ledgerErr.Error(),
+		}, true
+	}
+	if component != "" && registration.Component != "" && registration.Component != component {
+		return runtimeVerdict{
+			status:  metav1.ConditionUnknown,
+			reason:  extension.ReasonControllerUnobserved,
+			message: "运行登记属于另一组件实例，无法核实当前启用",
+		}, true
+	}
+	if componentUID != "" && registration.ComponentUID != "" && registration.ComponentUID != componentUID {
+		return runtimeVerdict{
+			status:  metav1.ConditionUnknown,
+			reason:  extension.ReasonControllerStopUnconfirmed,
+			message: "运行登记仍属于旧组件实例，旧启用的撤权与停止尚未确认",
+		}, true
+	}
+	if ledger == nil {
+		return runtimeVerdict{}, false
+	}
+	if component == "" {
+		component = registration.Component
+	}
+	related := false
+	for _, entry := range ledger.Entries {
+		if entry.Component == component && entry.Controller == controller {
+			related = true
+			break
+		}
+	}
+	if !related {
+		for _, binding := range ledger.Bindings {
+			if binding.Entry.Component == component && binding.Controller == controller {
+				related = true
+				break
+			}
+		}
+	}
+	if !related {
+		return runtimeVerdict{}, false
+	}
+	if digest == "" {
+		digest = registration.PackageDigest
+	}
+	if digest != "" && registration.ServiceAccount != "" {
+		for _, entry := range ledger.Entries {
+			if entry.Component != component || entry.Controller != controller {
+				continue
+			}
+			if ledger.States[entry.CanonicalKey()] != approval.StateActive {
+				continue
+			}
+			if entry.PackageDigest != digest {
+				continue
+			}
+			if registration.PackageDigest != "" && registration.PackageDigest != entry.PackageDigest {
+				continue
+			}
+			if registration.ComponentUID != "" && registration.ComponentUID != componentUID {
+				continue
+			}
+			if bindingEnabledFor(ledger, entry, controller, registration.ServiceAccount, componentUID) {
+				return runtimeVerdict{}, false
+			}
+		}
+	}
+	for _, binding := range ledger.Bindings {
+		if binding.Entry.Component == component && binding.Controller == controller &&
+			binding.Enabled && !binding.StopConfirmed {
+			return runtimeVerdict{
+				status:  metav1.ConditionUnknown,
+				reason:  extension.ReasonControllerStopUnconfirmed,
+				message: "旧启用的撤权与停止尚未确认，不能报告替换项就绪",
+			}, true
+		}
+	}
+	return runtimeVerdict{
+		status:  metav1.ConditionUnknown,
+		reason:  extension.ReasonControllerUnobserved,
+		message: "无法核实控制器当前启用的共享类删除批准绑定",
+	}, true
+}
+
+// bindingEnabledFor reports whether the ledger carries an enabled binding for
+// one active entry, controller and dedicated account.
+func bindingEnabledFor(ledger *approval.Ledger, entry approval.Entry, controller, serviceAccount, componentUID string) bool {
+	for _, binding := range ledger.Bindings {
+		if !binding.Enabled || binding.StopConfirmed {
+			continue
+		}
+		if binding.Entry != entry || binding.Controller != controller {
+			continue
+		}
+		if binding.ComponentUID == "" || binding.ComponentUID != componentUID {
+			continue
+		}
+		if binding.PackageDigest != entry.PackageDigest {
+			continue
+		}
+		if binding.ServiceAccount == "" || binding.ServiceAccount != serviceAccount {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // probeVerdict reads the cached registration and evidence of one controller.
@@ -519,19 +669,22 @@ func (m *RuntimeManager) probeVerdict(identifier, controller string) (runtimeVer
 // returns false when the backend cannot currently serve, so the controller set
 // keeps the declaration unavailable and its objects project Unknown
 // (KOSD-C-110).
-func (m *RuntimeManager) Dispatch(identifier string, contribution extension.Controller) (reconcile.Reconciler, bool) {
+func (m *RuntimeManager) Dispatch(result extension.ComponentResult, contribution extension.Controller) (reconcile.Reconciler, bool) {
 	if m == nil || m.unsupported {
 		return nil, false
 	}
 	if contribution.Runtime == nil || strings.TrimSpace(contribution.Runtime.Image) == "" {
 		return nil, false
 	}
-	verdict, registration, found := m.probeVerdict(identifier, contribution.ID)
+	verdict, registration, found := m.probeVerdict(result.Identifier, contribution.ID)
 	// Dispatch reuses the readiness judgement, including the installation's
 	// permission confirmation: a backend that is reachable but not confirmed
 	// to cover the declared scope is unavailable, so its objects keep
 	// projecting Unknown and no trigger is delivered (KOSD-C-110).
 	if !found || verdict.status != metav1.ConditionTrue || !registration.PermissionsVerified {
+		return nil, false
+	}
+	if _, gated := m.enablementVerdict(result.Name, result.UID, result.Digest, registration, contribution.ID); gated {
 		return nil, false
 	}
 	m.mu.Lock()
