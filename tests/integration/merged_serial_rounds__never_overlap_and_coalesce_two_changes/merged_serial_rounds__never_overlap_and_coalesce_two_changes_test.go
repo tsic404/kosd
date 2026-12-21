@@ -129,8 +129,8 @@ func TestMergedSerialRounds__never_overlap_and_coalesce_two_changes(t *testing.T
 	betaSeen := newObservedState()
 	alpha.OnRound(func(_ context.Context, request reconcile.Request) { alphaSeen.record(cluster, request) })
 	beta.OnRound(func(_ context.Context, request reconcile.Request) { betaSeen.record(cluster, request) })
-	source := func(identifier string, contribution extension.Controller) (reconcile.Reconciler, bool) {
-		switch identifier {
+	source := func(result extension.ComponentResult, contribution extension.Controller) (reconcile.Reconciler, bool) {
+		switch result.Identifier {
 		case alphaExtension:
 			return alpha, true
 		case betaExtension:

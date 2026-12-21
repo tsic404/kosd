@@ -129,6 +129,9 @@ type Spec struct {
 	// retained registrations. They stay independent of the run registration
 	// and are withdrawn with it (KOSD-C-113, KOSD-C-116).
 	RetainedBindings []RetainedBinding
+	// ApprovalData carries the already-validated ledger and diagnostic values
+	// for the run registration document (KOSD-C-125, KOSD-C-126).
+	ApprovalData map[string]string
 }
 
 // RetainedRegistration is one stored run-registration entry a round keeps
@@ -136,12 +139,22 @@ type Spec struct {
 type RetainedRegistration struct {
 	// Component is the SystemComponent that declared the controller.
 	Component string
+	// ComponentUID is the SystemComponent identity the enablement belongs to;
+	// a same-name rebuild is a different enablement (KOSD-C-127).
+	ComponentUID string
 	// Identifier is the extension identifier the declaration belongs to.
 	Identifier string
 	// Controller is the declared controller ID.
 	Controller string
 	// Install names the install instance the backend belongs to.
 	Install string
+	// PackageDigest is the verified package digest of the enablement this
+	// entry describes, so the kernel can match it to the current approval
+	// binding instead of reusing an older enablement's evidence (KOSD-C-110,
+	// KOSD-C-116).
+	PackageDigest string
+	// ServiceAccount is the dedicated account the enablement runs as.
+	ServiceAccount string
 	// Endpoint is the backend's private HTTPS base URL.
 	Endpoint string
 	// CABundle is the base64-encoded trust anchor of the backend certificate.
@@ -200,6 +213,10 @@ type ReadGrant struct {
 type Backend struct {
 	// Component is the SystemComponent that declares the controller.
 	Component string
+	// ComponentUID is the SystemComponent identity the enablement belongs to;
+	// the kernel matches readiness evidence to the approval binding's UID
+	// (KOSD-C-127).
+	ComponentUID string
 	// Identifier is the extension identifier the declaration belongs to.
 	Identifier string
 	// Controller is the declared controller ID.
@@ -216,6 +233,10 @@ type Backend struct {
 	Reads []Class
 	// Image is the digest-pinned OCI reference the workload runs.
 	Image string
+	// PackageDigest is the verified package digest this backend was rendered
+	// for; the kernel matches it to the current approval binding (KOSD-C-110,
+	// KOSD-C-116).
+	PackageDigest string
 	// Endpoint is the private HTTPS base URL the kernel reaches.
 	Endpoint string
 	// ServiceAccount is the dedicated identity the workload runs as.
@@ -383,9 +404,12 @@ func Documents(spec Spec) ([]Document, error) {
 		documents = append(documents, backendAuthorization(backend, grantNamespaces(spec), backendLabels)...)
 		registrations = append(registrations, map[string]any{
 			"component":               backend.Component,
+			"componentUID":            backend.ComponentUID,
 			"identifier":              backend.Identifier,
 			"controller":              backend.Controller,
 			"install":                 spec.Install,
+			"packageDigest":           backend.PackageDigest,
+			"serviceAccount":          backend.ServiceAccount,
 			"endpoint":                backend.Endpoint,
 			"caBundle":                base64String(authority.certPEM),
 			"permissionsVerified":     backend.PermissionsVerified,
@@ -409,9 +433,12 @@ func Documents(spec Spec) ([]Document, error) {
 	for _, retained := range spec.RetainedRegistrations {
 		registrations = append(registrations, map[string]any{
 			"component":               retained.Component,
+			"componentUID":            retained.ComponentUID,
 			"identifier":              retained.Identifier,
 			"controller":              retained.Controller,
 			"install":                 retained.Install,
+			"packageDigest":           retained.PackageDigest,
+			"serviceAccount":          retained.ServiceAccount,
 			"endpoint":                retained.Endpoint,
 			"caBundle":                retained.CABundle,
 			"permissionsVerified":     retained.PermissionsVerified,
@@ -471,10 +498,14 @@ func Documents(spec Spec) ([]Document, error) {
 			},
 		}),
 	})
+	runtimeData := map[string]any{ControllerRuntimeConfigKey: registrations}
+	for key, value := range spec.ApprovalData {
+		runtimeData[key] = rawConfigValue(value)
+	}
 	documents = append(documents,
 		Document{
 			GVR:    schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
-			Object: configMap(ControllerRuntimeConfigMap, spec.Namespace, map[string]any{ControllerRuntimeConfigKey: registrations}, backendLabels),
+			Object: configMap(ControllerRuntimeConfigMap, spec.Namespace, runtimeData, backendLabels),
 		},
 		Document{
 			GVR:    schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
@@ -523,6 +554,10 @@ func backendDeployment(backend Backend, clientSecret string, backendLabels map[s
 		"metadata": map[string]any{"labels": backendLabels},
 		"spec": map[string]any{
 			"replicas": int64(1),
+			// A replacement must stop the old pods before the new ones start;
+			// a rolling update would let both instances run together
+			// (KOSD-C-111, KOSD-C-127).
+			"strategy": map[string]any{"type": "Recreate"},
 			"selector": map[string]any{"matchLabels": map[string]any{"app.kubernetes.io/name": backend.ServiceAccount}},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": map[string]any{
@@ -596,9 +631,16 @@ func backendDeployment(backend Backend, clientSecret string, backendLabels map[s
 }
 
 // configMap renders one installation-owned ConfigMap document.
+// rawConfigValue is a ConfigMap value already encoded as its final string.
+type rawConfigValue string
+
 func configMap(name, namespace string, data map[string]any, backendLabels map[string]any) *unstructured.Unstructured {
 	encoded := map[string]any{}
 	for key, value := range data {
+		if raw, ok := value.(rawConfigValue); ok {
+			encoded[key] = string(raw)
+			continue
+		}
 		serialized, err := jsonString(value)
 		if err != nil {
 			serialized = "[]"

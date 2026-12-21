@@ -37,6 +37,8 @@ var controllerBackendListKinds = map[schema.GroupVersionResource]string{
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}:           "RoleBindingList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}:           "ClusterRoleList",
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}:    "ClusterRoleBindingList",
+	{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}:   "CustomResourceDefinitionList",
+	{Version: "v1", Resource: "namespaces"}:                                                 "NamespaceList",
 }
 
 // registrationConfigMaps are the two documents the install command
@@ -646,7 +648,7 @@ func readScopeLoaded() Loaded {
 // the producer: the backend identity carries the declared read classes resolved
 // to exact resources, with the core class taken from the explicit table.
 func TestControllerBackendsOf__carries_the_declared_read_scope(t *testing.T) {
-	backends := controllerBackendsOf("kos-notification", readScopeLoaded(), "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
+	backends := controllerBackendsOf("kos-notification", "", readScopeLoaded(), "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
 	}
@@ -682,7 +684,7 @@ func TestControllerBackendsOf__grants_nothing_from_a_bare_group(t *testing.T) {
 		Contribution: "delivery",
 		ReadScope:    ReadScope{Groups: []string{"widgets.example.test", ""}},
 	}}
-	backends := controllerBackendsOf("kos-notification", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
+	backends := controllerBackendsOf("kos-notification", "", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
 	}
@@ -700,7 +702,7 @@ func TestControllerBackendsOf__keeps_an_unmapped_core_class_out(t *testing.T) {
 		Contribution: "delivery",
 		ReadScope:    ReadScope{Kinds: []GroupKind{{Kind: "Ingress"}, {Kind: "Policy"}}},
 	}}
-	backends := controllerBackendsOf("kos-notification", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
+	backends := controllerBackendsOf("kos-notification", "", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
 	}
@@ -756,7 +758,7 @@ func loadedDeclaration(t *testing.T, declaration Declaration) Loaded {
 // set is exclusive; a non-empty set and an omitted set are shared. Every
 // managed class carries the status subresource permission.
 func TestControllerBackendsOf__classifies_exclusive_and_shared(t *testing.T) {
-	backends := controllerBackendsOf("demo.classes", loadedDeclaration(t, controllerClassDeclaration("example.classes")),
+	backends := controllerBackendsOf("demo.classes", "", loadedDeclaration(t, controllerClassDeclaration("example.classes")),
 		"sha256:"+strings.Repeat("b", 64), "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
@@ -797,7 +799,7 @@ func TestControllerBackendsOf__grants_shared_delete_only_from_a_matching_approva
 			Namespaces: []string{"team-a", "team-b"},
 		}},
 	}
-	backends := controllerBackendsOf("demo.classes", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
+	backends := controllerBackendsOf("demo.classes", "", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
 		[]ControllerApproval{approval}, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
@@ -834,7 +836,7 @@ func TestControllerBackendsOf__grants_shared_delete_only_from_a_matching_approva
 	}
 	// A missing or mismatched approval grants no delete and keeps the backend
 	// unready (KOSD-C-108).
-	unapproved := controllerBackendsOf("demo.classes", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
+	unapproved := controllerBackendsOf("demo.classes", "", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
 		nil, []string{"kos-system", "team-a"})
 	if len(unapproved) != 1 || unapproved[0].PermissionsProblem == "" {
 		t.Fatalf("unapproved backend = %+v, want a permission problem", unapproved)
@@ -865,7 +867,7 @@ func TestControllerBackendsOf__revokes_the_grant_for_a_duplicate_delete_request(
 			Namespaces: []string{"team-a"},
 		}},
 	}
-	backends := controllerBackendsOf("demo.classes", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
+	backends := controllerBackendsOf("demo.classes", "", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
 		[]ControllerApproval{approval}, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
@@ -953,7 +955,7 @@ func TestControllerBackendsOf__keeps_declared_read_namespaces_in_role_and_check(
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			backends := controllerBackendsOf("demo.classes", test.reads, "", "kos-system", "install-1", nil, approved)
+			backends := controllerBackendsOf("demo.classes", "", test.reads, "", "kos-system", "install-1", nil, approved)
 			if len(backends) != 1 {
 				t.Fatalf("backends = %v, want one", backends)
 			}

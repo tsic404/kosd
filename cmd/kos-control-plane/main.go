@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/approval"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/install"
 	"github.com/tsic404/kosd/pkg/kernel"
@@ -75,8 +76,22 @@ func runAuthorizeReads(args []string) error {
 	executorNamespace := set.String("executor-namespace", api.SystemNamespace, "namespace the extension executor's identity lives in")
 	var applications repeatedFlag
 	set.Var(&applications, "application", "application namespace the installation approved for extension writes; repeatable")
+	var approvalArg approvalFlag
+	set.Var(&approvalArg, "shared-class-delete-approvals",
+		"canonical JSON object carrying the shared-class delete approval revision and entries")
 	if err := set.Parse(args); err != nil {
-		return err
+		if strings.Contains(err.Error(), approval.CodeInvalid) {
+			return err
+		}
+		return fmt.Errorf("%s: %w", approval.CodeInvalid, err)
+	}
+	var approvals *approval.Input
+	if approvalArg.set {
+		parsed, err := approval.ParseStartup(approvalArg.value)
+		if err != nil {
+			return fmt.Errorf("%s: %w", approval.CodeInvalid, err)
+		}
+		approvals = parsed
 	}
 	config, err := rest.InClusterConfig()
 	if err != nil {
@@ -89,12 +104,32 @@ func runAuthorizeReads(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return extension.RunReadGrantController(ctx, client, extension.ReadGrantOptions{
-		Namespace:         *namespace,
-		Interval:          *interval,
-		Artifacts:         extension.DirectoryArtifacts{Root: *packages},
-		Applications:      applications,
-		ExecutorNamespace: *executorNamespace,
+		Namespace:                  *namespace,
+		Interval:                   *interval,
+		Artifacts:                  extension.DirectoryArtifacts{Root: *packages},
+		Applications:               applications,
+		ExecutorNamespace:          *executorNamespace,
+		SharedClassDeleteApprovals: approvals,
 	})
+}
+
+// approvalFlag refuses a repeated approval parameter (KOSD-C-125, ADM-C-71).
+type approvalFlag struct {
+	set   bool
+	value string
+}
+
+// String implements flag.Value.
+func (f *approvalFlag) String() string { return f.value }
+
+// Set implements flag.Value.
+func (f *approvalFlag) Set(value string) error {
+	if f.set {
+		return approval.CodeError(approval.CodeInvalid, "shared-class-delete approvals may be given only once")
+	}
+	f.set = true
+	f.value = value
+	return nil
 }
 
 // repeatedFlag collects a flag that may be given more than once.

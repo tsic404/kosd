@@ -23,10 +23,11 @@ func backendSpec() Spec {
 		Applications: []string{"team-a"},
 		ObservedAt:   time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC),
 		Backends: []Backend{{
-			Component:  "kos-notification",
-			Identifier: "example.notification",
-			Controller: "delivery",
-			Group:      "notification.kos.tsic.top",
+			Component:    "kos-notification",
+			ComponentUID: "uid-kos-notification",
+			Identifier:   "example.notification",
+			Controller:   "delivery",
+			Group:        "notification.kos.tsic.top",
 			Manages: []Class{{
 				Group: "notification.kos.tsic.top", Kind: "Channel", Resource: "channels", Status: true,
 			}},
@@ -120,6 +121,9 @@ func TestDocuments__renders_the_backend_registration_and_binding(t *testing.T) {
 	if entry["install"] != "install-1" || entry["controller"] != "delivery" || entry["permissionsVerified"] != true {
 		t.Fatalf("registration = %v", entry)
 	}
+	if entry["componentUID"] != "uid-kos-notification" {
+		t.Fatalf("registration componentUID = %v, want uid-kos-notification", entry["componentUID"])
+	}
 	if entry["observedAt"] != "2026-12-08T12:00:00Z" {
 		t.Fatalf("observedAt = %v, want the round's instant", entry["observedAt"])
 	}
@@ -134,6 +138,22 @@ func TestDocuments__renders_the_backend_registration_and_binding(t *testing.T) {
 	}
 	if fingerprint, _ := bound[0]["certificateSHA256"].(string); len(fingerprint) != 64 {
 		t.Fatalf("certificateSHA256 = %q, want a hex digest", fingerprint)
+	}
+}
+
+// TestDocuments__renders_backend_deployment_with_recreate_strategy pins
+// KOSD-C-111/C-127: a backend Deployment must stop its old pod before starting
+// a replacement, so a rolling update cannot let two controller instances run
+// and write old authorizations together.
+func TestDocuments__renders_backend_deployment_with_recreate_strategy(t *testing.T) {
+	documents, err := Documents(backendSpec())
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	deployment := documentByName(t, documents, "Deployment", "kos-notification-controller")
+	strategy, found, err := unstructured.NestedString(deployment.Object.Object, "spec", "strategy", "type")
+	if err != nil || !found || strategy != "Recreate" {
+		t.Fatalf("deployment strategy = %q (found=%t err=%v), want Recreate", strategy, found, err)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/approval"
 	"github.com/tsic404/kosd/pkg/markers"
 )
 
@@ -164,6 +165,10 @@ type ReadGrantOptions struct {
 	// Approvals are the installation's independent controller approvals; they
 	// are the only source of the ADR-059 shared class delete exception.
 	Approvals []ControllerApproval
+	// SharedClassDeleteApprovals is the strict ADM-C-71 startup argument. Nil
+	// means the parameter was omitted; non-nil carries its own revision,
+	// including an explicit empty list.
+	SharedClassDeleteApprovals *approval.Input
 	// ExecutorNamespace is where the extension executor's identity lives.
 	ExecutorNamespace string
 	// Log records definition conflicts; nil discards them.
@@ -233,7 +238,19 @@ func ReconcileReadGrant(ctx context.Context, client dynamic.Interface, options R
 	if err != nil {
 		return err
 	}
-	namespaces := append([]string{options.Namespace}, options.Applications...)
+	// A declared namespace that is absent or whose probe cannot be answered
+	// only loses its own grants; it must not abort the definition, read-grant
+	// and controller-backend passes of this round (KOSD-C-126, KOSD-C-127).
+	grantable := make([]string, 0, len(options.Applications))
+	for _, namespace := range options.Applications {
+		if namespace == "" {
+			continue
+		}
+		if exists, known := probeNamespaceExists(ctx, client, namespace); known && exists {
+			grantable = append(grantable, namespace)
+		}
+	}
+	namespaces := append([]string{options.Namespace}, grantable...)
 	if err := ReconcileWriteGrants(ctx, client, installed, WriteGrantOptions{
 		Namespaces:        namespaces,
 		ExecutorNamespace: options.ExecutorNamespace,
@@ -245,10 +262,11 @@ func ReconcileReadGrant(ctx context.Context, client dynamic.Interface, options R
 	// loaded after the install command declares, and revokes the ones its
 	// declaration no longer names (ADR-051, KOSD-C-106, KOSD-C-111).
 	return ReconcileControllerBackends(ctx, client, ControllerBackendOptions{
-		Namespace:    options.Namespace,
-		Applications: options.Applications,
-		Approvals:    options.Approvals,
-		Artifacts:    options.Artifacts,
+		Namespace:                  options.Namespace,
+		Applications:               options.Applications,
+		Approvals:                  options.Approvals,
+		SharedClassDeleteApprovals: options.SharedClassDeleteApprovals,
+		Artifacts:                  options.Artifacts,
 	})
 }
 

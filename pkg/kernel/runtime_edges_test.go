@@ -96,7 +96,7 @@ func TestRuntimeManager__ANilManagerIsInert(t *testing.T) {
 	if condition := manager.ControllerReady(context.Background(), runtimeComponent()); condition != nil {
 		t.Fatalf("nil manager reported %+v", condition)
 	}
-	if reconciler, ok := manager.Dispatch("demo.widgets", runtimeComponent().Contributions.Controllers[0]); ok || reconciler != nil {
+	if reconciler, ok := manager.Dispatch(runtimeComponent(), runtimeComponent().Contributions.Controllers[0]); ok || reconciler != nil {
 		t.Fatalf("nil manager dispatched %v, %t", reconciler, ok)
 	}
 }
@@ -154,7 +154,7 @@ func TestRuntimeManagerDispatch__RefusesAnIncompleteBackend(t *testing.T) {
 	withoutRuntime := contribution
 	withoutRuntime.Runtime = nil
 	manager := runtimeManager(k8sfake.NewSimpleClientset(), nil, false, time.Now)
-	if reconciler, ok := manager.Dispatch("demo.widgets", withoutRuntime); ok || reconciler != nil {
+	if reconciler, ok := manager.Dispatch(runtimeComponent(), withoutRuntime); ok || reconciler != nil {
 		t.Fatal("a controller without a runtime declaration was dispatched")
 	}
 
@@ -170,17 +170,17 @@ func TestRuntimeManagerDispatch__RefusesAnIncompleteBackend(t *testing.T) {
 			observed: now, endpoint: "https://backend.test", status: metav1.ConditionTrue,
 		},
 	}
-	if reconciler, ok := manager.Dispatch("demo.widgets", contribution); ok || reconciler != nil {
+	if reconciler, ok := manager.Dispatch(runtimeComponent(), contribution); ok || reconciler != nil {
 		t.Fatal("a backend without a verified permission statement was dispatched")
 	}
 
 	manager.registrations[0].PermissionsVerified = true
-	if reconciler, ok := manager.Dispatch("demo.widgets", contribution); ok || reconciler != nil {
+	if reconciler, ok := manager.Dispatch(runtimeComponent(), contribution); ok || reconciler != nil {
 		t.Fatal("a backend without a client certificate was dispatched")
 	}
 
 	manager.registrations[0].CABundle = "!!!"
-	if reconciler, ok := manager.Dispatch("demo.widgets", contribution); ok || reconciler != nil {
+	if reconciler, ok := manager.Dispatch(runtimeComponent(), contribution); ok || reconciler != nil {
 		t.Fatal("a backend with an undecodable CA bundle was dispatched")
 	}
 
@@ -188,7 +188,7 @@ func TestRuntimeManagerDispatch__RefusesAnIncompleteBackend(t *testing.T) {
 	manager.httpClient = &http.Client{}
 	observed := contribution
 	observed.Observes = []extension.GroupKind{{Group: "", Kind: "ConfigMap"}}
-	reconciler, ok := manager.Dispatch("demo.widgets", observed)
+	reconciler, ok := manager.Dispatch(runtimeComponent(), observed)
 	if !ok || reconciler == nil {
 		t.Fatal("a verified backend was not dispatched")
 	}

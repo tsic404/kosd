@@ -60,6 +60,7 @@ func permissionPathDeclaration() extension.Declaration {
 func permissionPathComponent() extension.ComponentResult {
 	return extension.ComponentResult{
 		Name:       "demo-classes",
+		UID:        "uid-demo-classes",
 		Generation: 1,
 		Identifier: "demo.classes",
 		Phase:      extension.PhaseReady,

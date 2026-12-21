@@ -129,8 +129,8 @@ func TestObservationTriggers__bound_kernel_writes(t *testing.T) {
 		})
 	})
 
-	source := func(identifier string, contribution extension.Controller) (reconcile.Reconciler, bool) {
-		if identifier == observerExtension && contribution.ID == controllerID {
+	source := func(result extension.ComponentResult, contribution extension.Controller) (reconcile.Reconciler, bool) {
+		if result.Identifier == observerExtension && contribution.ID == controllerID {
 			return recorder, true
 		}
 		return nil, false

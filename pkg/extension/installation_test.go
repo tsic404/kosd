@@ -57,6 +57,18 @@ func TestEvaluateRejectsDigestMismatch(t *testing.T) {
 	}
 }
 
+// TestEvaluateCarriesComponentUID pins KOSD-C-127's input to the kernel: the
+// evaluation result names the SystemComponent object it judged, so a same-name
+// rebuild with a new UID is distinguishable from the old enablement.
+func TestEvaluateCarriesComponentUID(t *testing.T) {
+	request := packageRequest(t, "widgets", fullDeclaration("demo.widgets"), time.Now())
+	request.UID = "uid-widgets-rebuilt"
+	assessment := Evaluate([]Request{request})
+	if len(assessment.Components) != 1 || assessment.Components[0].UID != "uid-widgets-rebuilt" {
+		t.Fatalf("component result = %+v, want UID uid-widgets-rebuilt", assessment.Components)
+	}
+}
+
 // TestEvaluateKeepsOneVersionPerIdentifier checks C-17: the earlier install keeps
 // a contested identifier and the later one is unavailable.
 func TestEvaluateKeepsOneVersionPerIdentifier(t *testing.T) {

@@ -441,7 +441,7 @@ func TestRuntimeManagerDispatchesReconcileTriggers(t *testing.T) {
 	if condition := manager.ControllerReady(context.Background(), runtimeComponent()); condition == nil || condition.Status != metav1.ConditionTrue {
 		t.Fatalf("condition = %+v", condition)
 	}
-	reconciler, ok := manager.Dispatch("demo.widgets", contribution)
+	reconciler, ok := manager.Dispatch(runtimeComponent(), contribution)
 	if !ok {
 		t.Fatal("a ready registered backend did not dispatch")
 	}
@@ -486,7 +486,7 @@ func TestRuntimeManagerDispatchesReconcileTriggers(t *testing.T) {
 // controller with no ready backend is left to ControllerSet.Declare.
 func TestRuntimeManagerDoesNotDispatchWithoutRegistration(t *testing.T) {
 	manager := runtimeManager(nil, nil, false, nil)
-	if _, ok := manager.Dispatch("demo.widgets", runtimeComponent().Contributions.Controllers[0]); ok {
+	if _, ok := manager.Dispatch(runtimeComponent(), runtimeComponent().Contributions.Controllers[0]); ok {
 		t.Fatal("a controller with no ready backend was dispatched")
 	}
 }
@@ -548,7 +548,7 @@ func TestRuntimeManagerDoesNotDispatchWithoutPermissionEvidence(t *testing.T) {
 	registration.PermissionsVerified = false
 	manager := runtimeManager(runtimeKube(t, pki, server.URL, []ControllerRegistration{registration}), nil, false, nil)
 	manager.Refresh(context.Background())
-	if _, ok := manager.Dispatch("demo.widgets", runtimeComponent().Contributions.Controllers[0]); ok {
+	if _, ok := manager.Dispatch(runtimeComponent(), runtimeComponent().Contributions.Controllers[0]); ok {
 		t.Fatal("a backend without permission evidence was dispatched")
 	}
 
