@@ -357,14 +357,35 @@ func TestClient__ReportsAnUnencodableOrUnbuildableRequest(t *testing.T) {
 // each keep their own class for the caller.
 func TestClient__MapsEveryExecutorAnswer(t *testing.T) {
 	cases := map[string]struct {
-		status int
-		body   string
-		want   string
+		status      int
+		body        string
+		want        string
+		sideEffects controlplane.SideEffects
 	}{
-		"unparsable answer": {status: http.StatusOK, body: "not json", want: controlplane.CodeExtensionWriteUnavailable},
-		"conflict":          {status: http.StatusConflict, body: `{"error":{"message":"changed"}}`, want: controlplane.CodeConflict},
-		"unavailable":       {status: http.StatusServiceUnavailable, body: `{}`, want: controlplane.CodeExtensionWriteUnavailable},
-		"unexpected status": {status: http.StatusBadGateway, body: `{}`, want: controlplane.CodeWriteFailed},
+		"unparsable answer": {
+			status: http.StatusOK, body: "not json",
+			want: controlplane.CodeExtensionWriteUnavailable, sideEffects: controlplane.SideEffectsUnknown,
+		},
+		"conflict": {
+			status: http.StatusConflict, body: `{"error":{"message":"changed"}}`,
+			want: controlplane.CodeConflict, sideEffects: controlplane.SideEffectsNone,
+		},
+		"unavailable": {
+			status: http.StatusServiceUnavailable, body: `{"error":{"code":"unavailable"}}`,
+			want: controlplane.CodeExtensionWriteUnavailable, sideEffects: controlplane.SideEffectsNone,
+		},
+		"outcome unknown": {
+			status: http.StatusServiceUnavailable, body: `{"error":{"code":"outcome_unknown","message":"timed out"}}`,
+			want: controlplane.CodeExtensionWriteUnavailable, sideEffects: controlplane.SideEffectsUnknown,
+		},
+		"unclassified unavailable": {
+			status: http.StatusServiceUnavailable, body: `{}`,
+			want: controlplane.CodeExtensionWriteUnavailable, sideEffects: controlplane.SideEffectsUnknown,
+		},
+		"unexpected status": {
+			status: http.StatusBadGateway, body: `{}`,
+			want: controlplane.CodeWriteFailed, sideEffects: controlplane.SideEffectsNone,
+		},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -373,16 +394,18 @@ func TestClient__MapsEveryExecutorAnswer(t *testing.T) {
 				_, _ = w.Write([]byte(test.body))
 			})
 			defer closeServer()
-			if _, failure := client.Submit(context.Background(), extensionWrite()); failure == nil || failure.Code != test.want {
-				t.Fatalf("failure = %+v, want code %s", failure, test.want)
+			if _, failure := client.Submit(context.Background(), extensionWrite()); failure == nil ||
+				failure.Code != test.want || failure.SideEffects != test.sideEffects {
+				t.Fatalf("failure = %+v, want code %s with side effects %q", failure, test.want, test.sideEffects)
 			}
 		})
 	}
 
 	unreachable, closeServer := clientFor(t, func(http.ResponseWriter, *http.Request) {})
 	closeServer()
-	if _, failure := unreachable.Submit(context.Background(), extensionWrite()); failure == nil || !failure.Retryable {
-		t.Fatalf("unreachable executor = %+v, want the retryable unavailable class", failure)
+	if _, failure := unreachable.Submit(context.Background(), extensionWrite()); failure == nil ||
+		!failure.Retryable || failure.SideEffects != controlplane.SideEffectsNone {
+		t.Fatalf("unreachable executor = %+v, want the retryable unavailable class without side effects", failure)
 	}
 }
 

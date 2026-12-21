@@ -24,6 +24,9 @@ const (
 	ClientCAKey = "ca.crt"
 	// InstallAnnotation names the installation instance a channel belongs to.
 	InstallAnnotation = "kos.tsic.top/install-id"
+	// CredentialRevisionAnnotation is the control-plane-maintained projection
+	// of the channel's credential revision (KOSD-C-16, NOTIFY-C-10).
+	CredentialRevisionAnnotation = "kosd.tsic.top/credential-revision"
 	// ControllerDelivery is the only controller ADR-049 approves.
 	ControllerDelivery = "delivery"
 )

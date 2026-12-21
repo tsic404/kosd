@@ -108,6 +108,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"uid": string(uid)})
 }
 
+// The error codes the executor returns. "unavailable" means the write was not
+// submitted; "outcome_unknown" means submission may have committed and its
+// result could not be confirmed (KOSD-C-104, NOTIFY-C-10).
+const (
+	codeUnavailable    = "unavailable"
+	codeOutcomeUnknown = "outcome_unknown"
+)
+
 // refusal is one answer the executor gives.
 type refusal struct {
 	status  int
@@ -118,7 +126,7 @@ type refusal struct {
 // verifyCaller admits only the control plane's service account.
 func (s *Server) verifyCaller(r *http.Request) *refusal {
 	if s.Caller == nil || s.CallerAccount == "" {
-		return &refusal{http.StatusServiceUnavailable, "unavailable", "执行方没有配置调用方核实"}
+		return &refusal{http.StatusServiceUnavailable, codeUnavailable, "执行方没有配置调用方核实"}
 	}
 	scheme, token, found := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !found || !strings.EqualFold(scheme, "Bearer") || token == "" {
@@ -132,7 +140,7 @@ func (s *Server) verifyCaller(r *http.Request) *refusal {
 		// A foreign caller is not a user refusal: the execution path is not
 		// usable for this installation, so the answer is the retryable
 		// unavailable class (KOSD-C-104).
-		return &refusal{http.StatusServiceUnavailable, "unavailable", "调用方不是本安装的控制面"}
+		return &refusal{http.StatusServiceUnavailable, codeUnavailable, "调用方不是本安装的控制面"}
 	}
 	return nil
 }
@@ -203,7 +211,7 @@ func (s *Server) verifySession(ctx context.Context, request Request) (extension.
 		if errors.Is(err, identity.ErrNotFound) {
 			return extension.InstalledComponent{}, &refusal{http.StatusUnauthorized, "unauthenticated", "会话不存在或已结束"}
 		}
-		return extension.InstalledComponent{}, &refusal{http.StatusServiceUnavailable, "unavailable", "会话存储不可用"}
+		return extension.InstalledComponent{}, &refusal{http.StatusServiceUnavailable, codeUnavailable, "会话存储不可用"}
 	}
 	now := time.Now()
 	if s.Now != nil {
@@ -223,7 +231,7 @@ func (s *Server) verifySession(ctx context.Context, request Request) (extension.
 	}
 	components, err := s.components(ctx)
 	if err != nil {
-		return extension.InstalledComponent{}, &refusal{http.StatusServiceUnavailable, "unavailable", "扩展声明不可读取"}
+		return extension.InstalledComponent{}, &refusal{http.StatusServiceUnavailable, codeUnavailable, "扩展声明不可读取"}
 	}
 	for _, component := range components {
 		if component.UID == request.InstallUID {
@@ -379,9 +387,23 @@ func submitFailure(err error) *refusal {
 		return &refusal{http.StatusNotFound, "not_found", "对象或对象类不存在"}
 	case apierrors.IsInvalid(err):
 		return &refusal{http.StatusUnprocessableEntity, "invalid_request", "对象被 API server 拒绝"}
+	case confirmedRejection(err):
+		return &refusal{http.StatusServiceUnavailable, codeUnavailable, "执行方提交被拒绝：" + err.Error()}
 	default:
-		return &refusal{http.StatusServiceUnavailable, "unavailable", "执行方提交失败：" + err.Error()}
+		return &refusal{http.StatusServiceUnavailable, codeOutcomeUnknown, "执行方提交结果未知：" + err.Error()}
 	}
+}
+
+// confirmedRejection reports whether the API server answered with a 4xx
+// refusal: the request was rejected before commit. Timeouts, 5xx answers and
+// transport failures may follow a committed write and stay unknown.
+func confirmedRejection(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	code := status.Status().Code
+	return code >= 400 && code < 500
 }
 
 // writeFailure answers one refusal.

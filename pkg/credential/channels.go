@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -28,8 +28,11 @@ type Channel struct {
 	// UID is its immutable identity.
 	UID string
 	// ConfigVersion is the non-sensitive version a request must match
-	// (NOTIFY-C-10): the resource version plus the credential revision.
+	// (NOTIFY-C-10): canonical <generation>.<credentialRevision>.
 	ConfigVersion string
+	// Revision is the projected credential revision parsed from the annotation;
+	// negative means the annotation is missing or not canonical.
+	Revision int64
 	// Destination is the channel's approved endpoint.
 	Destination string
 	// Install is the installation instance the channel belongs to.
@@ -46,12 +49,14 @@ var (
 	ErrCredentialMissing = errors.New("channel credential is missing")
 )
 
-// ChannelSource resolves one channel and its stored credential.
+// ChannelSource resolves one channel and one snapshot of its stored credential.
 type ChannelSource interface {
 	// Channel finds a channel by its immutable UID.
 	Channel(ctx context.Context, uid string) (Channel, error)
-	// Credential reads one channel's stored authentication object.
-	Credential(ctx context.Context, name string) (json.RawMessage, error)
+	// Stored reads one channel's stored credential, revision and existence from
+	// the same record, so a rotation cannot mix an old credential with a new
+	// revision (NOTIFY-C-10).
+	Stored(ctx context.Context, name string) (string, int64, bool, error)
 }
 
 // ClusterChannels resolves channels from the declared object class and their
@@ -90,41 +95,99 @@ func (c ClusterChannels) Channel(ctx context.Context, uid string) (Channel, erro
 
 // project reads the non-sensitive fields a credential request matches.
 func (c ClusterChannels) project(object *unstructured.Unstructured) (Channel, error) {
-	destination, _, err := unstructured.NestedString(object.Object, "spec", "endpoint")
-	if err != nil {
-		return Channel{}, fmt.Errorf("read channel %s endpoint: %w", object.GetName(), err)
+	spec, ok := object.Object["spec"].(map[string]any)
+	if !ok {
+		return Channel{}, fmt.Errorf("channel %s has no spec object", object.GetName())
+	}
+	channelType, ok := spec["type"].(string)
+	if !ok || channelType != notification.ChannelKindWebhook {
+		return Channel{}, fmt.Errorf("channel %s is not a supported webhook channel", object.GetName())
+	}
+	configuration, ok := spec["configuration"].(map[string]any)
+	if !ok {
+		return Channel{}, fmt.Errorf("channel %s has no configuration object", object.GetName())
+	}
+	destination, ok := configuration["endpoint"].(string)
+	if !ok || destination == "" {
+		return Channel{}, fmt.Errorf("channel %s has no string endpoint", object.GetName())
 	}
 	annotations := object.GetAnnotations()
-	version := object.GetResourceVersion()
-	if revision := annotations[notification.CredentialRevisionAnnotation]; revision != "" {
-		version += ":" + revision
+	revision, valid := ParseCanonicalRevision(annotations[CredentialRevisionAnnotation])
+	version := ""
+	projectedRevision := int64(-1)
+	generation := object.GetGeneration()
+	if valid && generation >= 0 {
+		version = strconv.FormatInt(generation, 10) + "." + strconv.FormatInt(revision, 10)
+		projectedRevision = revision
 	}
 	return Channel{
 		Name:          object.GetName(),
 		UID:           string(object.GetUID()),
 		ConfigVersion: version,
+		Revision:      projectedRevision,
 		Destination:   destination,
 		Install:       annotations[InstallAnnotation],
 	}, nil
 }
 
-// Credential implements ChannelSource over the control plane's Secret.
-func (c ClusterChannels) Credential(ctx context.Context, name string) (json.RawMessage, error) {
-	secret, err := c.Kube.CoreV1().Secrets(c.Namespace).Get(ctx, CredentialSecret, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, ErrCredentialMissing
+// ParseCanonicalRevision accepts an unsigned decimal integer without leading
+// zeros except "0" (NOTIFY-C-10).
+func ParseCanonicalRevision(value string) (int64, bool) {
+	if value == "" || (len(value) > 1 && value[0] == '0') {
+		return 0, false
 	}
+	for index := 0; index < len(value); index++ {
+		if value[index] < '0' || value[index] > '9' {
+			return 0, false
+		}
+	}
+	revision, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || revision < 0 {
+		return 0, false
+	}
+	return revision, true
+}
+
+// Stored implements ChannelSource over the control plane's Secret. One Secret
+// read supplies the credential, revision and existence together (NOTIFY-C-10).
+func (c ClusterChannels) Stored(ctx context.Context, name string) (string, int64, bool, error) {
+	credential, revision, exists, err := ClusterCredentials{Kube: c.Kube, Namespace: c.Namespace}.Stored(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("read channel credentials: %w", err)
+		return "", 0, exists, fmt.Errorf("read channel credential: %w", err)
 	}
-	value, ok := secret.Data[name]
-	if !ok || len(value) == 0 {
-		return nil, ErrCredentialMissing
+	if _, present, err := normalizeStoredCredential(credential); err != nil {
+		return "", 0, exists, err
+	} else if !present {
+		return "", revision, exists, nil
 	}
-	if !json.Valid(value) {
-		return nil, fmt.Errorf("channel %s credential is not a JSON object", name)
+	return credential, revision, exists, nil
+}
+
+// normalizeStoredCredential rejects legacy or malformed stored authentication
+// objects and returns the bearer token they carry (NOTIFY-C-1, NOTIFY-C-10).
+func normalizeStoredCredential(raw string) (string, bool, error) {
+	if raw == "" {
+		return "", false, nil
 	}
-	return json.RawMessage(value), nil
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return "", false, fmt.Errorf("channel credential is not a JSON object: %w", err)
+	}
+	if len(fields) != 1 {
+		return "", false, errors.New("channel credential must carry only bearerToken")
+	}
+	value, ok := fields["bearerToken"]
+	if !ok {
+		return "", false, errors.New("channel credential must carry only bearerToken")
+	}
+	var token *string
+	if err := json.Unmarshal(value, &token); err != nil || token == nil {
+		return "", false, errors.New("channel credential bearerToken must be a string")
+	}
+	if *token == "" {
+		return "", false, nil
+	}
+	return *token, true, nil
 }
 
 // SecretSource adapts ClusterChannels to the notification page's interface,
@@ -135,12 +198,9 @@ type SecretSource struct {
 
 // Secret implements notification.SecretSource.
 func (s SecretSource) Secret(ctx context.Context, channel string) (string, bool, error) {
-	secret, err := s.Channels.Credential(ctx, channel)
-	if errors.Is(err, ErrCredentialMissing) {
-		return "", false, nil
-	}
+	credential, _, exists, err := s.Channels.Stored(ctx, channel)
 	if err != nil {
 		return "", false, err
 	}
-	return string(secret), true, nil
+	return credential, exists && credential != "", nil
 }

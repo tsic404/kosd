@@ -1010,7 +1010,7 @@ func (d Declaration) Load() (Loaded, error) {
 	if err != nil {
 		return Loaded{}, err
 	}
-	contributions, problems := d.Contributions.load(d.Identifier, apiGroup)
+	contributions, problems := d.Contributions.load(d.Identifier, apiGroup, d.Permissions)
 	// A page that uses the exact role set or a package that stops at 1.2 and
 	// later reads the API 1.2 action projection; a package that still runs on
 	// 1.1 keeps the earlier one (KOSD-C-18, KOSD-C-53).
@@ -1085,7 +1085,7 @@ func usesRequiredRoles(pages []Page) bool {
 }
 
 // load validates every contribution class independently (C-28).
-func (c Contributions) load(identifier, apiGroup string) (Contributions, []ClassProblem) {
+func (c Contributions) load(identifier, apiGroup string, permissions []Permission) (Contributions, []ClassProblem) {
 	loaded := Contributions{}
 	var problems []ClassProblem
 
@@ -1093,7 +1093,7 @@ func (c Contributions) load(identifier, apiGroup string) (Contributions, []Class
 	loaded.ObjectClasses = objectClasses
 	problems = appendProblem(problems, ClassObjectClasses, classProblems)
 
-	controllers, controllerProblems := c.loadControllers(objectClasses)
+	controllers, controllerProblems := c.loadControllers(objectClasses, permissions)
 	loaded.Controllers = controllers
 	problems = appendProblem(problems, ClassControllers, controllerProblems)
 
@@ -1321,17 +1321,23 @@ func isNumericSegment(segment string) bool {
 }
 
 // loadControllers validates controller declarations and their scope (C-20).
-func (c Contributions) loadControllers(objectClasses []ObjectClass) ([]Controller, []string) {
+func (c Contributions) loadControllers(objectClasses []ObjectClass, permissions []Permission) ([]Controller, []string) {
 	declared := map[GroupKind]bool{}
 	for _, class := range objectClasses {
 		declared[class.GroupKind()] = true
+	}
+	readScope := map[GroupKind]bool{}
+	for _, permission := range permissions {
+		for _, class := range permission.ReadScope.Kinds {
+			readScope[class] = true
+		}
 	}
 	served := map[GroupKind]bool{}
 	ids := map[string]bool{}
 	kept := make([]Controller, 0, len(c.Controllers))
 	problems := []string{}
 	for index, entry := range c.Controllers {
-		entryProblems := checkController(entry, declared, served)
+		entryProblems := checkController(entry, declared, served, readScope)
 		if ids[entry.ID] {
 			entryProblems = append(entryProblems, "controller "+entry.ID+" is declared twice")
 		}
@@ -1350,7 +1356,7 @@ func (c Contributions) loadControllers(objectClasses []ObjectClass) ([]Controlle
 }
 
 // checkController reports the rules C-20 puts on one controller.
-func checkController(entry Controller, declared, served map[GroupKind]bool) []string {
+func checkController(entry Controller, declared, served, readScope map[GroupKind]bool) []string {
 	var problems []string
 	if strings.TrimSpace(entry.ID) == "" || strings.TrimSpace(entry.ID) != entry.ID {
 		problems = append(problems, "id is required")
@@ -1359,6 +1365,8 @@ func checkController(entry Controller, declared, served map[GroupKind]bool) []st
 		switch {
 		case managed.Kind == "":
 			problems = append(problems, "managed class names no kind")
+		case managed == coreEventClass:
+			problems = append(problems, "core Event cannot be managed")
 		case !declared[managed]:
 			problems = append(problems, "manages undeclared class "+managed.String())
 		case served[managed]:
@@ -1369,6 +1377,10 @@ func checkController(entry Controller, declared, served map[GroupKind]bool) []st
 		switch {
 		case observed.Kind == "":
 			problems = append(problems, "observed class names no kind")
+		case observed == coreEventClass:
+			if !readScope[observed] {
+				problems = append(problems, "observed core Event requires a read scope with the exact class "+observed.String())
+			}
 		case observed.Group == api.Group:
 			if _, kernel := api.ScopeOf(observed.Kind); !kernel {
 				problems = append(problems, "observed kernel group has no kernel kind "+observed.String())
@@ -1408,6 +1420,10 @@ func checkController(entry Controller, declared, served map[GroupKind]bool) []st
 	}
 	return problems
 }
+
+// coreEventClass is the one core v1 observation special case (KOSD-C-78): it is
+// not a kernel object class, cannot be managed, and must be matched exactly.
+var coreEventClass = GroupKind{Group: "", Kind: "Event"}
 
 // loadCapabilities validates capability declarations. A new capability carries
 // the extension identifier as a prefix; a kernel baseline name is contributed

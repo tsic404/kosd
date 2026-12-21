@@ -76,8 +76,20 @@ func TestSubmitFailure__MapsTheClusterError(t *testing.T) {
 			status: http.StatusNotFound, code: "not_found"},
 		{name: "invalid", err: apierrors.NewInvalid(schema.GroupKind{Group: testGroup, Kind: testKind}, "entry-one", nil),
 			status: http.StatusUnprocessableEntity, code: "invalid_request"},
-		{name: "unreachable", err: errors.New("the API server is unreachable"),
-			status: http.StatusServiceUnavailable, code: "unavailable"},
+		{name: "unauthorized", err: apierrors.NewUnauthorized("expired service account token"),
+			status: http.StatusServiceUnavailable, code: codeUnavailable},
+		{name: "bad request", err: apierrors.NewBadRequest("malformed update"),
+			status: http.StatusServiceUnavailable, code: codeUnavailable},
+		{name: "api timeout", err: apierrors.NewTimeoutError("the API server timed out", 1),
+			status: http.StatusServiceUnavailable, code: codeOutcomeUnknown},
+		{name: "server timeout", err: apierrors.NewServerTimeout(resource, "update", 1),
+			status: http.StatusServiceUnavailable, code: codeOutcomeUnknown},
+		{name: "internal error", err: apierrors.NewInternalError(errors.New("storage failed")),
+			status: http.StatusServiceUnavailable, code: codeOutcomeUnknown},
+		{name: "context deadline", err: context.DeadlineExceeded,
+			status: http.StatusServiceUnavailable, code: codeOutcomeUnknown},
+		{name: "indeterminate transport", err: errors.New("connection reset after sending the request"),
+			status: http.StatusServiceUnavailable, code: codeOutcomeUnknown},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

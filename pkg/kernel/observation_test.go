@@ -67,6 +67,7 @@ func newObservingLoops(t *testing.T, client *fake.FakeDynamicClient, observed ..
 		set.Run(ctx)
 	}()
 	t.Cleanup(func() {
+		loops.stopAllEventStreams()
 		cancel()
 		<-done
 		<-setDone

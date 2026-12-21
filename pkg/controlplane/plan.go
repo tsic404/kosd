@@ -284,7 +284,11 @@ func (s *Server) buildPlan(ctx context.Context, judge context.Context, verb Verb
 		if failure != nil {
 			return nil, nil, nil, s.auditFailure(ctx, s.actorOfGrant(judge, item), item.Extension, object.Ref, setVerb(verb), failure)
 		}
-		object = normalizeChannelCredentialRevision(object, current.Object)
+		normalized, normalizeFailure := s.normalizeChannelCredentialRevision(ctx, object, current.Object)
+		if normalizeFailure != nil {
+			return nil, nil, nil, normalizeFailure
+		}
+		object = normalized
 		// An update in a set introduces a reference exactly as a single-object
 		// update does, so it meets the same judgement (C-97).
 		object.stored = &unstructured.Unstructured{Object: current.Object}

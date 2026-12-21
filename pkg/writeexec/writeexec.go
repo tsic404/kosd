@@ -17,8 +17,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -128,9 +130,10 @@ type Client struct {
 	HTTP *http.Client
 }
 
-// Submit delivers one write. A transport failure or an executor that cannot
-// answer is reported as the retryable unavailable code, before acceptance
-// (KOSD-C-104); a refusal keeps its own code.
+// Submit delivers one write. A failure before sending or a confirmed refusal
+// reports no side effects; a lost or unreadable answer after the request was
+// sent may follow a committed write, so it reports unknown side effects and
+// callers must not compensate as if nothing happened (KOSD-C-104, NOTIFY-C-10).
 func (c *Client) Submit(ctx context.Context, write controlplane.ExtensionWrite) (types.UID, *controlplane.Error) {
 	if c == nil || c.URL == "" {
 		return "", unavailable("扩展写入执行方不可用")
@@ -193,14 +196,25 @@ func (c *Client) Submit(ctx context.Context, write controlplane.ExtensionWrite) 
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	var wroteRequest atomic.Bool
+	httpRequest = httpRequest.WithContext(httptrace.WithClientTrace(httpRequest.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteRequest.Store(true)
+			}
+		},
+	}))
 	response, err := client.Do(httpRequest)
 	if err != nil {
+		if wroteRequest.Load() {
+			return "", unknownAnswer("扩展写入执行方的应答未能确认：" + err.Error())
+		}
 		return "", unavailable("扩展写入执行方不可达：" + err.Error())
 	}
 	defer response.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
-		return "", unavailable("扩展写入执行方没有给出结果")
+		return "", unknownAnswer("扩展写入执行方没有给出结果")
 	}
 	var answer struct {
 		UID   string `json:"uid"`
@@ -211,7 +225,7 @@ func (c *Client) Submit(ctx context.Context, write controlplane.ExtensionWrite) 
 	}
 	if len(payload) > 0 {
 		if err := json.Unmarshal(payload, &answer); err != nil {
-			return "", unavailable("扩展写入执行方给出了无法解析的结果")
+			return "", unknownAnswer("扩展写入执行方给出了无法解析的结果")
 		}
 	}
 	switch response.StatusCode {
@@ -238,7 +252,12 @@ func (c *Client) Submit(ctx context.Context, write controlplane.ExtensionWrite) 
 			SideEffects:        controlplane.SideEffectsNone,
 		}
 	case http.StatusServiceUnavailable:
-		return "", unavailable(firstNonEmpty(answer.Error.Message, "扩展写入执行方不可用"))
+		if answer.Error.Code == codeUnavailable {
+			return "", unavailable(firstNonEmpty(answer.Error.Message, "扩展写入执行方不可用"))
+		}
+		// A timeout or any other 503 without an explicit pre-submit refusal
+		// may follow a committed write; never report it as no side effects.
+		return "", unknownAnswer(firstNonEmpty(answer.Error.Message, "扩展写入执行方的写入结果未知"))
 	default:
 		return "", &controlplane.Error{
 			Code:        controlplane.CodeWriteFailed,
@@ -272,6 +291,19 @@ func unavailable(message string) *controlplane.Error {
 		Stage:       controlplane.StageApply,
 		Retryable:   true,
 		SideEffects: controlplane.SideEffectsNone,
+	}
+}
+
+// unknownAnswer builds the retryable failure for a request whose response was
+// lost after the executor may already have committed it (KOSD-C-104,
+// NOTIFY-C-10).
+func unknownAnswer(message string) *controlplane.Error {
+	return &controlplane.Error{
+		Code:        controlplane.CodeExtensionWriteUnavailable,
+		Message:     message,
+		Stage:       controlplane.StageApply,
+		Retryable:   true,
+		SideEffects: controlplane.SideEffectsUnknown,
 	}
 }
 

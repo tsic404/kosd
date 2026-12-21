@@ -24,9 +24,16 @@ const DefaultMaxRoundDuration = 30 * time.Second
 // Request names one object to reconcile. It is the queue key, so it must stay
 // comparable.
 type Request struct {
+	// Group keeps same-kind objects from different groups distinct in the
+	// queue and in controller dispatch (KOSD-C-109).
+	Group     string
 	Kind      string
 	Namespace string
 	Name      string
+	// EventEpoch identifies the observation baseline a core Event round was
+	// queued against; a reset baseline makes older queued rounds stale
+	// (KOSD-C-79).
+	EventEpoch uint64
 }
 
 // Result tells the loop how to continue after a settled round.

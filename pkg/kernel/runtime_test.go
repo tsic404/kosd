@@ -446,7 +446,7 @@ func TestRuntimeManagerDispatchesReconcileTriggers(t *testing.T) {
 		t.Fatal("a ready registered backend did not dispatch")
 	}
 
-	if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{Kind: "Widget", Namespace: "team", Name: "one"}); err != nil {
+	if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{Group: runtimeWidgetGroup, Kind: "Widget", Namespace: "team", Name: "one"}); err != nil {
 		t.Fatalf("204 round: %v", err)
 	}
 	mu.Lock()
@@ -470,14 +470,14 @@ func TestRuntimeManagerDispatchesReconcileTriggers(t *testing.T) {
 	mu.Lock()
 	status = http.StatusForbidden
 	mu.Unlock()
-	if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{Kind: "Widget", Namespace: "team", Name: "out-of-scope"}); err != nil {
+	if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{Group: runtimeWidgetGroup, Kind: "Widget", Namespace: "team", Name: "out-of-scope"}); err != nil {
 		t.Fatalf("403 round = %v, want a settled round", err)
 	}
 
 	mu.Lock()
 	status = http.StatusServiceUnavailable
 	mu.Unlock()
-	if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{Kind: "Widget", Namespace: "team", Name: "busy"}); err == nil {
+	if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{Group: runtimeWidgetGroup, Kind: "Widget", Namespace: "team", Name: "busy"}); err == nil {
 		t.Fatal("503 round returned no retry error")
 	}
 }

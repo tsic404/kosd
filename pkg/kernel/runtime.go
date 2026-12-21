@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/tsic404/kosd/api"
@@ -121,6 +123,9 @@ type ControllerReadGrant struct {
 type RuntimeManagerOptions struct {
 	// Kube reads the registration ConfigMap and client Secret.
 	Kube kubernetes.Interface
+	// Dynamic reads live core Events before a backend accepts a round
+	// (KOSD-C-79).
+	Dynamic dynamic.Interface
 	// Definitions reports whether a controller's managed classes are served,
 	// which a backend needs before it can accept rounds (KOSD-C-110). nil
 	// leaves that gate off.
@@ -155,6 +160,7 @@ type RuntimeManagerOptions struct {
 // as a condition instead (KOSD-C-110).
 type RuntimeManager struct {
 	kube          kubernetes.Interface
+	dynamic       dynamic.Interface
 	definitions   extension.ObjectDefinitions
 	resources     map[schema.GroupKind]string
 	unsupported   bool
@@ -213,6 +219,7 @@ type controllerTrigger struct {
 func NewRuntimeManager(options RuntimeManagerOptions) *RuntimeManager {
 	manager := &RuntimeManager{
 		kube:        options.Kube,
+		dynamic:     options.Dynamic,
 		definitions: options.Definitions,
 		resources:   options.Resources,
 		unsupported: options.Unsupported,
@@ -472,7 +479,52 @@ func (m *RuntimeManager) controllerVerdict(result extension.ComponentResult, con
 			message:    message,
 		}
 	}
+	// Observing core Event requires an approved read grant with at least one
+	// namespace; the declaration check already requires the exact class in the
+	// read scope, but an installation that approved no namespace for it leaves
+	// the controller unavailable (KOSD-C-78, KOSD-C-118).
+	if found && observesCoreEvent(contribution) && len(eventReadNamespacesOf(registration)) == 0 {
+		return runtimeVerdict{
+			controller: contribution.ID,
+			status:     metav1.ConditionFalse,
+			reason:     extension.ReasonControllerUnavailable,
+			message:    "控制器观察核心 Event，但没有获准的读取范围",
+		}
+	}
 	return verdict
+}
+
+// observesCoreEvent reports whether a controller declares the core v1 Event
+// observation special case (KOSD-C-78).
+func observesCoreEvent(contribution extension.Controller) bool {
+	for _, observed := range contribution.Observes {
+		if observed.Group == "" && observed.Kind == "Event" {
+			return true
+		}
+	}
+	return false
+}
+
+// eventReadNamespacesOf returns the approved namespaces a registration's core
+// Event read grant covers. A grant with no namespaces grants nothing, so no
+// cluster-wide or cross-namespace read is substituted (KOSD-C-118).
+func eventReadNamespacesOf(registration ControllerRegistration) []string {
+	seen := map[string]bool{}
+	namespaces := make([]string, 0)
+	for _, grant := range registration.Reads {
+		if grant.Group != "" || grant.Resource != "events" || grant.Scope != "Namespaced" {
+			continue
+		}
+		for _, namespace := range grant.Namespaces {
+			if namespace == "" || seen[namespace] {
+				continue
+			}
+			seen[namespace] = true
+			namespaces = append(namespaces, namespace)
+		}
+	}
+	sort.Strings(namespaces)
+	return namespaces
 }
 
 // enablementVerdict refuses readiness evidence that cannot be matched to the
@@ -687,6 +739,9 @@ func (m *RuntimeManager) Dispatch(result extension.ComponentResult, contribution
 	if _, gated := m.enablementVerdict(result.Name, result.UID, result.Digest, registration, contribution.ID); gated {
 		return nil, false
 	}
+	if observesCoreEvent(contribution) && len(eventReadNamespacesOf(registration)) == 0 {
+		return nil, false
+	}
 	m.mu.Lock()
 	certificate := m.certificate
 	classes := make(map[schema.GroupKind]extension.ObjectClass, len(m.classes))
@@ -708,49 +763,96 @@ func (m *RuntimeManager) Dispatch(result extension.ComponentResult, contribution
 		}
 		client = built
 	}
-	targets := make(map[string]controllerTarget, len(contribution.Manages)+len(contribution.Observes))
+	targets := make(map[schema.GroupKind]controllerTarget, len(contribution.Manages)+len(contribution.Observes))
 	addTarget := func(class extension.GroupKind) {
-		target := controllerTarget{group: class.Group}
 		key := schema.GroupKind{Group: class.Group, Kind: class.Kind}
+		if class.Group == "" && class.Kind == "Event" {
+			targets[key] = controllerTarget{group: "", resource: "events"}
+			return
+		}
+		target := controllerTarget{group: class.Group}
 		if objectClass, declared := classes[key]; declared && objectClass.Resource != "" {
 			target.resource = objectClass.Resource
 		} else {
 			target.resource = m.resources[key]
 		}
-		targets[class.Kind] = target
+		targets[key] = target
 	}
 	for _, class := range contribution.Manages {
 		addTarget(class)
 	}
 	for _, class := range contribution.Observes {
-		if _, exists := targets[class.Kind]; !exists {
+		if _, exists := targets[schema.GroupKind{Group: class.Group, Kind: class.Kind}]; !exists {
 			addTarget(class)
 		}
 	}
 	return remoteReconciler{
-		client:   client,
-		endpoint: registration.Endpoint,
-		targets:  targets,
-		log:      m.logger(),
+		client:          client,
+		endpoint:        registration.Endpoint,
+		targets:         targets,
+		log:             m.logger(),
+		dynamic:         m.dynamic,
+		clock:           m.clock,
+		eventNamespaces: func() []string { return m.EventReadNamespaces(result.Name, contribution.ID) },
 	}, true
+}
+
+// EventReadNamespaces returns the approved namespaces the installation's
+// registration grants a controller for core Event reads (KOSD-C-118). An
+// absent registration or grant returns nothing, never a cluster-wide fallback.
+func (m *RuntimeManager) EventReadNamespaces(component, controller string) []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	registrations := append([]ControllerRegistration(nil), m.registrations...)
+	m.mu.Unlock()
+	seen := map[string]bool{}
+	namespaces := make([]string, 0)
+	for _, registration := range registrations {
+		if registration.Component != component || registration.Controller != controller {
+			continue
+		}
+		for _, namespace := range eventReadNamespacesOf(registration) {
+			if seen[namespace] {
+				continue
+			}
+			seen[namespace] = true
+			namespaces = append(namespaces, namespace)
+		}
+	}
+	sort.Strings(namespaces)
+	return namespaces
 }
 
 // remoteReconciler posts one trigger identity to the backend and maps its answer
 // to the loop's outcome (KOSD-C-109).
 type remoteReconciler struct {
-	client   *http.Client
-	endpoint string
-	targets  map[string]controllerTarget
-	log      *slog.Logger
+	client          *http.Client
+	endpoint        string
+	targets         map[schema.GroupKind]controllerTarget
+	log             *slog.Logger
+	dynamic         dynamic.Interface
+	clock           func() time.Time
+	eventNamespaces func() []string
 }
 
 // Reconcile sends the object identity. 204 completes the round, 403 means the
 // target class is out of scope and no round ran, and 503 or another answer asks
 // the loop for its rate-limited retry.
 func (r remoteReconciler) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
-	target, declared := r.targets[request.Kind]
+	target, declared := r.targets[schema.GroupKind{Group: request.Group, Kind: request.Kind}]
 	if !declared || target.resource == "" {
-		return reconcile.Result{}, fmt.Errorf("controller runtime has no served resource for kind %s", request.Kind)
+		return reconcile.Result{}, fmt.Errorf("controller runtime has no served resource for %s/%s", request.Group, request.Kind)
+	}
+	if request.Group == "" && request.Kind == "Event" && target.group == "" && target.resource == "events" {
+		accepted, err := r.acceptsCoreEvent(ctx, request)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if !accepted {
+			return reconcile.Result{}, nil
+		}
 	}
 	payload, err := json.Marshal(controllerTrigger{
 		Group:     target.group,
@@ -790,6 +892,43 @@ func (r remoteReconciler) Reconcile(ctx context.Context, request reconcile.Reque
 	default:
 		return reconcile.Result{}, fmt.Errorf("controller runtime reconcile returned HTTP %d", response.StatusCode)
 	}
+}
+
+// acceptsCoreEvent re-checks the read scope and the Event's live creation
+// timestamp immediately before the backend is allowed to accept the round
+// (KOSD-C-79): a namespace withdrawn after enqueue, a disappeared or replaced
+// event, or one outside 0 <= age < 1h settles without a POST.
+func (r remoteReconciler) acceptsCoreEvent(ctx context.Context, request reconcile.Request) (bool, error) {
+	if r.eventNamespaces == nil || r.dynamic == nil {
+		return false, nil
+	}
+	allowed := false
+	for _, namespace := range r.eventNamespaces() {
+		if namespace == request.Namespace {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return false, nil
+	}
+	event, err := r.dynamic.Resource(coreEventsResource).Namespace(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read core Event %s/%s: %w", request.Namespace, request.Name, err)
+	}
+	created := event.GetCreationTimestamp().Time
+	if created.IsZero() {
+		return false, nil
+	}
+	clock := r.clock
+	if clock == nil {
+		clock = time.Now
+	}
+	age := clock().Sub(created)
+	return age >= 0 && age < time.Hour, nil
 }
 
 // logger resolves the reconciler's log.

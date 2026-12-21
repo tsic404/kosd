@@ -96,6 +96,9 @@ func decodeObject(objectType ObjectType, namespace string, raw map[string]any) (
 	}
 
 	if !objectType.IsKernel() {
+		if failure := checkChannelReservedAnnotation(raw, objectType, ref); failure != nil {
+			return desiredObject{}, failure
+		}
 		desired := desiredObject{Ref: ref, Type: objectType, Object: normalizeExtension(raw, objectType, ref.Namespace, ref.Name)}
 		if channelClass(objectType) {
 			credential, present, failure := takeChannelCredential(desired.Object)

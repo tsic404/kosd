@@ -470,6 +470,94 @@ func TestLoadRejectsAnotherExtensionsObservationClass(t *testing.T) {
 	}
 }
 
+// TestLoadAcceptsCoreEventObservationWithReadScope pins KOSD-C-78's one empty
+// group special case: a controller may observe core v1 Event when its read
+// scope names the same exact class.
+func TestLoadAcceptsCoreEventObservationWithReadScope(t *testing.T) {
+	declaration := fullDeclaration("demo.widgets")
+	declaration.Contributions.Controllers[0].Observes = []GroupKind{{Kind: "Event"}}
+	declaration.Permissions = []Permission{{
+		Contribution: "widget-controller",
+		ReadScope:    ReadScope{Kinds: []GroupKind{{Kind: "Event"}}, Namespaces: []string{"team-a"}},
+	}}
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(loaded.Problems) != 0 {
+		t.Fatalf("a core Event observation with a read scope reported problems: %v", loaded.Problems)
+	}
+}
+
+// TestLoadRejectsCoreEventWithoutReadScope pins KOSD-C-78's read-scope
+// pairing: observing core Event without the exact class in the read scope
+// makes the declaration invalid.
+func TestLoadRejectsCoreEventWithoutReadScope(t *testing.T) {
+	declaration := fullDeclaration("demo.widgets")
+	declaration.Contributions.Controllers[0].Observes = []GroupKind{{Kind: "Event"}}
+	declaration.Permissions = []Permission{{
+		Contribution: "widget-controller",
+		ReadScope:    ReadScope{Kinds: []GroupKind{{Group: "widgets.example.test", Kind: "Widget"}}},
+	}}
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	found := false
+	for _, problem := range loaded.Problems {
+		if problem.Class == ClassControllers {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a core Event observation without its read class was accepted: %v", loaded.Problems)
+	}
+}
+
+// TestLoadRejectsCoreEventAsManagedClass pins KOSD-C-78: core Event is only an
+// observation special case and is never a managed class.
+func TestLoadRejectsCoreEventAsManagedClass(t *testing.T) {
+	declaration := fullDeclaration("demo.widgets")
+	declaration.Contributions.Controllers[0].Manages = []GroupKind{{Kind: "Event"}}
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	found := false
+	for _, problem := range loaded.Problems {
+		if problem.Class == ClassControllers {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("core Event was accepted as a managed class: %v", loaded.Problems)
+	}
+}
+
+// TestLoadRejectsOtherEmptyGroupObservation pins KOSD-C-78's boundary: only
+// core Event is special; another empty-group class is not an observation item.
+func TestLoadRejectsOtherEmptyGroupObservation(t *testing.T) {
+	declaration := fullDeclaration("demo.widgets")
+	declaration.Contributions.Controllers[0].Observes = []GroupKind{{Kind: "Pod"}}
+	declaration.Permissions = []Permission{{
+		Contribution: "widget-controller",
+		ReadScope:    ReadScope{Kinds: []GroupKind{{Kind: "Pod"}}},
+	}}
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	found := false
+	for _, problem := range loaded.Problems {
+		if problem.Class == ClassControllers {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("an empty-group class other than Event was accepted: %v", loaded.Problems)
+	}
+}
+
 // TestParse__KeepsTheVolumeNamesACatalogueEntryDeclares covers KOSD-C-32's
 // strict import: a bundled entry carries the volume names its definition
 // declares through the declaration decoder, and a misspelled sibling field is

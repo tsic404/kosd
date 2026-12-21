@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -13,9 +14,11 @@ import (
 	"time"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -79,6 +82,13 @@ type loopConfig struct {
 	// Readiness computes the ControllerReady condition for the controllers an
 	// install pass activates (KOSD-C-110). nil leaves the condition untouched.
 	Readiness extension.ControllerReadiness
+	// EventReadNamespaces reports the approved namespaces a controller backend
+	// may read core Events in (KOSD-C-118). nil grants none, so no Event is
+	// listed or delivered.
+	EventReadNamespaces func(component, controller string) []string
+	// Now overrides the clock the core Event age window reads; nil uses
+	// time.Now.
+	Now func() time.Time
 	// BackupRoot is the directory the backup worker reaches volume data under.
 	BackupRoot string
 	// BackupImage is the digest-pinned backup component image.
@@ -122,6 +132,11 @@ type kernelLoops struct {
 	// the installation's read grant, so the warning is not repeated every
 	// sweep (KOSD-C-79). Only sweepLoop reads and writes it.
 	missingReadGrants map[string]bool
+	// eventStreams are the continuous core Event watches currently feeding
+	// observing controllers (KOSD-C-79). eventMu guards the map; each stream
+	// guards its own snapshot and watch lifecycle.
+	eventMu      sync.Mutex
+	eventStreams map[string]*coreEventStream
 }
 
 // observer is one reconciler and the object class whose appearance or change
@@ -500,6 +515,7 @@ func (l *kernelLoops) syncCatalogue(ctx context.Context) {
 // after the process started reaches its loop; the reconciler's own requeue
 // carries it from there (KOSD-C-06, KOSD-C-79).
 func (l *kernelLoops) sweepLoop(ctx context.Context) {
+	defer l.stopAllEventStreams()
 	l.sweep(ctx)
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
@@ -521,6 +537,446 @@ func (l *kernelLoops) sweepLoop(ctx context.Context) {
 func (l *kernelLoops) sweep(ctx context.Context) {
 	l.sweepKernel(ctx)
 	l.sweepExtensionClasses(ctx)
+	l.sweepEvents(ctx)
+}
+
+// coreEventsResource is the core v1 Event resource the kernel observes
+// (KOSD-C-78).
+var coreEventsResource = schema.GroupVersionResource{Version: "v1", Resource: "events"}
+
+// coreEventSeedAttempts bounds relisting when the observation period changes
+// while a baseline List is in flight.
+const coreEventSeedAttempts = 4
+
+// now reads the loop clock, defaulting to time.Now.
+func (l *kernelLoops) now() time.Time {
+	if l.config.Now != nil {
+		return l.config.Now()
+	}
+	return time.Now()
+}
+
+// sweepEvents lists core v1 Events only in the namespaces a controller's
+// approved read grant covers and compares them with its baseline (KOSD-C-79,
+// KOSD-C-118). An unreadable namespace or failed list is a continuity loss:
+// the baseline is dropped so the next snapshot seeds silently, and no
+// cluster-wide list is ever issued because that would leak unapproved IDs.
+func (l *kernelLoops) sweepEvents(ctx context.Context) {
+	if l.config.Controllers == nil || l.config.Dynamic == nil {
+		l.stopAllEventStreams()
+		return
+	}
+	observers := l.config.Controllers.EventObservers()
+	if len(observers) == 0 {
+		l.stopAllEventStreams()
+		return
+	}
+	l.stopEventStreamsExcept(observers)
+	for _, observer := range observers {
+		var namespaces []string
+		if l.config.EventReadNamespaces != nil {
+			namespaces = l.config.EventReadNamespaces(observer.Component, observer.Controller)
+		}
+		namespaces = canonicalNamespaces(namespaces)
+		key := observer.Component + "\x00" + observer.Controller
+		for attempt := 0; attempt < coreEventSeedAttempts; attempt++ {
+			epoch, active := l.config.Controllers.EventObservationEpoch(observer.Component, observer.Controller)
+			if !active {
+				l.stopEventStream(key)
+				l.config.Controllers.ResetObservedEvents(observer.Component, observer.Controller)
+				break
+			}
+			if len(namespaces) == 0 {
+				l.stopEventStream(key)
+				l.config.Controllers.ResetObservedEvents(observer.Component, observer.Controller)
+				break
+			}
+			l.eventMu.Lock()
+			existing := l.eventStreams[key]
+			l.eventMu.Unlock()
+			if existing != nil {
+				if existing.matches(namespaces) && !existing.isLost() && existing.epoch == epoch {
+					break
+				}
+				l.stopEventStream(key)
+			}
+			// Rebuilding an observation baseline is a continuity break: old queued
+			// Event rounds become stale and this listing must not be replayed as
+			// new events (KOSD-C-79).
+			l.config.Controllers.ResetObservedEvents(observer.Component, observer.Controller)
+			listEpoch, active := l.config.Controllers.EventObservationEpoch(observer.Component, observer.Controller)
+			if !active {
+				break
+			}
+			events, versions, err := l.listCoreEventsWithVersions(ctx, namespaces)
+			if err != nil {
+				l.config.Logger.Error("core Event sweep failed",
+					"component", observer.Component, "controller", observer.Controller, "error", err)
+				l.config.Controllers.ResetObservedEvents(observer.Component, observer.Controller)
+				break
+			}
+			epoch, active = l.config.Controllers.SeedObservedEvents(observer.Component, observer.Controller, listEpoch, namespaces, events)
+			if !active {
+				// The observation period moved while the List was in flight. Drop
+				// this batch and relist the current snapshot instead of binding
+				// the new period to an old resourceVersion (KOSD-C-79).
+				continue
+			}
+			stream, err := l.newCoreEventStream(ctx, observer, namespaces, versions, events, epoch)
+			if err != nil {
+				l.config.Logger.Error("core Event watch failed",
+					"component", observer.Component, "controller", observer.Controller, "error", err)
+				l.config.Controllers.ResetObservedEvents(observer.Component, observer.Controller)
+				break
+			}
+			if currentEpoch, stillActive := l.config.Controllers.EventObservationEpoch(observer.Component, observer.Controller); !stillActive || currentEpoch != epoch {
+				stream.stop()
+				continue
+			}
+			l.eventMu.Lock()
+			if l.eventStreams == nil {
+				l.eventStreams = map[string]*coreEventStream{}
+			}
+			previous := l.eventStreams[key]
+			l.eventStreams[key] = stream
+			l.eventMu.Unlock()
+			if previous != nil {
+				previous.stop()
+			}
+			for _, attached := range stream.attachWatches() {
+				go l.consumeCoreEventWatch(stream, attached.namespace, attached.watcher)
+			}
+			break
+		}
+	}
+}
+
+// listCoreEvents reads Events from each approved namespace separately so no
+// cross-namespace listing grant is needed or requested (KOSD-C-118).
+func (l *kernelLoops) listCoreEvents(ctx context.Context, namespaces []string) ([]extension.EventSnapshot, error) {
+	events, _, err := l.listCoreEventsWithVersions(ctx, namespaces)
+	return events, err
+}
+
+// listCoreEventsWithVersions also returns each approved namespace's baseline
+// resourceVersion, which a watch resumes from without replaying the baseline
+// as a change (KOSD-C-79).
+func (l *kernelLoops) listCoreEventsWithVersions(ctx context.Context, namespaces []string) ([]extension.EventSnapshot, map[string]string, error) {
+	events := make([]extension.EventSnapshot, 0)
+	versions := make(map[string]string, len(namespaces))
+	for _, namespace := range namespaces {
+		list, err := l.config.Dynamic.Resource(coreEventsResource).Namespace(namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, nil, err
+		}
+		versions[namespace] = list.GetResourceVersion()
+		for index := range list.Items {
+			object := &list.Items[index]
+			events = append(events, extension.EventSnapshot{
+				Namespace:         object.GetNamespace(),
+				Name:              object.GetName(),
+				UID:               string(object.GetUID()),
+				ResourceVersion:   object.GetResourceVersion(),
+				CreationTimestamp: object.GetCreationTimestamp().Time,
+			})
+		}
+	}
+	return events, versions, nil
+}
+
+// coreEventStream is one observing controller's continuous core Event
+// observation. The baseline list seeds its snapshot and every watch starts at
+// that namespace's list resourceVersion (KOSD-C-79).
+type coreEventStream struct {
+	component    string
+	controller   string
+	epoch        uint64
+	namespaces   []string
+	namespaceSet map[string]bool
+	mu           sync.Mutex
+	events       map[string]extension.EventSnapshot
+	active       bool
+	lost         bool
+	ctx          context.Context
+	cancel       context.CancelFunc
+	watches      map[string]watch.Interface
+}
+
+func coreEventKey(namespace, name string) string {
+	return namespace + "\x00" + name
+}
+
+func (s *coreEventStream) matches(namespaces []string) bool {
+	if len(s.namespaces) != len(namespaces) {
+		return false
+	}
+	for index := range namespaces {
+		if s.namespaces[index] != namespaces[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *coreEventStream) isLost() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lost
+}
+
+// coreEventWatch is one namespace's watch copied out before consumers start,
+// so a consumer that loses continuity cannot race the starting loop's map read.
+type coreEventWatch struct {
+	namespace string
+	watcher   watch.Interface
+}
+
+func (s *coreEventStream) attachWatches() []coreEventWatch {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	attached := make([]coreEventWatch, 0, len(s.watches))
+	for namespace, watcher := range s.watches {
+		attached = append(attached, coreEventWatch{namespace: namespace, watcher: watcher})
+	}
+	sort.Slice(attached, func(i, j int) bool { return attached[i].namespace < attached[j].namespace })
+	return attached
+}
+
+func (s *coreEventStream) stop() {
+	s.mu.Lock()
+	if s.cancel == nil {
+		s.active = false
+		s.mu.Unlock()
+		return
+	}
+	watches := make([]watch.Interface, 0, len(s.watches))
+	for _, watcher := range s.watches {
+		watches = append(watches, watcher)
+	}
+	s.watches = nil
+	cancel := s.cancel
+	s.cancel = nil
+	s.active = false
+	s.mu.Unlock()
+	cancel()
+	for _, watcher := range watches {
+		watcher.Stop()
+	}
+}
+
+func (l *kernelLoops) newCoreEventStream(ctx context.Context, observer extension.EventObserver, namespaces []string, versions map[string]string, events []extension.EventSnapshot, epoch uint64) (*coreEventStream, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	stream := &coreEventStream{
+		component:    observer.Component,
+		controller:   observer.Controller,
+		epoch:        epoch,
+		namespaces:   append([]string(nil), namespaces...),
+		namespaceSet: make(map[string]bool, len(namespaces)),
+		events:       make(map[string]extension.EventSnapshot, len(events)),
+		active:       true,
+		ctx:          streamCtx,
+		cancel:       cancel,
+		watches:      make(map[string]watch.Interface, len(namespaces)),
+	}
+	for _, namespace := range namespaces {
+		stream.namespaceSet[namespace] = true
+	}
+	for _, event := range events {
+		stream.events[coreEventKey(event.Namespace, event.Name)] = event
+	}
+	for _, namespace := range namespaces {
+		watcher, err := l.config.Dynamic.Resource(coreEventsResource).Namespace(namespace).Watch(streamCtx,
+			metav1.ListOptions{ResourceVersion: versions[namespace], AllowWatchBookmarks: true})
+		if err != nil {
+			stream.stop()
+			return nil, fmt.Errorf("watch core Events in namespace %s: %w", namespace, err)
+		}
+		stream.watches[namespace] = watcher
+	}
+	return stream, nil
+}
+
+// consumeCoreEventWatch feeds live changes into one controller's snapshot and
+// drops the whole observation on an unexpected close or error, so the next
+// sweep rebuilds a silent baseline instead of replaying the gap (KOSD-C-79).
+func (l *kernelLoops) consumeCoreEventWatch(stream *coreEventStream, namespace string, watcher watch.Interface) {
+	for {
+		select {
+		case <-stream.ctx.Done():
+			return
+		case event, ok := <-watcher.ResultChan():
+			if !ok {
+				if stream.ctx.Err() != nil {
+					return
+				}
+				l.loseCoreEventStream(stream, errors.New("core Event watch closed"))
+				return
+			}
+			if event.Type == watch.Error {
+				l.loseCoreEventStream(stream, errors.New("core Event watch reported an error"))
+				return
+			}
+			l.applyCoreEventWatchEvent(stream, namespace, event)
+		}
+	}
+}
+
+func (l *kernelLoops) applyCoreEventWatchEvent(stream *coreEventStream, watchNamespace string, event watch.Event) {
+	if event.Type == watch.Bookmark {
+		return
+	}
+	object, err := meta.Accessor(event.Object)
+	if err != nil {
+		return
+	}
+	namespace := object.GetNamespace()
+	if namespace == "" {
+		namespace = watchNamespace
+	}
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	if !stream.active || stream.lost || !stream.namespaceSet[namespace] {
+		return
+	}
+	name := object.GetName()
+	if name == "" {
+		return
+	}
+	key := coreEventKey(namespace, name)
+	switch event.Type {
+	case watch.Deleted:
+		delete(stream.events, key)
+	case watch.Added, watch.Modified:
+		stream.events[key] = extension.EventSnapshot{
+			Namespace:         namespace,
+			Name:              name,
+			UID:               string(object.GetUID()),
+			ResourceVersion:   object.GetResourceVersion(),
+			CreationTimestamp: object.GetCreationTimestamp().Time,
+		}
+	default:
+		return
+	}
+	snapshots := coreEventSnapshots(stream.events)
+	l.config.Controllers.SyncObservedEventsAtEpoch(stream.component, stream.controller, stream.epoch, stream.namespaces, snapshots, l.now())
+}
+
+func (l *kernelLoops) loseCoreEventStream(stream *coreEventStream, reason error) {
+	stream.mu.Lock()
+	if !stream.active || stream.lost {
+		stream.mu.Unlock()
+		return
+	}
+	stream.lost = true
+	stream.active = false
+	watches := make([]watch.Interface, 0, len(stream.watches))
+	for _, watcher := range stream.watches {
+		watches = append(watches, watcher)
+	}
+	stream.watches = nil
+	cancel := stream.cancel
+	stream.cancel = nil
+	stream.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, watcher := range watches {
+		watcher.Stop()
+	}
+	if l.config.Logger != nil {
+		l.config.Logger.Warn("core Event observation continuity lost",
+			"component", stream.component, "controller", stream.controller, "error", reason)
+	}
+	key := stream.component + "\x00" + stream.controller
+	l.eventMu.Lock()
+	if l.eventStreams[key] == stream && l.config.Controllers != nil {
+		l.config.Controllers.ResetObservedEvents(stream.component, stream.controller)
+	}
+	l.eventMu.Unlock()
+}
+
+func coreEventSnapshots(events map[string]extension.EventSnapshot) []extension.EventSnapshot {
+	snapshots := make([]extension.EventSnapshot, 0, len(events))
+	for _, event := range events {
+		snapshots = append(snapshots, event)
+	}
+	sort.Slice(snapshots, func(left, right int) bool {
+		if snapshots[left].Namespace != snapshots[right].Namespace {
+			return snapshots[left].Namespace < snapshots[right].Namespace
+		}
+		return snapshots[left].Name < snapshots[right].Name
+	})
+	return snapshots
+}
+
+func (l *kernelLoops) stopEventStream(key string) {
+	l.eventMu.Lock()
+	stream := l.eventStreams[key]
+	if stream != nil {
+		delete(l.eventStreams, key)
+	}
+	l.eventMu.Unlock()
+	if stream != nil {
+		stream.stop()
+	}
+}
+
+// stopEventStreamsExcept ends streams whose observer left the set, so a
+// withdrawn controller does not keep watching beside remaining observers
+// (KOSD-C-79).
+func (l *kernelLoops) stopEventStreamsExcept(observers []extension.EventObserver) {
+	listed := make(map[string]bool, len(observers))
+	for _, observer := range observers {
+		listed[observer.Component+"\x00"+observer.Controller] = true
+	}
+	l.eventMu.Lock()
+	if len(l.eventStreams) == 0 {
+		l.eventMu.Unlock()
+		return
+	}
+	stale := make([]*coreEventStream, 0)
+	for key, stream := range l.eventStreams {
+		if listed[key] {
+			continue
+		}
+		delete(l.eventStreams, key)
+		stale = append(stale, stream)
+	}
+	l.eventMu.Unlock()
+	for _, stream := range stale {
+		stream.stop()
+	}
+}
+
+func (l *kernelLoops) stopAllEventStreams() {
+	l.eventMu.Lock()
+	streams := make([]*coreEventStream, 0, len(l.eventStreams))
+	for key, stream := range l.eventStreams {
+		delete(l.eventStreams, key)
+		streams = append(streams, stream)
+	}
+	l.eventMu.Unlock()
+	for _, stream := range streams {
+		stream.stop()
+		if l.config.Controllers != nil {
+			l.config.Controllers.ResetObservedEvents(stream.component, stream.controller)
+		}
+	}
+}
+
+// canonicalNamespaces sorts and deduplicates one approved namespace set.
+func canonicalNamespaces(namespaces []string) []string {
+	unique := make([]string, 0, len(namespaces))
+	seen := make(map[string]bool, len(namespaces))
+	for _, namespace := range namespaces {
+		if namespace == "" || seen[namespace] {
+			continue
+		}
+		seen[namespace] = true
+		unique = append(unique, namespace)
+	}
+	sort.Strings(unique)
+	return unique
 }
 
 // sweepKernel lists the kernel classes the reconcilers observe.
@@ -685,7 +1141,7 @@ func (l *kernelLoops) deliverClass(
 			Name:        object.GetName(),
 			Fingerprint: objectFingerprint(object),
 		})
-		request := reconcile.Request{Kind: kind, Namespace: object.GetNamespace(), Name: object.GetName()}
+		request := reconcile.Request{Group: gvr.Group, Kind: kind, Namespace: object.GetNamespace(), Name: object.GetName()}
 		for _, controller := range controllers {
 			controller.Enqueue(request)
 		}
@@ -701,7 +1157,7 @@ func (l *kernelLoops) deliverClass(
 			continue
 		}
 		namespace, name := splitIdentifier(identifier)
-		request := reconcile.Request{Kind: kind, Namespace: namespace, Name: name}
+		request := reconcile.Request{Group: gvr.Group, Kind: kind, Namespace: namespace, Name: name}
 		for _, controller := range controllers {
 			controller.Enqueue(request)
 		}

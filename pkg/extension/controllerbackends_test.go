@@ -674,6 +674,130 @@ func TestControllerBackendsOf__carries_the_declared_read_scope(t *testing.T) {
 	}
 }
 
+// TestControllerBackendsOf__resolves_core_event_observation pins KOSD-C-78 and
+// KOSD-C-118 together at the producer: an observed core Event resolves to
+// events, its read scope becomes a per-approved-namespace read grant, and the
+// registration names the grant with the approved namespaces only.
+func TestControllerBackendsOf__resolves_core_event_observation(t *testing.T) {
+	declaration := readScopeLoaded()
+	declaration.Contributions.Controllers[0].Observes = []GroupKind{{Kind: "Event"}}
+	declaration.Permissions = []Permission{{
+		Contribution: "delivery",
+		ReadScope: ReadScope{
+			Kinds:      []GroupKind{{Kind: "Event"}},
+			Namespaces: []string{"kos-system", "team-a", "team-c"},
+		},
+	}}
+	backends := controllerBackendsOf("kos-notification", "", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
+	if len(backends) != 1 {
+		t.Fatalf("backends = %v, want one", backends)
+	}
+	observed := false
+	for _, class := range backends[0].Observes {
+		if class.Group == "" && class.Kind == "Event" && class.Resource == "events" && class.Namespaced {
+			observed = true
+		}
+	}
+	if !observed {
+		t.Fatalf("observes = %+v, want the resolved core Event", backends[0].Observes)
+	}
+	var eventRead *controllerbackend.Class
+	for index := range backends[0].Reads {
+		if backends[0].Reads[index].Group == "" && backends[0].Reads[index].Kind == "Event" {
+			eventRead = &backends[0].Reads[index]
+		}
+	}
+	if eventRead == nil || eventRead.Resource != "events" || !eventRead.Namespaced {
+		t.Fatalf("reads = %+v, want the core Event read grant", backends[0].Reads)
+	}
+	if strings.Join(eventRead.ReadNamespaces, ",") != "kos-system,team-a" {
+		t.Fatalf("event read namespaces = %v, want the approved namespaces only", eventRead.ReadNamespaces)
+	}
+
+	documents, err := controllerbackend.Documents(controllerbackend.Spec{
+		Namespace: "kos-system", Install: "install-1", Applications: []string{"team-a"},
+		Backends: backends,
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for _, namespace := range []string{"kos-system", "team-a"} {
+		role := documentForTest(t, documents, "Role", namespace)
+		if got := strings.Join(resourceVerbs(role, "events"), ","); got != "get,list,watch" {
+			t.Fatalf("%s events verbs = %v, want get/list/watch", namespace, got)
+		}
+	}
+	for _, document := range documents {
+		if document.Object.GetKind() != "ClusterRole" {
+			continue
+		}
+		if got := resourceVerbs(document, "events"); len(got) != 0 {
+			t.Fatalf("ClusterRole events verbs = %v, want no cluster-wide events grant", got)
+		}
+	}
+	registration := documentForTest(t, documents, "ConfigMap", "kos-system")
+	encoded, _, _ := unstructured.NestedString(registration.Object.Object, "data", controllerbackend.ControllerRuntimeConfigKey)
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(encoded), &entries); err != nil {
+		t.Fatalf("decode registration: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("registrations = %v, want one", entries)
+	}
+	foundGrant := false
+	for _, raw := range entries[0]["reads"].([]any) {
+		grant, _ := raw.(map[string]any)
+		if grant["group"] == "" && grant["resource"] == "events" && grant["scope"] == "Namespaced" {
+			foundGrant = true
+			namespaces, _ := grant["namespaces"].([]any)
+			got := make([]string, 0, len(namespaces))
+			for _, namespace := range namespaces {
+				got = append(got, namespace.(string))
+			}
+			if strings.Join(got, ",") != "kos-system,team-a" {
+				t.Fatalf("registered event namespaces = %v, want approved namespaces only", got)
+			}
+		}
+	}
+	if !foundGrant {
+		t.Fatalf("registered reads = %v, want the core Event grant", entries[0]["reads"])
+	}
+}
+
+// TestControllerBackendsOf__drops_an_unapproved_core_event_read pins
+// KOSD-C-78/KOSD-C-118: a read scope declared outside the installation grants
+// no Event read, so the backend has no approved namespace to observe.
+func TestControllerBackendsOf__drops_an_unapproved_core_event_read(t *testing.T) {
+	declaration := readScopeLoaded()
+	declaration.Contributions.Controllers[0].Observes = []GroupKind{{Kind: "Event"}}
+	declaration.Permissions = []Permission{{
+		Contribution: "delivery",
+		ReadScope: ReadScope{
+			Kinds:      []GroupKind{{Kind: "Event"}},
+			Namespaces: []string{"team-c"},
+		},
+	}}
+	backends := controllerBackendsOf("kos-notification", "", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
+	if len(backends) != 1 {
+		t.Fatalf("backends = %v, want one", backends)
+	}
+	if len(backends[0].Reads) != 0 {
+		t.Fatalf("reads = %+v, want no grant outside the approved namespaces", backends[0].Reads)
+	}
+}
+
+// TestControllerBackendsOf__refuses_core_event_as_a_managed_class pins
+// KOSD-C-78: even a hand-built declaration that names core Event as managed
+// produces no backend, so Event can never be claimed as an extension class.
+func TestControllerBackendsOf__refuses_core_event_as_a_managed_class(t *testing.T) {
+	declaration := readScopeLoaded()
+	declaration.Contributions.Controllers[0].Manages = []GroupKind{{Kind: "Event"}}
+	backends := controllerBackendsOf("kos-notification", "", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
+	if len(backends) != 0 {
+		t.Fatalf("backends = %v, want none for a core Event managed class", backends)
+	}
+}
+
 // TestControllerBackendsOf__grants_nothing_from_a_bare_group pins the empty
 // group's meaning: it names the core group and nothing else, so a read scope
 // that only lists groups yields no read class instead of widening into every

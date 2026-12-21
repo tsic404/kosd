@@ -109,10 +109,16 @@ func (s *Server) stagePlaceholder(ctx context.Context, object desiredObject, ide
 // for: the desired state is applied and the placeholder label drops, which is the
 // only read-side difference between the two (C-13).
 func (s *Server) materializePlaceholder(ctx context.Context, object desiredObject, staged types.UID) (failure *Error) {
+	unlock := s.lockChannelWrite(object.Type, object.Ref)
+	defer unlock()
+	return s.materializePlaceholderLocked(ctx, object, staged)
+}
+
+func (s *Server) materializePlaceholderLocked(ctx context.Context, object desiredObject, staged types.UID) (failure *Error) {
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
 	current, err := resource.Get(ctx, object.Ref.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return s.create(ctx, object)
+		return s.createLocked(ctx, object)
 	}
 	if err != nil {
 		return s.writeFailure(ctx, object.Type, err, object.Ref)
@@ -129,18 +135,17 @@ func (s *Server) materializePlaceholder(ctx context.Context, object desiredObjec
 			SideEffects:        SideEffectsNone,
 		}).about(object.Ref)
 	}
-	restore, failure := s.commitChannelCredential(ctx, object)
+	revision, restore, failure := s.commitChannelCredential(ctx, object, true)
 	if failure != nil {
 		return failure
 	}
-	// The credential lands with the terminal write, not with the placeholder: a
-	// set that never materializes leaves no registration behind (NOTIFY-C-5).
-	defer func() {
-		if failure != nil {
-			s.restoreChannelCredential(ctx, object.Ref.Name, restore)
+	if channelClass(object.Type) {
+		projected, projectFailure := projectChannelCredentialRevision(object, revision)
+		if projectFailure != nil {
+			return s.settleChannelProjectionFailure(ctx, object, nil, revision, restore, projectFailure)
 		}
-	}()
-	object = normalizeChannelCredentialRevision(object, current.Object)
+		object = projected
+	}
 	updated := applyDesired(current, object.Object)
 	if labels := updated.GetLabels(); labels != nil {
 		delete(labels, PlaceholderLabel)
@@ -151,10 +156,18 @@ func (s *Server) materializePlaceholder(ctx context.Context, object desiredObjec
 		}
 	}
 	if _, handled, failure := s.submitExtension(ctx, VerbUpdate, object.Type, object.Ref, updated.Object, current.GetResourceVersion(), "", ""); handled {
-		return failure
+		if failure != nil {
+			return s.settleChannelProjectionFailure(ctx, object, updated, revision, restore, failure)
+		}
+		return nil
 	}
 	if _, err := resource.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		return s.writeFailure(ctx, object.Type, err, object.Ref)
+		settled := s.settleChannelProjectionFailure(ctx, object, updated, revision, restore,
+			s.writeFailure(ctx, object.Type, err, object.Ref))
+		if channelClass(object.Type) && settled == nil {
+			return nil
+		}
+		return settled
 	}
 	return nil
 }
