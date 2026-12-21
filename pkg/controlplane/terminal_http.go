@@ -14,6 +14,14 @@ import (
 // grow the session's memory without bound.
 const maximumTerminalInputBytes = 64 * 1024
 
+// Create idempotency (KOSD-C-90).
+const (
+	// terminalIdempotencyHeader names the create idempotency key.
+	terminalIdempotencyHeader = "Idempotency-Key"
+	// terminalIdempotencyMaxKeyLength bounds one accepted key.
+	terminalIdempotencyMaxKeyLength = 64
+)
+
 // One audit read page (KOSD-C-96).
 const (
 	terminalAuditPageSize = 50
@@ -172,6 +180,22 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, invalidField("必须给出终端组件标识"))
 		return
 	}
+	key, failure := terminalIdempotencyKeyOf(r)
+	if failure != nil {
+		writeError(w, failure)
+		return
+	}
+	scope := terminalIdempotencyScope{
+		account:     console.Username,
+		consoleHash: console.ConsoleHash,
+		origin:      terminalOriginOf(r),
+		extension:   request.Extension,
+		key:         key,
+	}
+	if key != "" {
+		release := s.terminal.lockIdempotency(scope)
+		defer release()
+	}
 	if s.terminal.config.Extensions == nil || !s.terminal.config.Extensions.IsActive(request.Extension) {
 		writeError(w, &Error{
 			Code:        CodeCapabilityMissing,
@@ -180,6 +204,21 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 			SideEffects: SideEffectsNone,
 		})
 		return
+	}
+	if key != "" {
+		binding, bound, matched := s.terminal.idempotencyMatch(r.Context(), scope, s.terminal.now())
+		if matched {
+			if binding.target != target {
+				conflictFailure := terminalFailure(CodeConflict, StageValidate, "Idempotency-Key 已绑定到另一目标")
+				conflictFailure.RequiresUserAction = true
+				s.rejectTerminal(r, console, request.Extension, target, conflictFailure)
+				writeError(w, conflictFailure)
+				return
+			}
+			s.expireTerminal(r.Context(), bound)
+			writeJSON(w, http.StatusOK, terminalCreateResponse{terminalView: s.terminal.view(bound)})
+			return
+		}
 	}
 	resolved, failure := s.resolveTerminalTarget(r.Context(), target)
 	if failure != nil {
@@ -223,7 +262,7 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		account:      console.Username,
 		role:         console.Role,
 		extension:    request.Extension,
-		origin:       terminalOriginOf(r),
+		origin:       scope.origin,
 		consoleHash:  console.ConsoleHash,
 		target:       target,
 		identity:     target.Identity(),
@@ -235,6 +274,7 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		created:      now,
 		receipts:     map[uint64]TerminalReceipt{},
 		pending:      map[uint64]bool{},
+		keyed:        key != "",
 	}
 	stored, failure := s.terminal.registry.insert(session)
 	if failure != nil {
@@ -252,6 +292,9 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
 		writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，会话未建立"))
 		return
+	}
+	if key != "" {
+		s.terminal.registry.bindIdempotency(scope, target, session.id)
 	}
 	writeJSON(w, http.StatusCreated, terminalCreateResponse{terminalView: s.terminal.view(session), Token: token})
 }
@@ -906,16 +949,28 @@ func (s *Server) terminalExecutorReady(ctx context.Context, resolved terminalRes
 	if resolved.ended {
 		return terminalFailure(CodeTerminalTargetEnded, StageConnect, "目标已终止，需重新选择")
 	}
+	// An unreachable node or an unavailable executor can recover while the
+	// target and account stay unchanged, so repeating this create can succeed;
+	// an attach or input failure ends the session and is not retryable
+	// (KOSD-C-12, KOSD-C-93).
 	if resolved.target.Type == TerminalTargetTypeNode && !resolved.nodeReady {
-		return terminalFailure(CodeTerminalNodeUnreachable, StageConnect, "节点失联，暂不能建立会话")
+		failure := terminalFailure(CodeTerminalNodeUnreachable, StageConnect, "节点失联，暂不能建立会话")
+		failure.Retryable = true
+		return failure
 	}
 	if s.terminal.config.Executor == nil {
-		return terminalFailure(CodeTerminalExecutorUnavailable, StageConnect, "执行服务不可用，暂不能建立会话")
+		failure := terminalFailure(CodeTerminalExecutorUnavailable, StageConnect, "执行服务不可用，暂不能建立会话")
+		failure.Retryable = true
+		return failure
 	}
 	if failure := s.terminal.config.Executor.Available(ctx); failure != nil {
-		failure.Stage = StageConnect
-		failure.SideEffects = SideEffectsNone
-		return failure
+		normalized := *failure
+		normalized.Stage = StageConnect
+		normalized.SideEffects = SideEffectsNone
+		if normalized.Code == CodeTerminalExecutorUnavailable || normalized.Code == CodeTerminalNodeUnreachable {
+			normalized.Retryable = true
+		}
+		return &normalized
 	}
 	return nil
 }
@@ -971,6 +1026,35 @@ func terminalOriginOf(r *http.Request) string {
 		origin = origin[:512]
 	}
 	return origin
+}
+
+// terminalIdempotencyKeyOf reads the create idempotency key (KOSD-C-90). A
+// missing header is a keyless request; several values or a value outside the
+// accepted ASCII set are invalid_field.
+func terminalIdempotencyKeyOf(r *http.Request) (string, *Error) {
+	values := r.Header.Values(terminalIdempotencyHeader)
+	if len(values) == 0 {
+		return "", nil
+	}
+	if len(values) > 1 {
+		return "", invalidField("Idempotency-Key 只能出现一个值")
+	}
+	key := values[0]
+	if len(key) == 0 || len(key) > terminalIdempotencyMaxKeyLength {
+		return "", invalidField("Idempotency-Key 必须是 1 至 64 位 ASCII 字母、数字、- 或 _")
+	}
+	for index := 0; index < len(key); index++ {
+		character := key[index]
+		switch {
+		case character >= 'a' && character <= 'z',
+			character >= 'A' && character <= 'Z',
+			character >= '0' && character <= '9',
+			character == '-', character == '_':
+		default:
+			return "", invalidField("Idempotency-Key 必须是 1 至 64 位 ASCII 字母、数字、- 或 _")
+		}
+	}
+	return key, nil
 }
 
 // bearerOf reads one bearer token; no cookie is consulted (KOSD-C-91).

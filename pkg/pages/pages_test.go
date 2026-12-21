@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,32 @@ func (d declarations) PageFor(id string, role write.Role) (extension.Page, bool)
 		}
 	}
 	return extension.Page{}, false
+}
+
+// ownedDeclarations is a page projection that also reports the verified
+// component that contributed each resolved page (KOSD-C-53).
+type ownedDeclarations struct {
+	pages  declarations
+	owners map[string]string
+}
+
+// Pages implements Declarations.
+func (d ownedDeclarations) Pages() []extension.Page { return d.pages }
+
+// PageFor implements Declarations.
+func (d ownedDeclarations) PageFor(id string, role write.Role) (extension.Page, bool) {
+	return d.pages.PageFor(id, role)
+}
+
+// PageContributor implements pageContributors.
+func (d ownedDeclarations) PageContributor(id string, role write.Role) (string, bool) {
+	for _, page := range d.pages {
+		if page.ID == id && page.Allows(role) {
+			contributor, found := d.owners[id]
+			return contributor, found
+		}
+	}
+	return "", false
 }
 
 // readingsFunc adapts a function to Readings.
@@ -338,6 +365,105 @@ func TestReadRejectsContradictoryItems(t *testing.T) {
 				t.Fatalf("message = %q, want %q", failure.Message, testCase.want)
 			}
 		})
+	}
+}
+
+// TestReadMarksOnlyTheKosConsoleTerminalPage__withTerminalPresentation checks
+// KOSD-C-53: the single-page success response carries the reserved
+// presentation only for the active terminal page contributed by kos-console,
+// while the list keeps its shape and another contributor's same-ID page omits
+// the marker.
+func TestReadMarksOnlyTheKosConsoleTerminalPage__withTerminalPresentation(t *testing.T) {
+	terminalPage := extension.Page{
+		ID: terminalPageID, Title: "Terminal", Location: "native", ReadOnly: true,
+		ReadOnlyReason: "终端页只读展示",
+		Items:          []extension.PageItem{localItem("sessions")},
+	}
+	service := New(ownedDeclarations{
+		pages:  declarations{terminalPage},
+		owners: map[string]string{terminalPageID: terminalPageContributor},
+	}, Config{})
+	page, failure := service.Read(context.Background(), sessionWith(write.RoleOwner), terminalPageID)
+	if failure != nil {
+		t.Fatalf("read terminal page: %v", failure)
+	}
+	if page.ID != terminalPageID || page.Presentation != terminalPresentation {
+		t.Fatalf("terminal page = id %q presentation %q", page.ID, page.Presentation)
+	}
+	encoded, err := json.Marshal(page)
+	if err != nil {
+		t.Fatalf("marshal terminal page: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("decode terminal page: %v", err)
+	}
+	if decoded["id"] != terminalPageID || decoded["presentation"] != terminalPresentation {
+		t.Fatalf("single-page JSON = %s, want the terminal presentation", encoded)
+	}
+	for _, forbidden := range []string{"token", "scripts", "documents", "input", "output", "stream"} {
+		if _, present := decoded[forbidden]; present {
+			t.Fatalf("terminal projection carries %q: %s", forbidden, encoded)
+		}
+	}
+	listJSON, err := json.Marshal(service.List(sessionWith(write.RoleOwner)))
+	if err != nil {
+		t.Fatalf("marshal list: %v", err)
+	}
+	if strings.Contains(string(listJSON), "presentation") {
+		t.Fatalf("list response carries presentation: %s", listJSON)
+	}
+
+	otherService := New(ownedDeclarations{
+		pages:  declarations{terminalPage},
+		owners: map[string]string{terminalPageID: "another-component"},
+	}, Config{})
+	otherPage, failure := otherService.Read(
+		context.Background(), sessionWith(write.RoleOwner), terminalPageID)
+	if failure != nil {
+		t.Fatalf("read other contributor terminal page: %v", failure)
+	}
+	if otherPage.Presentation != "" {
+		t.Fatalf("other contributor presentation = %q, want omitted", otherPage.Presentation)
+	}
+	otherJSON, err := json.Marshal(otherPage)
+	if err != nil {
+		t.Fatalf("marshal other contributor page: %v", err)
+	}
+	if strings.Contains(string(otherJSON), "presentation") {
+		t.Fatalf("other contributor page carries presentation: %s", otherJSON)
+	}
+
+	otherID := terminalPage
+	otherID.ID = "console-status"
+	otherIDPage, failure := New(ownedDeclarations{
+		pages:  declarations{otherID},
+		owners: map[string]string{otherID.ID: terminalPageContributor},
+	}, Config{}).Read(context.Background(), sessionWith(write.RoleOwner), otherID.ID)
+	if failure != nil {
+		t.Fatalf("read kos-console page with another id: %v", failure)
+	}
+	if otherIDPage.Presentation != "" {
+		t.Fatalf("non-terminal page presentation = %q, want omitted", otherIDPage.Presentation)
+	}
+
+	plainPage, failure := New(declarations{terminalPage}, Config{}).Read(
+		context.Background(), sessionWith(write.RoleOwner), terminalPageID)
+	if failure != nil {
+		t.Fatalf("read page without verified contributor: %v", failure)
+	}
+	if plainPage.Presentation != "" {
+		t.Fatalf("page without verified ownership presentation = %q, want omitted", plainPage.Presentation)
+	}
+
+	restricted := terminalPage
+	restricted.RequiredRole = string(write.RoleOwner)
+	_, failure = New(ownedDeclarations{
+		pages:  declarations{restricted},
+		owners: map[string]string{terminalPageID: terminalPageContributor},
+	}, Config{}).Read(context.Background(), sessionWith(write.RoleGuest), terminalPageID)
+	if failure == nil || failure.Code != controlplane.CodeNotFound {
+		t.Fatalf("guest read failure = %+v, want not found", failure)
 	}
 }
 

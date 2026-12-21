@@ -34,6 +34,13 @@ type Declarations interface {
 	PageFor(id string, role write.Role) (extension.Page, bool)
 }
 
+// pageContributors reports the verified component that contributed the page a
+// session role resolves (KOSD-C-53). A declarations projection without this
+// seam does not emit the reserved presentation marker.
+type pageContributors interface {
+	PageContributor(id string, role write.Role) (string, bool)
+}
+
 // Reading is one item's current value and the moment its source observed it
 // (C-53). A source that reads at request time stamps the read time, which is
 // what C-13's stale marker compares against StaleThreshold.
@@ -132,6 +139,16 @@ type Service struct {
 	instanceActions InstanceActions
 	rowProjector    RowProjector
 }
+
+const (
+	// terminalPageID and terminalPageContributor identify the one page that
+	// selects the built-in terminal presentation (KOSD-C-53).
+	terminalPageID          = "terminal"
+	terminalPageContributor = "kos-console"
+	// terminalPresentation is the only reserved presentation value this
+	// version emits (KOSD-C-53).
+	terminalPresentation = "terminal-v1"
+)
 
 // New builds the page shell.
 func New(declarations Declarations, config Config) *Service {
@@ -289,6 +306,9 @@ type Page struct {
 	// only on the single-page response when the request negotiated exactly v1
 	// and the owning contribution is ready (APPSTORE-C-87).
 	InstanceActionProtocol string `json:"instanceActionProtocol,omitempty"`
+	// Presentation selects the built-in terminal renderer (KOSD-C-53). It is
+	// emitted only for the active terminal page contributed by kos-console.
+	Presentation string `json:"presentation,omitempty"`
 }
 
 // List returns the pages a console session's role may see, ordered by
@@ -328,7 +348,8 @@ func (s *Service) ListForRead(ctx context.Context, session identity.Session) []S
 // no active component declares answer with the same failure, so an entry the
 // caller cannot see is indistinguishable from one that does not exist (C-22).
 func (s *Service) Read(ctx context.Context, session identity.Session, id string) (Page, *controlplane.Error) {
-	page, found := s.declared().PageFor(id, session.Role)
+	declared := s.declared()
+	page, found := declared.PageFor(id, session.Role)
 	if !found {
 		return Page{}, pageNotFound()
 	}
@@ -479,6 +500,13 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 			renderedItem.Reason = readOnlyRowsReason
 		}
 		rendered.Items = append(rendered.Items, renderedItem)
+	}
+	if page.ID == terminalPageID {
+		if owners, ok := declared.(pageContributors); ok {
+			if contributor, found := owners.PageContributor(page.ID, session.Role); found && contributor == terminalPageContributor {
+				rendered.Presentation = terminalPresentation
+			}
+		}
 	}
 	return rendered, nil
 }

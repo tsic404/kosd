@@ -70,6 +70,12 @@ func (r *RegistrySource) PageFor(id string, role write.Role) (extension.Page, bo
 	return r.current().PageFor(id, role)
 }
 
+// PageContributor returns the verified component that contributed the resolved
+// page (KOSD-C-53).
+func (r *RegistrySource) PageContributor(id string, role write.Role) (string, bool) {
+	return r.current().PageContributor(id, role)
+}
+
 // Setting resolves one setting item.
 func (r *RegistrySource) Setting(id string) (extension.Setting, bool) {
 	return r.current().Setting(id)

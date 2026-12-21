@@ -400,6 +400,23 @@ func (r *Registry) PageFor(id string, role write.Role) (Page, bool) {
 	return Page{}, false
 }
 
+// PageContributor returns the verified identifier of the component that
+// contributed the page a role resolves (KOSD-C-53). It follows the same
+// first-allowed order as PageFor, so another component's same-ID page never
+// inherits this component's ownership.
+func (r *Registry) PageContributor(id string, role write.Role) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	for _, page := range r.pages {
+		if page.ID != id || !page.Allows(role) {
+			continue
+		}
+		return page.Contributor, true
+	}
+	return "", false
+}
+
 // Settings returns the loaded setting items.
 func (r *Registry) Settings() []Setting {
 	if r == nil {
