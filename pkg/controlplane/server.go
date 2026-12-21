@@ -202,7 +202,9 @@ type Config struct {
 	Logs LogSource
 	// ChannelCredentials holds the credentials a notification channel
 	// configuration carries (KOSD-C-14). A nil store refuses a channel write
-	// that carries one instead of storing it in the object (NOTIFY-C-5).
+	// that carries one instead of storing it in the object (NOTIFY-C-5). A
+	// store that keeps credential revisions persists them; other stores are
+	// adapted in process.
 	ChannelCredentials notification.CredentialStore
 	// Maintenance drives the node maintenance steps of C-65; nil leaves the
 	// maintenance routes unserved.
@@ -248,7 +250,8 @@ type Server struct {
 	extensions         ExtensionKinds
 	extensionInstalls  ExtensionInstallSource
 	extensionWriter    ExtensionWriter
-	channelCredentials notification.CredentialStore
+	channelCredentials ChannelCredentialStore
+	channelWrites      keyedMutex
 	controllers        ControllerAvailability
 	discoveries        DiscoverySources
 	authorizer         Authorizer
@@ -298,7 +301,7 @@ func New(config Config) (*Server, error) {
 		catalogue:          config.Catalogue,
 		componentRelease:   config.ComponentRelease,
 		logs:               config.Logs,
-		channelCredentials: config.ChannelCredentials,
+		channelCredentials: adaptChannelCredentialStore(config.ChannelCredentials),
 		degradation:        config.Degradation,
 		protection:         config.Protection,
 		storageCapacity:    config.StorageCapacity,
@@ -660,7 +663,12 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
 			return
 		}
-		existing = normalizeChannelCredentialRevision(existing, current.Object)
+		normalized, normalizeFailure := s.normalizeChannelCredentialRevision(ctx, existing, current.Object)
+		if normalizeFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", normalizeFailure))
+			return
+		}
+		existing = normalized
 		if len(changes(current.Object, existing.Object.Object)) > 0 {
 			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", (&Error{
 				Code:               CodeObjectExists,
@@ -833,7 +841,12 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
 		return
 	}
-	object = normalizeChannelCredentialRevision(object, current.Object)
+	normalized, normalizeFailure := s.normalizeChannelCredentialRevision(ctx, object, current.Object)
+	if normalizeFailure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", normalizeFailure))
+		return
+	}
+	object = normalized
 	if len(changes(current.Object, object.Object.Object)) == 0 {
 		s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
 		writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref), Idempotent: true})
@@ -1000,45 +1013,68 @@ func (s *Server) operationContext(parent context.Context) (context.Context, cont
 // desired state is not an error: repeating a write must converge, not fork
 // (C-12).
 func (s *Server) create(ctx context.Context, object desiredObject) (failure *Error) {
-	restore, failure := s.commitChannelCredential(ctx, object)
+	unlock := s.lockChannelWrite(object.Type, object.Ref)
+	defer unlock()
+	return s.createLocked(ctx, object)
+}
+
+func (s *Server) createLocked(ctx context.Context, object desiredObject) (failure *Error) {
+	revision, restore, failure := s.commitChannelCredential(ctx, object, true)
 	if failure != nil {
 		return failure
 	}
-	// A credential is written before the object so a channel never points at an
-	// unregistered secret; a refused object write puts the previous registration
-	// back instead of leaving the new one behind (NOTIFY-C-5).
-	defer func() {
-		if failure != nil {
-			s.restoreChannelCredential(ctx, object.Ref.Name, restore)
+	if channelClass(object.Type) {
+		projected, projectFailure := projectChannelCredentialRevision(object, revision)
+		if projectFailure != nil {
+			return s.settleChannelProjectionFailure(ctx, object, nil, revision, restore, projectFailure)
 		}
-	}()
+		object = projected
+	}
 	if _, handled, failure := s.submitExtension(ctx, VerbCreate, object.Type, object.Ref, object.Object.Object, "", "", ""); handled {
-		return failure
+		if failure != nil {
+			return s.settleChannelProjectionFailure(ctx, object, object.Object, revision, restore, failure)
+		}
+		return nil
 	}
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
 	if _, err := resource.Create(ctx, object.Object, metav1.CreateOptions{}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
-			return s.writeFailure(ctx, object.Type, err, object.Ref)
+			return s.settleChannelProjectionFailure(ctx, object, object.Object, revision, restore,
+				s.writeFailure(ctx, object.Type, err, object.Ref))
 		}
 		current, readErr := s.awaitObject(ctx, object.Type, object.Ref)
 		if readErr != nil {
+			if channelClass(object.Type) && object.HasCredential {
+				return channelProjectionUnknown(object.Ref, "对象 "+object.Ref.String()+" 已存在，但渠道凭据投影结果未能确认，请重试")
+			}
 			// The identity already exists, which is what the request asked for; a
 			// cached source that has not caught up must not turn a repeat into a
 			// failure (C-12).
 			s.log.Warn("created object not yet readable; accepting", "object", object.Ref.String(), "error", readErr)
 			return nil
 		}
-		existing := normalizeChannelCredentialRevision(object, current.Object)
-		if len(changes(current.Object, existing.Object.Object)) == 0 {
+		if len(changes(current.Object, object.Object.Object)) == 0 {
+			if channelClass(object.Type) && !s.channelProjectionLanded(ctx, object, revision) {
+				return channelProjectionUnknown(object.Ref, "对象 "+object.Ref.String()+" 已存在且与期望一致，但渠道凭据修订未能确认，请重试")
+			}
 			return nil
 		}
-		return (&Error{
+		existing := (&Error{
 			Code:               CodeObjectExists,
 			Message:            "对象 " + object.Ref.String() + " 已存在且期望状态不同",
 			Stage:              StageValidate,
 			RequiresUserAction: true,
 			SideEffects:        SideEffectsNone,
 		}).about(object.Ref)
+		if channelClass(object.Type) {
+			if err := s.restoreChannelCredential(ctx, object.Ref.Name, restore); err != nil {
+				copied := *existing
+				copied.SideEffects = SideEffectsUnknown
+				copied.Message = "对象 " + object.Ref.String() + " 已存在，渠道凭据回滚结果未能确认，请重试"
+				return &copied
+			}
+		}
+		return existing
 	}
 	return nil
 }
@@ -1061,29 +1097,56 @@ func (s *Server) update(ctx context.Context, object desiredObject, expected stri
 // conflict on that version asks the caller to re-read and re-judge instead of
 // writing a stale reference decision to a newer object (C-05, C-97).
 func (s *Server) updateAt(ctx context.Context, object desiredObject, current *unstructured.Unstructured, expected string) (retry bool, failure *Error) {
-	restore, failure := s.commitChannelCredential(ctx, object)
+	unlock := s.lockChannelWrite(object.Type, object.Ref)
+	defer unlock()
+	if channelClass(object.Type) && !object.HasCredential && current != nil {
+		if nestedText(current.Object, "spec", "configuration", "endpoint") !=
+			nestedText(object.Object.Object, "spec", "configuration", "endpoint") {
+			if s.channelCredentials != nil {
+				if stored, _, _, known := s.storedChannelCredential(ctx, object.Ref.Name); !known || stored != "" {
+					object.HasCredential, object.Credential = true, ""
+				}
+			}
+		}
+	}
+	revision, restore, failure := s.commitChannelCredential(ctx, object, false)
 	if failure != nil {
 		return false, failure
 	}
-	defer func() {
-		if failure != nil {
-			s.restoreChannelCredential(ctx, object.Ref.Name, restore)
+	if object.HasCredential {
+		projected, projectFailure := projectChannelCredentialRevision(object, revision)
+		if projectFailure != nil {
+			return false, s.settleChannelProjectionFailure(ctx, object, nil, revision, restore, projectFailure)
 		}
-	}()
+		object = projected
+	} else {
+		normalized, normalizeFailure := s.normalizeChannelCredentialRevision(ctx, object, current.Object)
+		if normalizeFailure != nil {
+			return false, normalizeFailure
+		}
+		object = normalized
+	}
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
-	object = normalizeChannelCredentialRevision(object, current.Object)
 	updated := applyDesired(current, object.Object)
 	if expected != "" {
 		updated.SetResourceVersion(expected)
 	}
 	if _, handled, failure := s.submitExtension(ctx, VerbUpdate, object.Type, object.Ref, updated.Object, expected, "", ""); handled {
-		return false, failure
+		if failure != nil {
+			return false, s.settleChannelProjectionFailure(ctx, object, updated, revision, restore, failure)
+		}
+		return false, nil
 	}
 	if _, err := resource.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		if apierrors.IsConflict(err) {
-			return true, s.writeFailure(ctx, object.Type, err, object.Ref)
+		writeFailure := s.writeFailure(ctx, object.Type, err, object.Ref)
+		settled := s.settleChannelProjectionFailure(ctx, object, updated, revision, restore, writeFailure)
+		if channelClass(object.Type) && settled == nil {
+			return false, nil
 		}
-		return false, s.writeFailure(ctx, object.Type, err, object.Ref)
+		if apierrors.IsConflict(err) {
+			return true, settled
+		}
+		return false, settled
 	}
 	return false, nil
 }

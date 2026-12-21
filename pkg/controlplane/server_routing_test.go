@@ -318,6 +318,7 @@ func TestErrorStatus__maps_every_stable_code_to_its_contract_status(t *testing.T
 	cases := map[string]int{
 		CodeInvalidRequest:                        http.StatusBadRequest,
 		CodeInvalidField:                          http.StatusBadRequest,
+		CodeMetadataAnnotationReserved:            http.StatusBadRequest,
 		CodeUnauthenticated:                       http.StatusUnauthorized,
 		CodeLoginFailed:                           http.StatusUnauthorized,
 		CodeTerminalUnauthenticated:               http.StatusUnauthorized,
@@ -353,6 +354,7 @@ func TestErrorStatus__maps_every_stable_code_to_its_contract_status(t *testing.T
 		CodeTerminalAuditUnavailable:              http.StatusServiceUnavailable,
 		CodeTerminalTargetSourceUnavailable:       http.StatusServiceUnavailable,
 		CodeExtensionWriteUnavailable:             http.StatusServiceUnavailable,
+		CodeCredentialRevisionProjectionFailed:    http.StatusServiceUnavailable,
 		CodeInternal:                              http.StatusInternalServerError,
 		"an_unknown_code":                         http.StatusInternalServerError,
 	}

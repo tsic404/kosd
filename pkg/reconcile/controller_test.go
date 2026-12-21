@@ -114,6 +114,36 @@ func TestWaitingDuplicateBecomesOneRound(t *testing.T) {
 	expectNoRound(t, rounds, 100*time.Millisecond)
 }
 
+// TestRequestsWithDifferentGroupsOrEventEpochsDoNotCoalesce pins the queue
+// identity KOSD-C-109 and KOSD-C-79 require: same-kind requests from different
+// groups, and Event rounds from different observation baselines, remain
+// distinct queue entries.
+func TestRequestsWithDifferentGroupsOrEventEpochsDoNotCoalesce(t *testing.T) {
+	rounds := make(chan reconcile.Request, 4)
+	controller := newController(t, settleReconciler(rounds), reconcile.Options{Workers: 1})
+	requests := []reconcile.Request{
+		{Group: "widgets.example.test", Kind: "Same", Namespace: "default", Name: "one"},
+		{Group: "gadgets.example.test", Kind: "Same", Namespace: "default", Name: "one"},
+		{Kind: "Event", Namespace: "default", Name: "one", EventEpoch: 1},
+		{Kind: "Event", Namespace: "default", Name: "one", EventEpoch: 2},
+	}
+	for _, request := range requests {
+		controller.Enqueue(request)
+	}
+	start(t, controller)
+
+	seen := map[reconcile.Request]bool{}
+	for range requests {
+		seen[waitRound(t, rounds)] = true
+	}
+	for _, want := range requests {
+		if !seen[want] {
+			t.Fatalf("requests seen = %v, want %+v", seen, want)
+		}
+	}
+	expectNoRound(t, rounds, 100*time.Millisecond)
+}
+
 func TestAnErrorRoundIsRetried(t *testing.T) {
 	rounds := make(chan reconcile.Request, 4)
 	reconciler := &roundFunc{

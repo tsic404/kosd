@@ -193,7 +193,9 @@ func TestRuntimeManagerDispatch__RefusesAnIncompleteBackend(t *testing.T) {
 		t.Fatal("a verified backend was not dispatched")
 	}
 	remote, isRemote := reconciler.(remoteReconciler)
-	if !isRemote || remote.targets["Widget"].resource != "widgets" || remote.targets["ConfigMap"].resource != "configmaps" {
+	widgetTarget := remote.targets[schema.GroupKind{Group: runtimeWidgetGroup, Kind: "Widget"}]
+	configMapTarget := remote.targets[schema.GroupKind{Kind: "ConfigMap"}]
+	if !isRemote || widgetTarget.resource != "widgets" || configMapTarget.resource != "configmaps" {
 		t.Fatalf("reconciler = %#v, want the declared and observed targets", reconciler)
 	}
 }
@@ -203,11 +205,13 @@ func TestRuntimeManagerDispatch__RefusesAnIncompleteBackend(t *testing.T) {
 // that is not HTTPS and a backend that cannot be reached are errors for the
 // loop, while a refusal answers without a round and a 503 asks for a retry.
 func TestRemoteReconciler__ReportsUndeclaredTargetsAndUnreachableBackends(t *testing.T) {
-	request := reconcile.Request{Kind: "Widget", Namespace: "default", Name: "one"}
-	targets := map[string]controllerTarget{"Widget": {group: runtimeWidgetGroup, resource: "widgets"}}
+	request := reconcile.Request{Group: runtimeWidgetGroup, Kind: "Widget", Namespace: "default", Name: "one"}
+	targets := map[schema.GroupKind]controllerTarget{
+		{Group: runtimeWidgetGroup, Kind: "Widget"}: {group: runtimeWidgetGroup, resource: "widgets"},
+	}
 
 	undeclared := remoteReconciler{client: http.DefaultClient, endpoint: "https://backend.test", targets: targets}
-	if _, err := undeclared.Reconcile(context.Background(), reconcile.Request{Kind: "Volume"}); err == nil {
+	if _, err := undeclared.Reconcile(context.Background(), reconcile.Request{Group: runtimeWidgetGroup, Kind: "Volume"}); err == nil {
 		t.Fatal("an undeclared kind was dispatched")
 	}
 

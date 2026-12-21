@@ -95,17 +95,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, log, http.StatusConflict, CodeChannelNotDeliverable, "the channel belongs to another installation")
 		return
 	}
-	if channel.ConfigVersion != request.ConfigVersion || channel.Destination != request.Destination {
+	if channel.Revision < 0 || channel.ConfigVersion != request.ConfigVersion || channel.Destination != request.Destination {
 		h.refuse(w, log, http.StatusConflict, CodeTargetMismatch, "the request does not match the channel")
 		return
 	}
-	credential, err := h.Channels.Credential(r.Context(), channel.Name)
-	if errors.Is(err, ErrCredentialMissing) {
+	credential, storedRevision, exists, err := h.Channels.Stored(r.Context(), channel.Name)
+	if err != nil {
+		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "read the stored credential")
+		return
+	}
+	if storedRevision != channel.Revision {
+		h.refuse(w, log, http.StatusConflict, CodeTargetMismatch, "the projected credential revision does not match the store")
+		return
+	}
+	if !exists || credential == "" {
 		h.refuse(w, log, http.StatusUnprocessableEntity, CodeCredentialMissing, "the channel credential is not set")
 		return
 	}
+	token, present, err := normalizeStoredCredential(credential)
 	if err != nil {
 		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "read the channel credential")
+		return
+	}
+	if !present {
+		h.refuse(w, log, http.StatusUnprocessableEntity, CodeCredentialMissing, "the channel credential is not set")
+		return
+	}
+	credentialPayload, err := json.Marshal(struct {
+		BearerToken string `json:"bearerToken"`
+	}{BearerToken: token})
+	if err != nil {
+		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "encode the channel credential")
 		return
 	}
 	body, err := json.Marshal(Response{
@@ -114,7 +134,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ConfigVersion: request.ConfigVersion,
 		Destination:   request.Destination,
 		ExpiresAt:     expiresAt.UTC().Format(time.RFC3339),
-		Credential:    credential,
+		Credential:    credentialPayload,
 	})
 	if err != nil {
 		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "encode the answer")

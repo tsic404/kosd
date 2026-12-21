@@ -162,6 +162,10 @@ func newFixture(t *testing.T, mutate func(*kubernetesfake.Clientset, *fixture)) 
 	if err != nil {
 		t.Fatalf("bindings: %v", err)
 	}
+	storedCredential, err := encodeCredentialRecord(`{"bearerToken":"s3cr3t"}`, 2)
+	if err != nil {
+		t.Fatalf("encode credential: %v", err)
+	}
 	kube := kubernetesfake.NewSimpleClientset(
 		&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Name: BindingConfigMap, Namespace: "kos-system"},
@@ -169,7 +173,7 @@ func newFixture(t *testing.T, mutate func(*kubernetesfake.Clientset, *fixture)) 
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: CredentialSecret, Namespace: "kos-system"},
-			Data:       map[string][]byte{"hooks": []byte(`{"token":"s3cr3t"}`)},
+			Data:       map[string][]byte{"hooks": storedCredential},
 		},
 	)
 
@@ -183,14 +187,17 @@ func newFixture(t *testing.T, mutate func(*kubernetesfake.Clientset, *fixture)) 
 			"name":            "hooks",
 			"uid":             "channel-uid",
 			"resourceVersion": "17",
+			"generation":      int64(7),
 			"annotations": map[string]any{
-				notification.CredentialRevisionAnnotation: "rev-2",
-				InstallAnnotation:                         "install-1",
+				CredentialRevisionAnnotation: "2",
+				InstallAnnotation:            "install-1",
 			},
 		},
 		"spec": map[string]any{
-			"kind":     notification.ChannelKindWebhook,
-			"endpoint": "https://hooks.example.test/notify",
+			"type": notification.ChannelKindWebhook,
+			"configuration": map[string]any{
+				"endpoint": "https://hooks.example.test/notify",
+			},
 		},
 	}}
 	dynamic := fake.NewSimpleDynamicClientWithCustomListKinds(
@@ -257,7 +264,7 @@ func validRequest(attempt string) Request {
 	return Request{
 		AttemptID:     attempt,
 		ChannelUID:    "channel-uid",
-		ConfigVersion: "17:rev-2",
+		ConfigVersion: "7.2",
 		Destination:   "https://hooks.example.test/notify",
 	}
 }
@@ -276,15 +283,55 @@ func TestDeliveryIssuesOneAttempt(t *testing.T) {
 		t.Fatalf("decode the answer: %v", err)
 	}
 	if response.AttemptID != "attempt-1" || response.ChannelUID != "channel-uid" ||
-		response.ConfigVersion != "17:rev-2" || response.Destination != "https://hooks.example.test/notify" {
+		response.ConfigVersion != "7.2" || response.Destination != "https://hooks.example.test/notify" {
 		t.Fatalf("the answer does not echo the request: %+v", response)
 	}
 	expiresAt, err := time.Parse(time.RFC3339, response.ExpiresAt)
 	if err != nil || !expiresAt.Equal(fixture.now.Add(CredentialTTL)) {
 		t.Fatalf("expiresAt = %q, want %s", response.ExpiresAt, fixture.now.Add(CredentialTTL))
 	}
-	if string(response.Credential) != `{"token":"s3cr3t"}` {
-		t.Fatalf("credential = %s", response.Credential)
+	if string(response.Credential) != `{"bearerToken":"s3cr3t"}` {
+		t.Fatalf("credential = %s, want only bearerToken", response.Credential)
+	}
+	var credentialObject map[string]json.RawMessage
+	if err := json.Unmarshal(response.Credential, &credentialObject); err != nil {
+		t.Fatalf("decode the credential object: %v", err)
+	}
+	if len(credentialObject) != 1 {
+		t.Fatalf("credential fields = %v, want only bearerToken", credentialObject)
+	}
+	if _, present := credentialObject["token"]; present {
+		t.Fatalf("credential = %s, legacy token field leaked", response.Credential)
+	}
+}
+
+// TestDeliveryReadsOneStoredSnapshot verifies NOTIFY-C-10 under a concurrent
+// rotation: the handler reads the stored credential and revision once, so the
+// token it returns is the one that matched the verified revision, not a newer
+// token from a second read.
+func TestDeliveryReadsOneStoredSnapshot(t *testing.T) {
+	channels := &rotatingChannels{
+		channel: matchingChannel(),
+		snapshots: []rotatingSnapshot{
+			{credential: `{"bearerToken":"old"}`, revision: 2, exists: true},
+			{credential: `{"bearerToken":"new"}`, revision: 3, exists: true},
+		},
+	}
+	handler := approvedHandler(channels, stubLedger{ok: true}, approvedBindings())
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, peerRequest(t, matchingRequest()))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d (%s), want 200", recorder.Code, recorder.Body.String())
+	}
+	var response Response
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode the answer: %v", err)
+	}
+	if string(response.Credential) != `{"bearerToken":"old"}` {
+		t.Fatalf("credential = %s, want the verified snapshot's token", response.Credential)
+	}
+	if channels.calls != 1 {
+		t.Fatalf("stored snapshot reads = %d, want one read for revision and value", channels.calls)
 	}
 }
 
@@ -351,10 +398,107 @@ func TestDeliveryDistinguishesTargetAndChannel(t *testing.T) {
 	}
 
 	request = validRequest("attempt-3")
-	request.ConfigVersion = "17:rev-3"
+	request.ConfigVersion = "7.3"
 	status, code, _ = fixture.deliver(t, request)
 	if status != http.StatusConflict || code != CodeTargetMismatch {
 		t.Fatalf("wrong version = %d/%s, want 409/%s", status, code, CodeTargetMismatch)
+	}
+}
+
+// TestDeliveryRefusesProjectedRevisionMismatch verifies NOTIFY-C-10's stored
+// revision check: a request matching the projected annotation is still refused
+// when the control plane's stored revision disagrees with it.
+func TestDeliveryRefusesProjectedRevisionMismatch(t *testing.T) {
+	fixture := newFixture(t, nil)
+	stored, err := encodeCredentialRecord(`{"bearerToken":"new"}`, 1)
+	if err != nil {
+		t.Fatalf("encode credential: %v", err)
+	}
+	secret, err := fixture.kube.CoreV1().Secrets("kos-system").Get(context.Background(), CredentialSecret, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the credential secret: %v", err)
+	}
+	secret.Data["hooks"] = stored
+	if _, err := fixture.kube.CoreV1().Secrets("kos-system").Update(context.Background(), secret, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update the credential secret: %v", err)
+	}
+	status, code, _ := fixture.deliver(t, validRequest("attempt-1"))
+	if status != http.StatusConflict || code != CodeTargetMismatch {
+		t.Fatalf("stored revision mismatch = %d/%s, want 409/%s", status, code, CodeTargetMismatch)
+	}
+}
+
+// TestDeliveryRefusesLegacyStoredCredential pins NOTIFY-C-1 and NOTIFY-C-10:
+// a legacy or malformed authentication object is never handed out, even when
+// its stored revision matches the channel projection.
+func TestDeliveryRefusesLegacyStoredCredential(t *testing.T) {
+	fixture := newFixture(t, nil)
+	stored, err := encodeCredentialRecord(`{"token":"s3cr3t"}`, 2)
+	if err != nil {
+		t.Fatalf("encode credential: %v", err)
+	}
+	secret, err := fixture.kube.CoreV1().Secrets("kos-system").Get(context.Background(), CredentialSecret, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the credential secret: %v", err)
+	}
+	secret.Data["hooks"] = stored
+	if _, err := fixture.kube.CoreV1().Secrets("kos-system").Update(context.Background(), secret, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update the credential secret: %v", err)
+	}
+	status, code, _ := fixture.deliver(t, validRequest("attempt-1"))
+	if status != http.StatusServiceUnavailable || code != CodeUseUnavailable {
+		t.Fatalf("legacy stored credential = %d/%s, want 503/%s", status, code, CodeUseUnavailable)
+	}
+}
+
+// TestDeliveryRefusesLegacyChannelShape pins NOTIFY-C-1: a stored legacy
+// spec.kind/spec.endpoint channel is not deliverable.
+func TestDeliveryRefusesLegacyChannelShape(t *testing.T) {
+	fixture := newFixture(t, func(_ *kubernetesfake.Clientset, fixture *fixture) {
+		channel, err := fixture.dynamic.Resource(fixture.channelGVR).Get(context.Background(), "hooks", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("read channel: %v", err)
+		}
+		channel.Object["spec"] = map[string]any{
+			"kind":     notification.ChannelKindWebhook,
+			"endpoint": "https://hooks.example.test/notify",
+		}
+		if _, err := fixture.dynamic.Resource(fixture.channelGVR).Update(context.Background(), channel, metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("update legacy channel: %v", err)
+		}
+	})
+	status, _, payload := fixture.deliver(t, validRequest("attempt-1"))
+	if status == http.StatusOK || bytes.Contains(payload, []byte("s3cr3t")) {
+		t.Fatalf("legacy channel delivered = %d %s, want refusal without credential", status, payload)
+	}
+}
+
+// TestDeliveryRefusesNonCanonicalRevisionAnnotation verifies NOTIFY-C-10's
+// version shape: a leading-zero or non-decimal annotation makes the projected
+// version invalid, so the request is a target mismatch.
+func TestDeliveryRefusesNonCanonicalRevisionAnnotation(t *testing.T) {
+	for _, annotation := range []string{"02", "2a", "-1", ""} {
+		t.Run("annotation "+annotation, func(t *testing.T) {
+			fixture := newFixture(t, nil)
+			channel, err := fixture.dynamic.Resource(fixture.channelGVR).Get(context.Background(), "hooks", metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("read channel: %v", err)
+			}
+			annotations := channel.GetAnnotations()
+			if annotation == "" {
+				delete(annotations, CredentialRevisionAnnotation)
+			} else {
+				annotations[CredentialRevisionAnnotation] = annotation
+			}
+			channel.SetAnnotations(annotations)
+			if _, err := fixture.dynamic.Resource(fixture.channelGVR).Update(context.Background(), channel, metav1.UpdateOptions{}); err != nil {
+				t.Fatalf("update channel: %v", err)
+			}
+			status, code, _ := fixture.deliver(t, validRequest("attempt-1"))
+			if status != http.StatusConflict || code != CodeTargetMismatch {
+				t.Fatalf("annotation %q = %d/%s, want 409/%s", annotation, status, code, CodeTargetMismatch)
+			}
+		})
 	}
 }
 
@@ -362,8 +506,17 @@ func TestDeliveryDistinguishesTargetAndChannel(t *testing.T) {
 // channel without a stored credential is not an unauthenticated send.
 func TestDeliveryReportsMissingCredential(t *testing.T) {
 	fixture := newFixture(t, func(kube *kubernetesfake.Clientset, _ *fixture) {
-		if err := kube.CoreV1().Secrets("kos-system").Delete(context.Background(), CredentialSecret, metav1.DeleteOptions{}); err != nil {
-			t.Fatalf("delete the credential: %v", err)
+		cleared, err := encodeCredentialRecord("", 2)
+		if err != nil {
+			t.Fatalf("encode cleared credential: %v", err)
+		}
+		secret, err := kube.CoreV1().Secrets("kos-system").Get(context.Background(), CredentialSecret, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("read the credential secret: %v", err)
+		}
+		secret.Data["hooks"] = cleared
+		if _, err := kube.CoreV1().Secrets("kos-system").Update(context.Background(), secret, metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("clear the credential: %v", err)
 		}
 	})
 	status, code, _ := fixture.deliver(t, validRequest("attempt-1"))

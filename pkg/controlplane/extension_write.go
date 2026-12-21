@@ -63,9 +63,10 @@ type ExtensionWrite struct {
 }
 
 // ExtensionWriter submits extension-class writes through the installation's
-// executor identity (ADR-048). A transport failure or an executor that cannot
-// answer is reported as extension_write_unavailable before acceptance; no other
-// identity is used as a fallback (KOSD-C-104).
+// executor identity (ADR-048). A failure before the request is sent or a
+// confirmed refusal reports no side effects; a request whose answer is lost
+// after it was sent may already have committed and reports unknown side
+// effects. No other identity is used as a fallback (KOSD-C-104, NOTIFY-C-10).
 type ExtensionWriter interface {
 	Submit(ctx context.Context, write ExtensionWrite) (types.UID, *Error)
 }

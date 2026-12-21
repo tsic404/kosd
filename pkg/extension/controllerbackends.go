@@ -1315,8 +1315,8 @@ func controllerBackendsOfMode(component, componentUID string, declaration Loaded
 		if controller.Runtime == nil || !controllerbackend.DigestPinned(controller.Runtime.Image) {
 			continue
 		}
-		manages, managed := resolvedClasses(controller.Manages, served)
-		observes, observed := resolvedClasses(controller.Observes, served)
+		manages, managed := resolvedClasses(controller.Manages, served, false)
+		observes, observed := resolvedClasses(controller.Observes, served, true)
 		if !managed || !observed {
 			continue
 		}
@@ -1637,7 +1637,7 @@ func knownReadClass(class GroupKind) (controllerbackend.Class, bool) {
 // class that resolves to neither fails the controller instead of being
 // guessed: a made-up plural grants a resource that does not exist
 // (KOSD-C-106, KOSD-C-107).
-func resolvedClasses(classes []GroupKind, served map[schema.GroupKind]controllerbackend.Class) ([]controllerbackend.Class, bool) {
+func resolvedClasses(classes []GroupKind, served map[schema.GroupKind]controllerbackend.Class, allowCoreEvent bool) ([]controllerbackend.Class, bool) {
 	resolved := make([]controllerbackend.Class, 0, len(classes))
 	for _, class := range classes {
 		known, ok := served[class.Schema()]
@@ -1650,6 +1650,9 @@ func resolvedClasses(classes []GroupKind, served map[schema.GroupKind]controller
 					}, true
 				}
 			}
+		}
+		if !ok && class.Group == "" && allowCoreEvent && class.Kind == "Event" {
+			known, ok = coreReadClasses[class.Kind]
 		}
 		if !ok || known.Resource == "" {
 			return nil, false

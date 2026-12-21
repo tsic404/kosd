@@ -76,6 +76,13 @@ const (
 	// not take before acceptance. It is retryable and leaves no object or
 	// placeholder behind (KOSD-C-104).
 	CodeExtensionWriteUnavailable = "extension_write_unavailable"
+	// CodeMetadataAnnotationReserved marks an Owner write that tries to set,
+	// overwrite or delete a control-plane-maintained annotation (KOSD-C-16).
+	CodeMetadataAnnotationReserved = "metadata_annotation_reserved"
+	// CodeCredentialRevisionProjectionFailed marks a credential change whose
+	// revision projection could not be confirmed; the write was rolled back
+	// and may be retried (NOTIFY-C-10).
+	CodeCredentialRevisionProjectionFailed = "credential_revision_projection_failed"
 	// CodeInternal marks a failure on this side of the API.
 	CodeInternal = "internal"
 	// CodeUnauthenticated marks a request that carries no usable session
@@ -198,7 +205,7 @@ func (e *Error) Error() string {
 // status maps a stable code to the HTTP status the response carries.
 func (e *Error) status() int {
 	switch e.Code {
-	case CodeInvalidRequest, CodeInvalidField:
+	case CodeInvalidRequest, CodeInvalidField, CodeMetadataAnnotationReserved:
 		return http.StatusBadRequest
 	case CodeUnauthenticated, CodeLoginFailed, CodeTerminalUnauthenticated:
 		return http.StatusUnauthorized
@@ -223,7 +230,8 @@ func (e *Error) status() int {
 	case CodeDatabaseUnavailable, CodeServiceUnavailable, CodeReferenceGateUnavailable, CodeOwnershipCheckFailed, CodeReadOnly, CodeStorageFull,
 		CodeTerminalNodeUnreachable, CodeTerminalExecutorUnavailable,
 		CodeTerminalCredentialBoundaryUnavailable, CodeTerminalAuditUnavailable,
-		CodeTerminalTargetSourceUnavailable, CodeExtensionWriteUnavailable:
+		CodeTerminalTargetSourceUnavailable, CodeExtensionWriteUnavailable,
+		CodeCredentialRevisionProjectionFailed:
 		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
@@ -268,6 +276,30 @@ func invalidField(message string) *Error {
 		RequiresUserAction: true,
 		SideEffects:        SideEffectsNone,
 	}
+}
+
+// reservedAnnotation reports an Owner write that touches an annotation only
+// the control plane maintains (KOSD-C-16).
+func reservedAnnotation(message string) *Error {
+	return &Error{
+		Code:               CodeMetadataAnnotationReserved,
+		Message:            message,
+		Stage:              StageValidate,
+		RequiresUserAction: true,
+		SideEffects:        SideEffectsNone,
+	}
+}
+
+// projectionFailed reports a channel credential change whose revision
+// projection could not be confirmed and was rolled back (NOTIFY-C-10).
+func projectionFailed(ref ObjectRef, message string) *Error {
+	return (&Error{
+		Code:        CodeCredentialRevisionProjectionFailed,
+		Message:     message,
+		Stage:       StageApply,
+		Retryable:   true,
+		SideEffects: SideEffectsNone,
+	}).about(ref)
 }
 
 // notFound reports a missing object; repeating the request cannot help.

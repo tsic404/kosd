@@ -9,6 +9,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	notification "github.com/tsic404/kos-notification/pkg/notification"
+
+	credentialpkg "github.com/tsic404/kosd/pkg/credential"
 )
 
 // coverDesired wraps one submitted object as the desired state of a write.
@@ -155,18 +157,21 @@ func coverChannelType() ObjectType {
 	}
 }
 
-// TestTakeChannelCredential__refusesValuesThatAreNotAJSONObject covers
-// NOTIFY-C-5 and KOSD-C-14: the credential leaves the object only when it is a
-// JSON object, and every other shape is refused with its own message.
-func TestTakeChannelCredential__refusesValuesThatAreNotAJSONObject(t *testing.T) {
+// TestTakeChannelCredential__extractsTheFormalBearerToken covers NOTIFY-C-1,
+// NOTIFY-C-5 and KOSD-C-14: the write-only token leaves the object in its
+// canonical stored shape, while legacy or malformed shapes are refused.
+func TestTakeChannelCredential__extractsTheFormalBearerToken(t *testing.T) {
 	cases := map[string]map[string]any{
-		"spec not an object":    {"spec": "not-a-spec"},
-		"credential not text":   {"spec": map[string]any{"credential": int64(7)}},
-		"credential not json":   {"spec": map[string]any{"credential": "not json"}},
-		"credential not object": {"spec": map[string]any{"credential": "[1]"}},
+		"spec not an object":       {"spec": "not-a-spec"},
+		"configuration not object": {"spec": map[string]any{"type": "webhook", "configuration": "not-an-object"}},
+		"token not text":           {"spec": map[string]any{"type": "webhook", "configuration": map[string]any{"bearerToken": int64(7)}}},
+		"empty token":              {"spec": map[string]any{"type": "webhook", "configuration": map[string]any{"bearerToken": ""}}},
+		"token invalid characters": {"spec": map[string]any{"type": "webhook", "configuration": map[string]any{"bearerToken": "not a token"}}},
+		"token only padding":       {"spec": map[string]any{"type": "webhook", "configuration": map[string]any{"bearerToken": "=="}}},
+		"legacy credential field":  {"spec": map[string]any{"credential": channelCredential}},
 		"annotations not map": {
 			"metadata": map[string]any{"annotations": "not-a-map"},
-			"spec":     map[string]any{"credential": channelCredential},
+			"spec":     map[string]any{"type": "webhook", "configuration": map[string]any{"bearerToken": channelBearerToken}},
 		},
 	}
 	for name, object := range cases {
@@ -178,22 +183,49 @@ func TestTakeChannelCredential__refusesValuesThatAreNotAJSONObject(t *testing.T)
 	}
 
 	valid := &unstructured.Unstructured{Object: map[string]any{
-		"metadata": map[string]any{},
-		"spec":     map[string]any{"credential": channelCredential},
+		"metadata": map[string]any{"annotations": map[string]any{
+			credentialpkg.CredentialRevisionAnnotation: "9",
+			"example.test/note":                        "kept",
+		}},
+		"spec": map[string]any{
+			"type": "webhook",
+			"configuration": map[string]any{
+				"endpoint":    channelEndpoint,
+				"bearerToken": channelBearerToken,
+			},
+		},
 	}}
 	credential, found, failure := takeChannelCredential(valid)
 	if failure != nil || !found || credential != channelCredential {
 		t.Fatalf("credential = %q %v %v, want the declared value", credential, found, failure)
 	}
-	if _, still := valid.Object["spec"].(map[string]any)["credential"]; still {
+	configuration := valid.Object["spec"].(map[string]any)["configuration"].(map[string]any)
+	if _, still := configuration["bearerToken"]; still {
 		t.Fatal("the credential stayed in the object")
 	}
-	if revision := nestedText(valid.Object, "metadata", "annotations", notification.CredentialRevisionAnnotation); revision != channelCredentialRevision(channelCredential) {
-		t.Fatalf("revision = %q, want the credential digest", revision)
+	annotations := valid.GetAnnotations()
+	if _, present := annotations[credentialpkg.CredentialRevisionAnnotation]; present {
+		t.Fatal("the reserved revision annotation stayed in the object")
+	}
+	if annotations["example.test/note"] != "kept" {
+		t.Fatal("an unrelated annotation was dropped with the reserved key")
 	}
 
-	if credential, found, failure := takeChannelCredential(&unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{}}}); failure != nil || found || credential != "" {
+	if credential, found, failure := takeChannelCredential(&unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"type": "webhook", "configuration": map[string]any{"endpoint": channelEndpoint}}}}); failure != nil || found || credential != "" {
 		t.Fatalf("a channel without a credential = %q %v %v, want none", credential, found, failure)
+	}
+
+	explicitNull := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{
+			"type": "webhook",
+			"configuration": map[string]any{
+				"endpoint":    channelEndpoint,
+				"bearerToken": nil,
+			},
+		},
+	}}
+	if credential, found, failure := takeChannelCredential(explicitNull); failure != nil || !found || credential != "" {
+		t.Fatalf("explicit null bearer token = %q %v %v, want a clear", credential, found, failure)
 	}
 }
 
@@ -202,40 +234,64 @@ func TestTakeChannelCredential__refusesValuesThatAreNotAJSONObject(t *testing.T)
 // fails is reported without failing the write again.
 func TestRestoreChannelCredential__reportsAFailedRestore(t *testing.T) {
 	server := routingServer(t, nil)
-	server.restoreChannelCredential(context.Background(), "alerts", nil)
+	if err := server.restoreChannelCredential(context.Background(), "alerts", nil); err != nil {
+		t.Fatalf("nil restore = %v, want nil", err)
+	}
 
 	called := false
-	server.restoreChannelCredential(context.Background(), "alerts", func(context.Context) error {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := server.restoreChannelCredential(canceled, "alerts", func(restoreCtx context.Context) error {
 		called = true
+		if restoreCtx.Err() != nil {
+			t.Errorf("restore context inherited request cancellation: %v", restoreCtx.Err())
+		}
+		if _, bounded := restoreCtx.Deadline(); !bounded {
+			t.Error("restore context has no deadline")
+		}
 		return errors.New("store down")
 	})
-	if !called {
+	if !called || err == nil {
 		t.Fatal("the restore was not attempted")
 	}
 }
 
-// TestNormalizeChannelCredentialRevision__carriesTheStoredDigest covers
-// NOTIFY-C-10: a channel write that keeps the credential keeps its revision, so
-// the diff is the stored state.
-func TestNormalizeChannelCredentialRevision__carriesTheStoredDigest(t *testing.T) {
+// TestNormalizeChannelCredentialRevision__carriesTheStoredRevision covers
+// NOTIFY-C-10 and KOSD-C-16: a plan or idempotency comparison projects the
+// revision the store holds, or the revision a credential change would become,
+// so the diff names only the fields the write changes.
+func TestNormalizeChannelCredentialRevision__carriesTheStoredRevision(t *testing.T) {
 	channelType := coverChannelType()
-	revision := channelCredentialRevision(channelCredential)
 	current := map[string]any{
 		"metadata": map[string]any{"annotations": map[string]any{
-			notification.CredentialRevisionAnnotation: revision,
+			credentialpkg.CredentialRevisionAnnotation: "3",
 		}},
 	}
 	desired := desiredObject{
 		Type:   channelType,
-		Ref:    ObjectRef{Group: notification.APIGroup, Kind: notification.KindChannel, Namespace: "default", Name: "alerts"},
+		Ref:    ObjectRef{Group: notification.APIGroup, Kind: notification.KindChannel, Name: "alerts"},
 		Object: &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{}}},
 	}
-	normalized := normalizeChannelCredentialRevision(desired, current)
-	if got := nestedText(normalized.Object.Object, "metadata", "annotations", notification.CredentialRevisionAnnotation); got != revision {
-		t.Fatalf("revision = %q, want the stored digest", got)
+	server := channelServer(credentialStoreWith("alerts", channelCredential, 3), nil, nil, nil, nil, nil)
+	normalized, failure := server.normalizeChannelCredentialRevision(context.Background(), desired, current)
+	if failure != nil {
+		t.Fatalf("normalize a confirmed revision = %+v, want no failure", failure)
+	}
+	if got := nestedText(normalized.Object.Object, "metadata", "annotations", credentialpkg.CredentialRevisionAnnotation); got != "3" {
+		t.Fatalf("revision = %q, want the stored revision 3", got)
 	}
 
-	if got := normalizeChannelCredentialRevision(desired, nil); got.Object != desired.Object {
+	changing := desired
+	changing.HasCredential, changing.Credential = true, `{"bearerToken":"new"}`
+	normalized, failure = server.normalizeChannelCredentialRevision(context.Background(), changing, current)
+	if failure != nil {
+		t.Fatalf("normalize a credential change = %+v, want no failure", failure)
+	}
+	if got := nestedText(normalized.Object.Object, "metadata", "annotations", credentialpkg.CredentialRevisionAnnotation); got != "4" {
+		t.Fatalf("predicted revision = %q, want the next revision 4", got)
+	}
+
+	if got, failure := server.normalizeChannelCredentialRevision(context.Background(), desired, nil); failure != nil || got.Object != desired.Object {
 		t.Fatal("a missing stored object was normalized")
 	}
 
@@ -244,7 +300,27 @@ func TestNormalizeChannelCredentialRevision__carriesTheStoredDigest(t *testing.T
 		Ref:    desired.Ref,
 		Object: &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"annotations": "not-a-map"}}},
 	}
-	if got := normalizeChannelCredentialRevision(unannotatable, current); got.Object != unannotatable.Object {
+	if got, failure := server.normalizeChannelCredentialRevision(context.Background(), unannotatable, current); failure != nil || got.Object != unannotatable.Object {
 		t.Fatal("an object that cannot carry annotations was rewritten")
+	}
+
+	withoutStore := channelServer(nil, nil, nil, nil, nil, nil)
+	fallback, failure := withoutStore.normalizeChannelCredentialRevision(context.Background(), desired, current)
+	if failure != nil {
+		t.Fatalf("normalize without a store = %+v, want no failure", failure)
+	}
+	if got := nestedText(fallback.Object.Object, "metadata", "annotations", credentialpkg.CredentialRevisionAnnotation); got != "3" {
+		t.Fatalf("fallback revision = %q, want the current annotation kept", got)
+	}
+
+	unconfirmed := map[string]any{
+		"metadata": map[string]any{"annotations": map[string]any{
+			credentialpkg.CredentialRevisionAnnotation: "1",
+		}},
+	}
+	if got, failure := server.normalizeChannelCredentialRevision(context.Background(), desired, unconfirmed); failure == nil ||
+		failure.Code != CodeCredentialRevisionProjectionFailed || failure.SideEffects != SideEffectsNone ||
+		got.Object != desired.Object {
+		t.Fatalf("unconfirmed projection = %+v / %+v, want the stored revision refused without a rewrite", got, failure)
 	}
 }

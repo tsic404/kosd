@@ -84,13 +84,35 @@ func TestClusterChannels__ReportsAnUnreadableChannelClass(t *testing.T) {
 // matched, so it is a read failure rather than an empty destination.
 // KOSD-TC-182.
 func TestClusterChannels__RefusesAChannelWhoseEndpointIsNotAString(t *testing.T) {
-	malformed := channelObject("hooks", "channel-uid", map[string]any{"endpoint": int64(7)})
+	malformed := channelObject("hooks", "channel-uid", map[string]any{
+		"type": "webhook",
+		"configuration": map[string]any{
+			"endpoint": int64(7),
+		},
+	})
 	channels := ClusterChannels{
 		Dynamic: channelClassClient(t, malformed),
 		Kube:    kubernetesfake.NewSimpleClientset(),
 	}
 	if _, err := channels.Channel(context.Background(), "channel-uid"); err == nil {
 		t.Fatal("a channel with a non-string endpoint was projected")
+	}
+}
+
+// TestClusterChannels__RefusesLegacyChannelShape pins NOTIFY-C-1: the old
+// spec.kind/spec.endpoint shape is not deliverable through the formal
+// spec.type/spec.configuration fields.
+func TestClusterChannels__RefusesLegacyChannelShape(t *testing.T) {
+	legacy := channelObject("hooks", "channel-uid", map[string]any{
+		"kind":     notification.ChannelKindWebhook,
+		"endpoint": "https://hooks.example.test/notify",
+	})
+	channels := ClusterChannels{
+		Dynamic: channelClassClient(t, legacy),
+		Kube:    kubernetesfake.NewSimpleClientset(),
+	}
+	if _, err := channels.Channel(context.Background(), "channel-uid"); err == nil {
+		t.Fatal("a legacy channel shape was projected as deliverable")
 	}
 }
 
@@ -105,10 +127,14 @@ func (s stubBindings) Bindings(context.Context) ([]Binding, error) { return s.bi
 
 // stubChannels is one channel lookup and credential answer.
 type stubChannels struct {
-	channel       Channel
-	channelErr    error
-	credential    json.RawMessage
-	credentialErr error
+	channel     Channel
+	channelErr  error
+	credential  string
+	storedErr   error
+	revision    int64
+	revisionSet bool
+	exists      bool
+	existsSet   bool
 }
 
 // Channel implements ChannelSource.
@@ -116,9 +142,52 @@ func (s stubChannels) Channel(context.Context, string) (Channel, error) {
 	return s.channel, s.channelErr
 }
 
-// Credential implements ChannelSource.
-func (s stubChannels) Credential(context.Context, string) (json.RawMessage, error) {
-	return s.credential, s.credentialErr
+// Stored implements ChannelSource.
+func (s stubChannels) Stored(context.Context, string) (string, int64, bool, error) {
+	if s.storedErr != nil {
+		return "", 0, false, s.storedErr
+	}
+	revision := s.revision
+	if !s.revisionSet {
+		revision = s.channel.Revision
+	}
+	exists := s.exists
+	if !s.existsSet {
+		exists = true
+	}
+	return s.credential, revision, exists, nil
+}
+
+// rotatingSnapshot is one stored record a rotation test serves.
+type rotatingSnapshot struct {
+	credential string
+	revision   int64
+	exists     bool
+}
+
+// rotatingChannels serves a different stored snapshot on every read, so a
+// handler that read the revision and credential separately would mix an old
+// revision with a new token during a rotation (NOTIFY-C-10).
+type rotatingChannels struct {
+	channel   Channel
+	calls     int
+	snapshots []rotatingSnapshot
+}
+
+// Channel implements ChannelSource.
+func (c *rotatingChannels) Channel(context.Context, string) (Channel, error) {
+	return c.channel, nil
+}
+
+// Stored implements ChannelSource.
+func (c *rotatingChannels) Stored(context.Context, string) (string, int64, bool, error) {
+	index := c.calls
+	if index >= len(c.snapshots) {
+		index = len(c.snapshots) - 1
+	}
+	c.calls++
+	snapshot := c.snapshots[index]
+	return snapshot.credential, snapshot.revision, snapshot.exists, nil
 }
 
 // stubLedger answers one attempt claim without touching the cluster.
@@ -161,7 +230,8 @@ func matchingChannel() Channel {
 	return Channel{
 		Name:          "hooks",
 		UID:           "channel-uid",
-		ConfigVersion: "17:rev-2",
+		ConfigVersion: "7.2",
+		Revision:      2,
 		Destination:   "https://hooks.example.test/notify",
 		Install:       "install-1",
 	}
@@ -170,7 +240,7 @@ func matchingChannel() Channel {
 // matchingRequest is the request body the delivery entry accepts.
 func matchingRequest() string {
 	return `{"attemptID":"attempt-1","channelUID":"channel-uid",` +
-		`"configVersion":"17:rev-2","destination":"https://hooks.example.test/notify"}`
+		`"configVersion":"7.2","destination":"https://hooks.example.test/notify"}`
 }
 
 // approvedPeerRaw is the client certificate the approved bindings name.
@@ -245,7 +315,7 @@ func TestDeliveryEntry__ReportsUnreadableSourcesAsUnavailable(t *testing.T) {
 			approvedBindings()),
 		"channel": approvedHandler(stubChannels{channelErr: unreadable}, stubLedger{ok: true},
 			approvedBindings()),
-		"credential": approvedHandler(stubChannels{channel: matchingChannel(), credentialErr: unreadable},
+		"credential": approvedHandler(stubChannels{channel: matchingChannel(), storedErr: unreadable},
 			stubLedger{ok: true}, approvedBindings()),
 	}
 	for name, handler := range cases {
@@ -267,7 +337,7 @@ func TestDeliveryEntry__ReportsUnreadableSourcesAsUnavailable(t *testing.T) {
 // shape: a stored credential that is not valid JSON cannot be handed out, so
 // the entry answers the retryable code instead of a body without a credential.
 func TestDeliveryEntry__RefusesAnAnswerItCannotEncode(t *testing.T) {
-	handler := approvedHandler(stubChannels{channel: matchingChannel(), credential: json.RawMessage("{")},
+	handler := approvedHandler(stubChannels{channel: matchingChannel(), credential: "{"},
 		stubLedger{ok: true}, approvedBindings())
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, peerRequest(t, matchingRequest()))
@@ -290,8 +360,7 @@ func TestClusterChannelsCredential__RefusesAnUnreadableOrMalformedRegistration(t
 		return true, nil, errors.New("the API server is unreachable")
 	})
 	channels := ClusterChannels{Kube: broken, Namespace: "kos-system"}
-	if _, err := channels.Credential(context.Background(), "hooks"); err == nil ||
-		errors.Is(err, ErrCredentialMissing) {
+	if _, _, _, err := channels.Stored(context.Background(), "hooks"); err == nil {
 		t.Fatalf("unreadable Secret = %v, want a read failure distinct from missing", err)
 	}
 	if _, _, err := (SecretSource{Channels: channels}).Secret(context.Background(), "hooks"); err == nil {
@@ -303,8 +372,17 @@ func TestClusterChannelsCredential__RefusesAnUnreadableOrMalformedRegistration(t
 		Data:       map[string][]byte{"hooks": []byte("not a JSON object")},
 	})
 	channels = ClusterChannels{Kube: malformed, Namespace: "kos-system"}
-	if _, err := channels.Credential(context.Background(), "hooks"); err == nil {
+	if _, _, _, err := channels.Stored(context.Background(), "hooks"); err == nil {
 		t.Fatal("a credential that is not JSON was handed out")
+	}
+
+	legacyShape := kubernetesfake.NewSimpleClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: CredentialSecret, Namespace: "kos-system"},
+		Data:       map[string][]byte{"hooks": []byte(`{"token":"s3cr3t"}`)},
+	})
+	channels = ClusterChannels{Kube: legacyShape, Namespace: "kos-system"}
+	if _, _, _, err := channels.Stored(context.Background(), "hooks"); err == nil {
+		t.Fatal("a legacy stored credential was handed out")
 	}
 
 	empty := kubernetesfake.NewSimpleClientset(&corev1.Secret{
@@ -406,7 +484,7 @@ func TestClusterCredentials__ReportsAnUnreadableStore(t *testing.T) {
 		return true, nil, errors.New("the API server is unreachable")
 	})
 	store := ClusterCredentials{Kube: broken, Namespace: "kos-system"}
-	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"token":"s3cr3t"}`)); err == nil {
+	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"bearerToken":"s3cr3t"}`)); err == nil {
 		t.Fatal("a write over an unreadable store succeeded")
 	}
 	if _, err := store.Configured(context.Background(), "hooks"); err == nil {
@@ -418,7 +496,7 @@ func TestClusterCredentials__ReportsAnUnreadableStore(t *testing.T) {
 		return true, nil, errors.New("the API server refuses the patch")
 	})
 	store = ClusterCredentials{Kube: refusing, Namespace: "kos-system"}
-	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"token":"s3cr3t"}`)); err == nil {
+	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"bearerToken":"s3cr3t"}`)); err == nil {
 		t.Fatal("a refused patch was reported as a stored registration")
 	}
 }
@@ -429,7 +507,7 @@ func TestClusterCredentials__ReportsAnUnreadableStore(t *testing.T) {
 func TestClusterCredentials__RefusesAnEmptyChannel(t *testing.T) {
 	kube := kubernetesfake.NewSimpleClientset()
 	store := ClusterCredentials{Kube: kube, Namespace: "kos-system"}
-	if _, err := store.Put(context.Background(), "", notification.NewCredential(`{"token":"s3cr3t"}`)); err == nil {
+	if _, err := store.Put(context.Background(), "", notification.NewCredential(`{"bearerToken":"s3cr3t"}`)); err == nil {
 		t.Fatal("an empty channel name was stored")
 	}
 	if _, err := kube.CoreV1().Secrets("kos-system").Get(context.Background(), CredentialSecret, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -465,14 +543,14 @@ func TestClusterCredentials__ReappliesThePatchWhenAnotherWriteCreatedTheSecret(t
 		}
 		return true, &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: CredentialSecret, Namespace: "kos-system"},
-			Data:       map[string][]byte{"hooks": []byte(`{"token":"s3cr3t"}`)},
+			Data:       map[string][]byte{"hooks": []byte(`{"bearerToken":"s3cr3t"}`)},
 		}, nil
 	})
 	kube.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewAlreadyExists(schema.GroupResource{Resource: "secrets"}, CredentialSecret)
 	})
 	store := ClusterCredentials{Kube: kube, Namespace: "kos-system"}
-	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"token":"s3cr3t"}`)); err != nil {
+	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"bearerToken":"s3cr3t"}`)); err != nil {
 		t.Fatalf("put after the concurrent create: %v", err)
 	}
 	if patches != 2 {
@@ -492,7 +570,7 @@ func TestClusterCredentials__ReportsAFailedCreate(t *testing.T) {
 		return true, nil, errors.New("the API server is unreachable")
 	})
 	store := ClusterCredentials{Kube: kube, Namespace: "kos-system"}
-	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"token":"s3cr3t"}`)); err == nil {
+	if _, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"bearerToken":"s3cr3t"}`)); err == nil {
 		t.Fatal("a failed Secret creation was reported as a stored registration")
 	}
 }
@@ -511,7 +589,7 @@ func TestClusterCredentials__ReportsARestoreThatCannotReadTheStore(t *testing.T)
 		return true, nil, errors.New("the API server is unreachable")
 	})
 	store := ClusterCredentials{Kube: kube, Namespace: "kos-system"}
-	restore, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"token":"s3cr3t"}`))
+	restore, err := store.Put(context.Background(), "hooks", notification.NewCredential(`{"bearerToken":"s3cr3t"}`))
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}

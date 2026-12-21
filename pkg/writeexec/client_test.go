@@ -2,6 +2,7 @@ package writeexec
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -95,5 +96,48 @@ func TestClient__RejectsARequestWithoutAVerifiedSession(t *testing.T) {
 	_, failure := client.Submit(context.Background(), extensionWrite())
 	if failure == nil || failure.Code != controlplane.CodeUnauthenticated {
 		t.Fatalf("failure = %+v, want the unauthenticated class", failure)
+	}
+}
+
+// TestClient__TreatsAnAnswerLostAfterSendingAsUnknownSideEffects pins the
+// executor answer contract: once the request was fully written, a lost
+// response, an interrupted body or an unparsable payload may follow a
+// committed write, so the client reports unknown side effects instead of
+// claiming none (KOSD-C-104, NOTIFY-C-10).
+func TestClient__TreatsAnAnswerLostAfterSendingAsUnknownSideEffects(t *testing.T) {
+	cases := map[string]http.HandlerFunc{
+		"response lost after the request was read": func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack the executor connection: %v", err)
+				return
+			}
+			_ = conn.Close()
+		},
+		"body interrupted": func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack the executor connection: %v", err)
+				return
+			}
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{"))
+			_ = conn.Close()
+		},
+		"unparsable answer": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("not json"))
+		},
+	}
+	for name, handler := range cases {
+		t.Run(name, func(t *testing.T) {
+			client, closeServer := clientFor(t, handler)
+			defer closeServer()
+			_, failure := client.Submit(sessionContext(), extensionWrite())
+			if failure == nil || failure.Code != controlplane.CodeExtensionWriteUnavailable ||
+				!failure.Retryable || failure.SideEffects != controlplane.SideEffectsUnknown {
+				t.Fatalf("failure = %+v, want the retryable unavailable code with unknown side effects", failure)
+			}
+		})
 	}
 }
