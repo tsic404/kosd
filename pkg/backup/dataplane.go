@@ -20,9 +20,46 @@ const (
 	DataDir = "data"
 	// DrillDir is the run subdirectory a drill restores into.
 	DrillDir = "drill"
+	// AutoDrillDir is the drill subdirectory an automatic drill restores
+	// into. Automatic and on-demand drills get separate subtrees because a
+	// Restore clears its destination before copying (C-42, KOSD-C-83).
+	AutoDrillDir = "automatic"
+	// OnDemandDrillDir is the drill subdirectory that holds one directory per
+	// on-demand drill job, so a drill never clears another drill's scratch
+	// data (C-42, KOSD-C-83).
+	OnDemandDrillDir = "ondemand"
 	// ManifestFile names the record a run writes.
 	ManifestFile = "manifest.json"
 )
+
+// automaticDrillDestination names where an automatic drill copies one volume.
+func automaticDrillDestination(run, volume string) string {
+	return filepath.Join(run, DrillDir, AutoDrillDir, volume)
+}
+
+// automaticMeasureDestination resolves where an in-flight automatic
+// verification reads its copy. A run copied before automatic scratch moved
+// under automatic/ keeps its copy directly under <run>/drill/<volume>, so a
+// resumed verification reads that tree instead of failing a healthy backup
+// (C-42).
+func automaticMeasureDestination(run, volume string) string {
+	current := automaticDrillDestination(run, volume)
+	if info, err := os.Stat(current); err == nil && info.IsDir() {
+		return current
+	}
+	legacy := filepath.Join(run, DrillDir, volume)
+	if info, err := os.Stat(legacy); err == nil && info.IsDir() {
+		return legacy
+	}
+	return current
+}
+
+// onDemandDrillDestination names where one on-demand drill job copies one
+// volume. The job name is unique per policy and run, so concurrent drills
+// never share a destination (C-42, KOSD-C-83).
+func onDemandDrillDestination(run, job, volume string) string {
+	return filepath.Join(run, DrillDir, OnDemandDrillDir, job, volume)
+}
 
 // Source names one volume's data: the namespace and the volume object name.
 type Source struct {

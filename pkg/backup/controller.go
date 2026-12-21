@@ -26,6 +26,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
+	"github.com/tsic404/kosd/pkg/backup/drill"
 	"github.com/tsic404/kosd/pkg/backup/trigger"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/reconcile"
@@ -72,6 +73,7 @@ var (
 	persistentResource  = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumes"}
 	cronJobResource     = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "cronjobs"}
 	jobResource         = schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
+	restoreJobResource  = schema.GroupVersionResource{Group: api.Group, Version: "v1beta1", Resource: "restorejobs"}
 )
 
 // hostnameLabel is the node affinity key a node-pinned claim resolves its node
@@ -191,6 +193,12 @@ func (c *Controller) Reconcile(ctx context.Context, request reconcile.Request) (
 			metav1.ConditionTrue, policy.Generation, ConditionScheduleJobFailed, failure))
 	}
 	c.observeResults(policy, &status, applications, volumes)
+	drillRuns, activeDrillRuns, drillActive, err := c.observeOnDemandDrill(ctx, policy, &status)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	unsettled := func(run string) bool { return unsettledRun(policy, &status, activeDrillRuns, run) }
+	syncRunHistory(&status, policy.Spec.Retention.Keep, runAvailable, unsettled)
 	if status.Running == nil {
 		scheduled, err := c.dueRun(ctx, policy, &status)
 		if err != nil {
@@ -202,7 +210,7 @@ func (c *Controller) Reconcile(ctx context.Context, request reconcile.Request) (
 			}
 		}
 	}
-	if status.Running == nil {
+	if status.Running == nil && !onDemandDrillFor(&status, drillRuns) {
 		if err := c.startDrill(policy, &status); err != nil {
 			return reconcile.Result{}, err
 		}
@@ -212,11 +220,21 @@ func (c *Controller) Reconcile(ctx context.Context, request reconcile.Request) (
 			return reconcile.Result{}, err
 		}
 	}
+	syncRunHistory(&status, policy.Spec.Retention.Keep, runAvailable, unsettled)
+	if err := c.prunePolicyRuns(policy, &status, unsettled); err != nil {
+		if status.LastBackup != nil && status.LastBackup.Succeeded {
+			status.LastBackup.Succeeded = false
+			status.LastBackup.Reason = "清理超出保留数的旧运行失败：" + err.Error()
+		} else {
+			return reconcile.Result{}, err
+		}
+	}
+	syncRunHistory(&status, policy.Spec.Retention.Keep, runAvailable, unsettled)
 	c.settleStatus(policy, schedule, &status)
 	if err := c.writeStatus(ctx, policy, status); err != nil {
 		return reconcile.Result{}, err
 	}
-	return reconcile.Result{RequeueAfter: c.nextRequeue(&status)}, nil
+	return reconcile.Result{RequeueAfter: c.nextRequeue(&status, drillActive)}, nil
 }
 
 // block writes a policy whose spec or preflight keeps it from running, with the
@@ -272,8 +290,8 @@ func (c *Controller) settleStatus(policy *v1beta1.BackupPolicy, schedule Schedul
 // is re-observed even if its schedule is far away. A handed-off action is
 // re-observed sooner, because the round only learns its outcome by polling the
 // worker (C-06).
-func (c *Controller) nextRequeue(status *v1beta1.BackupPolicyStatus) time.Duration {
-	if status.Running != nil {
+func (c *Controller) nextRequeue(status *v1beta1.BackupPolicyStatus, activeDrill bool) time.Duration {
+	if status.Running != nil || activeDrill {
 		return time.Second
 	}
 	if status.NextRunTime == nil {
@@ -625,14 +643,14 @@ func (c *Controller) taskFor(owner string, running v1beta1.Running, volumes []v1
 		if running.Kind == TaskCopy {
 			copies := make([]Copy, 0, len(manifest.Volumes))
 			for _, volume := range manifest.Volumes {
-				copies = append(copies, Copy{Recorded: volume.Name, Destination: filepath.Join(running.Run, DrillDir, volume.Name)})
+				copies = append(copies, Copy{Recorded: volume.Name, Destination: automaticDrillDestination(running.Run, volume.Name)})
 			}
 			task.Copies = copies
 			return task, nil
 		}
 		directories := make([]VolumeDir, 0, len(manifest.Volumes))
 		for _, volume := range manifest.Volumes {
-			directories = append(directories, VolumeDir{Volume: volume.Name, Path: filepath.Join(running.Run, DrillDir, volume.Name)})
+			directories = append(directories, VolumeDir{Volume: volume.Name, Path: automaticMeasureDestination(running.Run, volume.Name)})
 		}
 		task.Directories = directories
 		return task, nil
@@ -670,20 +688,16 @@ func (c *Controller) observeResults(policy *v1beta1.BackupPolicy, status *v1beta
 		if running == nil || actionIdentity(string(policy.UID), running.Sequence, running.Scope, running.Kind, running.Run) != result.Task.identity() {
 			continue
 		}
+		status.Running = nil
 		switch result.Task.Kind {
 		case TaskCapture:
 			status.LastBackup = c.completeCapture(policy, *running, result, applications, volumes)
-			if status.LastBackup.Succeeded {
-				if err := pruneRuns(c.targetPath(policy), policy.Namespace, policy.Name, policy.Spec.Retention.Keep); err != nil {
-					status.LastBackup.Succeeded = false
-					status.LastBackup.Reason = "清理超出保留数的旧运行失败：" + err.Error()
-				}
-			}
 		case TaskCopy:
 			if result.Err != nil {
 				_ = c.failDrill(status.LastDrill, status.LastBackup, "复制演练数据失败："+result.Err.Error())
 			} else if status.LastDrill != nil {
 				status.LastDrill.Phase = v1beta1.DrillPhaseVerifying
+				_ = c.startDrill(policy, status)
 			}
 		case TaskMeasure:
 			manifest, err := ReadManifest(running.Run)
@@ -710,8 +724,317 @@ func (c *Controller) observeResults(policy *v1beta1.BackupPolicy, status *v1beta
 				status.LastDrill.CompletedAt = &completedAt
 			}
 		}
-		status.Running = nil
 	}
+}
+
+// syncRunHistory keeps the available restore points and the newest failure in
+// one list, so a failed run stays visible without hiding an earlier success
+// (C-41, C-42, BACKUP-C-4). Only successful runs whose manifest and copied
+// volumes still exist are restore points; retention bounds how many of those
+// remain, while failed records stay readable and never consume a backup slot.
+// A successful run whose drill has not settled does not consume a slot either,
+// so it cannot evict the last available older point. Zero keeps every run.
+func syncRunHistory(status *v1beta1.BackupPolicyStatus, keep int32, available func(string) bool, unsettled func(string) bool) {
+	merged := make([]v1beta1.BackupRecord, 0, len(status.Runs)+1)
+	indexByPath := make(map[string]int, len(status.Runs)+1)
+	add := func(record v1beta1.BackupRecord) {
+		if record.Path == "" {
+			return
+		}
+		if index, duplicate := indexByPath[record.Path]; duplicate {
+			merged[index] = *record.DeepCopy()
+			return
+		}
+		indexByPath[record.Path] = len(merged)
+		merged = append(merged, *record.DeepCopy())
+	}
+	for _, run := range status.Runs {
+		add(run)
+	}
+	if status.LastBackup != nil {
+		add(*status.LastBackup)
+	}
+	selected := make([]bool, len(merged))
+	retained := 0
+	for index := len(merged) - 1; index >= 0; index-- {
+		record := merged[index]
+		if !record.Succeeded || (available != nil && !available(record.Path)) {
+			continue
+		}
+		if unsettled != nil && unsettled(record.Path) {
+			selected[index] = true
+			continue
+		}
+		if keep > 0 && retained >= int(keep) {
+			continue
+		}
+		selected[index] = true
+		retained++
+	}
+	failures := 0
+	for index := len(merged) - 1; index >= 0; index-- {
+		record := merged[index]
+		if record.Succeeded {
+			continue
+		}
+		if keep > 0 && failures >= int(keep) {
+			continue
+		}
+		selected[index] = true
+		failures++
+	}
+	runs := make([]v1beta1.BackupRecord, 0, len(merged))
+	for index, record := range merged {
+		if selected[index] {
+			runs = append(runs, record)
+		}
+	}
+	if len(runs) == 0 {
+		status.Runs = nil
+	} else {
+		status.Runs = runs
+	}
+	if status.LastBackup == nil && len(runs) > 0 {
+		last := *runs[len(runs)-1].DeepCopy()
+		status.LastBackup = &last
+	}
+}
+
+// runAvailable reports whether a successful run still holds the manifest and
+// copied volumes a restore reads (C-41, BACKUP-C-4).
+func runAvailable(run string) bool {
+	if run == "" {
+		return false
+	}
+	manifest, err := ReadManifest(run)
+	if err != nil {
+		return false
+	}
+	for _, volume := range manifest.Volumes {
+		info, err := os.Stat(filepath.Join(run, DataDir, volume.Name))
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// unsettledRun reports whether a successful run's drill has not settled yet.
+// Until it does, retention cannot count the run as a confirmed restore point
+// or let it evict an older available one (C-42, BACKUP-C-4, KOSD-C-83).
+// activeOnDemand holds the runs with a non-terminal on-demand drill, so an
+// on-demand drill protects its run even when automatic drills are disabled;
+// only the pending-automatic-drill rule depends on the drill setting.
+func unsettledRun(policy *v1beta1.BackupPolicy, status *v1beta1.BackupPolicyStatus, activeOnDemand map[string]bool, run string) bool {
+	if run == "" {
+		return false
+	}
+	if activeOnDemand[run] {
+		return true
+	}
+	if status.Running != nil && (status.Running.Kind == TaskCopy || status.Running.Kind == TaskMeasure) && status.Running.Run == run {
+		return true
+	}
+	if status.LastDrill != nil && status.LastDrill.Run == run &&
+		(status.LastDrill.Phase == v1beta1.DrillPhaseRestoring || status.LastDrill.Phase == v1beta1.DrillPhaseVerifying) {
+		return true
+	}
+	if !policy.Spec.Drill.Enabled {
+		return false
+	}
+	return status.LastBackup != nil && status.LastBackup.Path == run && status.LastBackup.Succeeded &&
+		(status.LastDrill == nil || status.LastDrill.Run != run)
+}
+
+// observeOnDemandDrill mirrors the newest on-demand drill RestoreJob onto the
+// policy, returning every run that already has a drill job so the automatic
+// drill never races it, the runs whose on-demand drill is still in flight so
+// retention protects them, and whether the newest job is still running
+// (KOSD-C-83).
+func (c *Controller) observeOnDemandDrill(ctx context.Context, policy *v1beta1.BackupPolicy, status *v1beta1.BackupPolicyStatus) (map[string]bool, map[string]bool, bool, error) {
+	runs := make(map[string]bool)
+	activeRuns := make(map[string]bool)
+	items, err := c.store.List(ctx, restoreJobResource, policy.Namespace, drill.Label+"=true")
+	if err != nil {
+		return nil, nil, false, err
+	}
+	var newest *v1beta1.RestoreJob
+	active := false
+	for index := range items {
+		job := &v1beta1.RestoreJob{}
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(items[index].Object, job); err != nil {
+			continue
+		}
+		if !job.Spec.Drill || job.Spec.Policy != policy.Name {
+			continue
+		}
+		run := drillRunOf(job)
+		if run != "" {
+			runs[run] = true
+		}
+		terminal := terminalRestorePhase(job.Status.Phase)
+		if !terminal {
+			active = true
+			if run != "" {
+				activeRuns[run] = true
+			}
+		}
+		record := drillRecordOf(job, run)
+		if record.Phase == v1beta1.DrillPhaseFailed {
+			markRunFailed(status, run, record.Reason, record.Diffs)
+		}
+		if newest == nil || job.CreationTimestamp.After(newest.CreationTimestamp.Time) ||
+			(job.CreationTimestamp.Equal(&newest.CreationTimestamp) && job.Name > newest.Name) {
+			newest = job
+		}
+	}
+	if newest == nil {
+		return runs, activeRuns, false, nil
+	}
+	run := drillRunOf(newest)
+	record := drillRecordOf(newest, run)
+	// An automatic drill owns the policy's drill record while its own action is
+	// in flight; an on-demand job's progress is mirrored once the automatic
+	// drill settles (KOSD-C-42, KOSD-C-83).
+	if !automaticDrillInFlight(status) && shouldMirrorDrill(status, record, !terminalRestorePhase(newest.Status.Phase)) {
+		status.LastDrill = record
+	}
+	return runs, activeRuns, active, nil
+}
+
+// automaticDrillInFlight reports whether the policy holds an in-flight action
+// of its automatic drill, so on-demand progress does not overwrite it.
+func automaticDrillInFlight(status *v1beta1.BackupPolicyStatus) bool {
+	if status.Running == nil {
+		return false
+	}
+	return status.Running.Kind == TaskCopy || status.Running.Kind == TaskMeasure
+}
+
+// drillRunOf names the run a drill job verifies: the preflight records it on
+// the job once resolved, and the request carries it from the start.
+func drillRunOf(job *v1beta1.RestoreJob) string {
+	if job.Spec.Run != "" {
+		return job.Spec.Run
+	}
+	return job.Status.BackupPath
+}
+
+// terminalRestorePhase reports a restore job that will not change again.
+func terminalRestorePhase(phase string) bool {
+	return phase == v1beta1.RestorePhaseSucceeded || phase == v1beta1.RestorePhaseFailed
+}
+
+// drillRecordOf maps one RestoreJob's phases onto the drill record the policy
+// status carries (KOSD-C-42, KOSD-C-83).
+func drillRecordOf(job *v1beta1.RestoreJob, run string) *v1beta1.DrillRecord {
+	record := &v1beta1.DrillRecord{Run: run}
+	switch job.Status.Phase {
+	case v1beta1.RestorePhaseSucceeded:
+		record.Phase = v1beta1.DrillPhaseSucceeded
+		record.Succeeded = true
+	case v1beta1.RestorePhaseFailed:
+		record.Phase = v1beta1.DrillPhaseFailed
+	case v1beta1.RestorePhaseVerifying:
+		record.Phase = v1beta1.DrillPhaseVerifying
+	default:
+		record.Phase = v1beta1.DrillPhaseRestoring
+	}
+	if job.Status.CompletedAt != nil {
+		completedAt := *job.Status.CompletedAt
+		record.CompletedAt = &completedAt
+	}
+	record.Diffs = append([]v1beta1.BackupDiff(nil), job.Status.Diffs...)
+	if record.Phase == v1beta1.DrillPhaseFailed {
+		record.Reason = job.Status.Reason
+		if record.Reason == "" {
+			record.Reason = restoreFailureMessage(job)
+		}
+	}
+	return record
+}
+
+// restoreFailureMessage reads the readable reason a failed restore job kept on
+// its failure condition.
+func restoreFailureMessage(job *v1beta1.RestoreJob) string {
+	for _, condition := range job.Status.Conditions {
+		if condition.Type != api.ConditionReconciled && condition.Status == metav1.ConditionTrue {
+			return condition.Message
+		}
+	}
+	return ""
+}
+
+// shouldMirrorDrill decides whether an on-demand job's state is the policy's
+// current drill: an active job or one checking the latest successful run always
+// is; a job from an older run never replaces a newer run's record.
+func shouldMirrorDrill(status *v1beta1.BackupPolicyStatus, record *v1beta1.DrillRecord, active bool) bool {
+	current := status.LastDrill
+	if current != nil && current.Run != record.Run && newerRunPath(current.Run, record.Run) {
+		return false
+	}
+	if latest, ok := drill.LatestSuccessfulRun(*status); ok && latest.Path == record.Run {
+		return true
+	}
+	if current == nil {
+		return true
+	}
+	if current.Run == record.Run {
+		if active || current.CompletedAt == nil || record.CompletedAt == nil {
+			return true
+		}
+		return !record.CompletedAt.Time.Before(current.CompletedAt.Time)
+	}
+	if newerRunPath(record.Run, current.Run) {
+		return active || record.CompletedAt != nil
+	}
+	if active {
+		return true
+	}
+	if current.CompletedAt == nil || record.CompletedAt == nil {
+		return false
+	}
+	return record.CompletedAt.After(current.CompletedAt.Time)
+}
+
+// newerRunPath orders run directories by the scheduled instant in their name.
+func newerRunPath(candidate, current string) bool {
+	if candidate == "" || current == "" || candidate == current {
+		return false
+	}
+	return filepath.Base(candidate) > filepath.Base(current)
+}
+
+// markRunFailed records a failed drill against the run it verified, keeping
+// every earlier successful run available as a restore point (C-42, BACKUP-C-4).
+func markRunFailed(status *v1beta1.BackupPolicyStatus, run, reason string, diffs []v1beta1.BackupDiff) {
+	if run == "" {
+		return
+	}
+	copied := append([]v1beta1.BackupDiff(nil), diffs...)
+	if status.LastBackup != nil && status.LastBackup.Path == run {
+		status.LastBackup.Succeeded = false
+		if reason != "" {
+			status.LastBackup.Reason = reason
+		}
+		status.LastBackup.Diffs = append([]v1beta1.BackupDiff(nil), diffs...)
+	}
+	for index := range status.Runs {
+		if status.Runs[index].Path != run {
+			continue
+		}
+		status.Runs[index].Succeeded = false
+		if reason != "" {
+			status.Runs[index].Reason = reason
+		}
+		status.Runs[index].Diffs = append([]v1beta1.BackupDiff(nil), copied...)
+	}
+}
+
+// onDemandDrillFor reports whether the current run already has an on-demand
+// drill job, so the automatic drill leaves it to the RestoreJob flow.
+func onDemandDrillFor(status *v1beta1.BackupPolicyStatus, runs map[string]bool) bool {
+	return status.LastBackup != nil && runs[status.LastBackup.Path]
 }
 
 // completeCapture turns one finished capture into the run record and writes the
@@ -861,12 +1184,36 @@ func runDirectory(target, namespace, policy string, scheduled time.Time) string 
 	return filepath.Join(target, namespace, policy, scheduled.UTC().Format("20060102T150405Z"))
 }
 
-// pruneRuns keeps the newest keep run directories of a policy; zero keeps every
-// run (C-41).
-func pruneRuns(target, namespace, policy string, keep int32) error {
-	if keep <= 0 {
+// prunePolicyRuns removes run directories the policy no longer retains. The
+// retained set is the post-retention status history, so disk and status share
+// one eligibility rule: a failed run stays as history but never counts as a
+// restore point, and an unsettled new run cannot evict an older available point
+// (C-41, C-42, BACKUP-C-4). Zero keeps every run.
+func (c *Controller) prunePolicyRuns(policy *v1beta1.BackupPolicy, status *v1beta1.BackupPolicyStatus, unsettled func(string) bool) error {
+	if policy.Spec.Retention.Keep <= 0 {
 		return nil
 	}
+	retained := make(map[string]bool, len(status.Runs)+2)
+	for _, run := range status.Runs {
+		if run.Path != "" {
+			retained[run.Path] = true
+		}
+	}
+	if status.LastBackup != nil && status.LastBackup.Path != "" {
+		retained[status.LastBackup.Path] = true
+	}
+	if status.Running != nil && status.Running.Run != "" {
+		retained[status.Running.Run] = true
+	}
+	return pruneRuns(c.targetPath(policy), policy.Namespace, policy.Name, retained, func(run string) bool {
+		return status.Running != nil && status.Running.Run == run || unsettled != nil && unsettled(run)
+	})
+}
+
+// pruneRuns removes every run directory not in retain, plus retained records
+// whose tree is incomplete unless an in-flight action still needs it (C-41,
+// BACKUP-C-4).
+func pruneRuns(target, namespace, policy string, retain map[string]bool, needed func(string) bool) error {
 	directory := filepath.Join(target, namespace, policy)
 	entries, err := os.ReadDir(directory)
 	if os.IsNotExist(err) {
@@ -875,18 +1222,22 @@ func pruneRuns(target, namespace, policy string, keep int32) error {
 	if err != nil {
 		return err
 	}
-	var runs []string
 	for _, entry := range entries {
-		if entry.IsDir() {
-			runs = append(runs, entry.Name())
+		if !entry.IsDir() {
+			continue
 		}
-	}
-	sort.Strings(runs)
-	for len(runs) > int(keep) {
-		if err := os.RemoveAll(filepath.Join(directory, runs[0])); err != nil {
+		run := filepath.Join(directory, entry.Name())
+		if retain[run] {
+			if needed != nil && needed(run) {
+				continue
+			}
+			if runAvailable(run) {
+				continue
+			}
+		}
+		if err := os.RemoveAll(run); err != nil {
 			return err
 		}
-		runs = runs[1:]
 	}
 	return nil
 }

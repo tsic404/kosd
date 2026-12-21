@@ -239,23 +239,33 @@ func TestTaskScopeAndRunDirectory__NameTheStableIdentities(t *testing.T) {
 	}
 }
 
-// Traceability: C-41 — pruning keeps the newest runs, ignores files and treats
-// a missing directory as nothing to prune.
+// Traceability: C-41 — pruning keeps the retained readable backups, removes a
+// partial run that has no manifest unless an action still needs it, ignores
+// files and treats a missing directory as nothing to prune.
 func TestPruneRuns__KeepsTheNewestRunDirectories(t *testing.T) {
 	target := t.TempDir()
 	directory := filepath.Join(target, "apps", "nightly")
 	for _, name := range []string{"20261029T030000Z", "20261030T030000Z", "20261031T030000Z"} {
-		if err := os.MkdirAll(filepath.Join(directory, name), 0o700); err != nil {
+		run := filepath.Join(directory, name)
+		if err := os.MkdirAll(run, 0o700); err != nil {
 			t.Fatalf("create run %s: %v", name, err)
 		}
+		if err := WriteManifest(run, Manifest{Policy: "nightly", Namespace: "apps"}); err != nil {
+			t.Fatalf("write manifest for %s: %v", name, err)
+		}
+	}
+	partial := filepath.Join(directory, "20261101T030000Z")
+	if err := os.MkdirAll(partial, 0o700); err != nil {
+		t.Fatalf("create partial run: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(directory, "README"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("write a plain file: %v", err)
 	}
-	if err := pruneRuns(target, "apps", "nightly", 0); err != nil {
-		t.Fatalf("keeping every run reported %v", err)
+	retain := map[string]bool{
+		filepath.Join(directory, "20261030T030000Z"): true,
+		filepath.Join(directory, "20261031T030000Z"): true,
 	}
-	if err := pruneRuns(target, "apps", "nightly", 2); err != nil {
+	if err := pruneRuns(target, "apps", "nightly", retain, nil); err != nil {
 		t.Fatalf("prune: %v", err)
 	}
 	entries, err := os.ReadDir(directory)
@@ -271,11 +281,33 @@ func TestPruneRuns__KeepsTheNewestRunDirectories(t *testing.T) {
 	if len(runs) != 2 || runs[0] != "20261030T030000Z" {
 		t.Fatalf("remaining runs = %v", runs)
 	}
-	if err := pruneRuns(target, "apps", "absent", 1); err != nil {
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Fatalf("a partial run without a manifest still exists: %v", err)
+	}
+	if err := os.MkdirAll(partial, 0o700); err != nil {
+		t.Fatalf("recreate partial run: %v", err)
+	}
+	retain[partial] = true
+	if err := pruneRuns(target, "apps", "nightly", retain, nil); err != nil {
+		t.Fatalf("prune with a retained incomplete run: %v", err)
+	}
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Fatalf("a retained run without a manifest still exists: %v", err)
+	}
+	if err := os.MkdirAll(partial, 0o700); err != nil {
+		t.Fatalf("recreate the needed run: %v", err)
+	}
+	if err := pruneRuns(target, "apps", "nightly", retain, func(run string) bool { return run == partial }); err != nil {
+		t.Fatalf("prune while an action needs the run: %v", err)
+	}
+	if _, err := os.Stat(partial); err != nil {
+		t.Fatalf("an in-flight run was removed: %v", err)
+	}
+	if err := pruneRuns(target, "apps", "absent", nil, nil); err != nil {
 		t.Fatalf("a missing policy directory reported %v", err)
 	}
 	file := filepath.Join(target, "apps", "nightly", "README")
-	if err := pruneRuns(file, ".", ".", 1); err == nil {
+	if err := pruneRuns(file, ".", ".", nil, nil); err == nil {
 		// The path is a file, so reading it as a policy directory must fail.
 		t.Fatal("a policy directory that is a file reported no error")
 	}
@@ -916,23 +948,26 @@ func TestSettleStatusAndNextRequeue__FollowTheRecordsAndTheSchedule(t *testing.T
 	if status.Phase != PhaseRunning {
 		t.Fatalf("running settings = %+v", status)
 	}
-	if got := controller.nextRequeue(status); got != time.Second {
+	if got := controller.nextRequeue(status, false); got != time.Second {
 		t.Fatalf("running requeue = %s", got)
 	}
+	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{}, true); got != time.Second {
+		t.Fatalf("active drill requeue = %s", got)
+	}
 	status.Running = nil
-	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{}); got != pendingResync {
+	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{}, false); got != pendingResync {
 		t.Fatalf("empty requeue = %s", got)
 	}
 	soon := metav1.NewTime(now().Add(2 * time.Minute))
-	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{NextRunTime: &soon}); got != 2*time.Minute {
+	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{NextRunTime: &soon}, false); got != 2*time.Minute {
 		t.Fatalf("scheduled requeue = %s", got)
 	}
 	past := metav1.NewTime(now().Add(-time.Minute))
-	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{NextRunTime: &past}); got != time.Second {
+	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{NextRunTime: &past}, false); got != time.Second {
 		t.Fatalf("past requeue = %s", got)
 	}
 	far := metav1.NewTime(now().Add(3 * time.Hour))
-	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{NextRunTime: &far}); got != time.Hour {
+	if got := controller.nextRequeue(&v1beta1.BackupPolicyStatus{NextRunTime: &far}, false); got != time.Hour {
 		t.Fatalf("far requeue = %s", got)
 	}
 }

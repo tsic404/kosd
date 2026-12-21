@@ -152,7 +152,7 @@ func TestBackupDrill__VerifiesTheRestoredCopyAgainstTheBaseline(t *testing.T) {
 	if stored.Status.Phase != PhaseScheduled || stored.Status.Health.State != v1beta1.HealthStateHealthy {
 		t.Fatalf("settled status = %s/%s", stored.Status.Phase, stored.Status.Health.State)
 	}
-	measured, err := Measure([]VolumeDir{{Volume: "data", Path: filepath.Join(run, DrillDir, "data")}})
+	measured, err := Measure([]VolumeDir{{Volume: "data", Path: automaticDrillDestination(run, "data")}})
 	if err != nil {
 		t.Fatalf("measure the drill copy: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestBackupDrill__FailsWhenTheDrillCopyWasTamperedWith(t *testing.T) {
 	// The drill copied the run into its scratch directory before the last round
 	// returned; writing into that copy is what the verification reads.
 	run := stored.Status.LastBackup.Path
-	seedFile(t, filepath.Join(run, DrillDir, "data", "extra.txt"), "tampered")
+	seedFile(t, filepath.Join(automaticDrillDestination(run, "data"), "extra.txt"), "tampered")
 
 	for range 4 {
 		reconcilePolicy(t, controller, worker, "apps", "nightly")

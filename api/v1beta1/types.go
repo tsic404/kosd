@@ -1227,6 +1227,15 @@ type RestoreJobSpec struct {
 	// Policy names the backup policy whose run is restored (C-41).
 	// +optional
 	Policy string `json:"policy,omitempty"`
+	// Run names the successful run to restore; empty reads the newest
+	// successful run of the policy (C-41, C-42).
+	// +optional
+	Run string `json:"run,omitempty"`
+	// Drill marks a drill request triggered on demand: it verifies the run
+	// without creating an instance, and its phases are recorded on this job
+	// (KOSD-C-83).
+	// +optional
+	Drill bool `json:"drill,omitempty"`
 	// TargetApplication names the new instance. Each backed-up volume becomes
 	// a new volume named <targetApplication>-<sourceVolume> (C-41).
 	// +optional
@@ -1264,12 +1273,50 @@ type RestoreJobStatus struct {
 	// Diffs lists the differences that failed the verification (C-42).
 	// +optional
 	Diffs []BackupDiff `json:"diffs,omitempty"`
+	// Reason keeps the failure reason readable (C-42).
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// Created records the new instance a new-instance restore produced
+	// (C-41, KOSD-C-39).
+	// +optional
+	Created *RestoreCreated `json:"created,omitempty"`
+	// Source records the source objects the restore left in place (C-41,
+	// KOSD-C-39).
+	// +optional
+	Source *RestoreSource `json:"source,omitempty"`
 	// TargetApplication is the instance the restore writes.
 	// +optional
 	TargetApplication string `json:"targetApplication,omitempty"`
 	// TargetVolumes are the volumes the restore writes.
 	// +optional
 	TargetVolumes []string `json:"targetVolumes,omitempty"`
+}
+
+// RestoreCreated names the new application and volumes a restore to a new
+// instance created (C-41).
+type RestoreCreated struct {
+	// Application is the new application's name.
+	// +optional
+	Application string `json:"application,omitempty"`
+	// Volumes are the new volume names.
+	// +optional
+	Volumes []string `json:"volumes,omitempty"`
+}
+
+// RestoreSource names the source objects a restore read and kept (KOSD-C-39).
+type RestoreSource struct {
+	// Application is the source application's name.
+	// +optional
+	Application string `json:"application,omitempty"`
+	// Volumes are the source volume names.
+	// +optional
+	Volumes []string `json:"volumes,omitempty"`
+	// PVC is the source volume's claim name.
+	// +optional
+	PVC string `json:"pvc,omitempty"`
+	// Retained reports that the source objects were left in place.
+	// +optional
+	Retained bool `json:"retained,omitempty"`
 }
 
 // RestoreJobList is the list form of RestoreJob.
@@ -1288,6 +1335,11 @@ type BackupPolicyStatus struct {
 	// NextRunTime is the next instant the schedule runs at (C-41).
 	// +optional
 	NextRunTime *metav1.Time `json:"nextRunTime,omitempty"`
+	// Runs is the retained run history in chronological order, so a failure
+	// stays visible without hiding an earlier successful restore point
+	// (C-41, C-42).
+	// +optional
+	Runs []BackupRecord `json:"runs,omitempty"`
 	// LastBackup is the newest run (C-41).
 	// +optional
 	LastBackup *BackupRecord `json:"lastBackup,omitempty"`

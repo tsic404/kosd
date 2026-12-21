@@ -3,7 +3,9 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"reflect"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,6 +15,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
+	"github.com/tsic404/kosd/pkg/backup/drill"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/state"
 	"github.com/tsic404/kosd/pkg/write"
@@ -20,8 +23,8 @@ import (
 
 // actionRequest is one user action on one application (C-33, C-66).
 type actionRequest struct {
-	// Kind is the object kind the action applies to: an Application or a
-	// SystemComponent.
+	// Kind is the object kind the action applies to: an Application, a
+	// SystemComponent, or a BackupPolicy.
 	Kind string `json:"kind"`
 	// Namespace is the application's namespace.
 	Namespace string `json:"namespace"`
@@ -73,8 +76,12 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		s.handleComponentRelease(w, r, request)
 		return
 	}
+	if request.Kind == "BackupPolicy" {
+		s.handleBackupPolicyAction(w, r, request)
+		return
+	}
 	if request.Kind != "Application" {
-		writeError(w, invalidField("只有应用与系统组件接受生命周期动作"))
+		writeError(w, invalidField("只有应用、系统组件与备份策略接受动作"))
 		return
 	}
 	if request.Name == "" || request.Namespace == "" {
@@ -147,6 +154,128 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		response.Ref = new(refOfObject(updated))
 	}
 	writeJSON(w, http.StatusAccepted, response)
+}
+
+// handleBackupPolicyAction accepts the on-demand drill (KOSD-C-83). The request
+// names only the policy and the action: the target is the policy's newest
+// successful run, and the deterministic RestoreJob name makes a repeated
+// submission the same drill regardless of who asked.
+func (s *Server) handleBackupPolicyAction(w http.ResponseWriter, r *http.Request, request actionRequest) {
+	if request.Action != "drill" {
+		writeError(w, invalidField("备份策略只接受 drill 动作"))
+		return
+	}
+	if request.Name == "" || request.Namespace == "" {
+		writeError(w, invalidField("动作必须给出策略的名字与命名空间"))
+		return
+	}
+	policyType, ok := kernelType("BackupPolicy")
+	if !ok {
+		writeError(w, internal(StageRead, "备份策略不是内核对象类"))
+		return
+	}
+	ref := kernelRef("BackupPolicy", request.Namespace, request.Name)
+	ctx, cancel := context.WithTimeout(s.operations, s.timeout)
+	defer cancel()
+	stored, err := s.source.Get(ctx, policyType, ref.Namespace, ref.Name)
+	if err != nil {
+		writeError(w, s.readFailure(err, ref))
+		return
+	}
+	grant, failure := s.authorize(r.Context(), VerbUpdate, ref, nil, stored.Object)
+	if failure != nil {
+		writeError(w, failure)
+		return
+	}
+	actor := s.actorOfGrant(r.Context(), grant)
+	policy := &v1beta1.BackupPolicy{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(stored.Object, policy); err != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, request.Action,
+			internal(StageRead, "读取备份策略状态失败").about(ref)))
+		return
+	}
+	if policy.DeletionTimestamp != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, request.Action,
+			invalidField("策略正在删除，不接受动作 "+request.Action).about(ref)))
+		return
+	}
+	run, found := drill.LatestSuccessfulRun(policy.Status)
+	if !found {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, request.Action,
+			invalidField("备份策略没有成功完成的运行，不能演练").about(ref)))
+		return
+	}
+	restoreType, ok := kernelType("RestoreJob")
+	if !ok {
+		writeError(w, internal(StageApply, "恢复作业不是内核对象类"))
+		return
+	}
+	name := drill.JobName(string(policy.UID), policy.Namespace, policy.Name, run.Path)
+	job := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": api.Group + "/v1beta1",
+		"kind":       "RestoreJob",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": policy.Namespace,
+			"labels": map[string]any{
+				markers.ManagedBy: write.ManagedByValue,
+				drill.Label:       "true",
+			},
+		},
+		"spec": map[string]any{
+			"owner":  actor,
+			"policy": policy.Name,
+			"run":    run.Path,
+			"drill":  true,
+		},
+	}}
+	resource := s.dynamic.Resource(restoreType.GVR()).Namespace(policy.Namespace)
+	idempotent := false
+	if _, err := resource.Create(ctx, job, metav1.CreateOptions{}); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, request.Action,
+				s.writeFailure(ctx, restoreType, err, refOfObject(job))))
+			return
+		}
+		existing, readErr := resource.Get(ctx, name, metav1.GetOptions{})
+		if readErr != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, request.Action,
+				s.writeFailure(ctx, restoreType, readErr, refOfObject(job))))
+			return
+		}
+		if !sameDrillJob(existing, job) {
+			failure := conflict(refOfObject(job), fmt.Sprintf(
+				"RestoreJob %q 已被其他对象占用，不是策略 %q 对运行 %q 的演练",
+				name, policy.Name, run.Path), existing.Object)
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, request.Action, failure))
+			return
+		}
+		idempotent = true
+	}
+	s.audit(ctx, actor, grant.Extension, ref, request.Action, ResultAccepted)
+	writeJSON(w, http.StatusAccepted, actionResponse{Accepted: true, Ref: new(ref), Idempotent: idempotent})
+}
+
+// sameDrillJob reports whether an object already holding the deterministic
+// drill name is this policy's drill of this run. The owner is not compared:
+// the first creation owns the job and a repeated submission by another
+// authorized session addresses the same drill (KOSD-C-60, KOSD-C-83).
+func sameDrillJob(existing, desired *unstructured.Unstructured) bool {
+	if existing.GetName() != desired.GetName() || existing.GetNamespace() != desired.GetNamespace() {
+		return false
+	}
+	labels := existing.GetLabels()
+	if labels[markers.ManagedBy] != write.ManagedByValue || labels[drill.Label] != "true" {
+		return false
+	}
+	for _, field := range [][]string{{"spec", "drill"}, {"spec", "policy"}, {"spec", "run"}} {
+		want, _, _ := unstructured.NestedFieldCopy(desired.Object, field...)
+		got, _, _ := unstructured.NestedFieldCopy(existing.Object, field...)
+		if !reflect.DeepEqual(got, want) {
+			return false
+		}
+	}
+	return true
 }
 
 // AcceptsAction reports whether the action endpoint accepts one action value
