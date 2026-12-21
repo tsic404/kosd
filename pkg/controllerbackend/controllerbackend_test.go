@@ -28,7 +28,7 @@ func backendSpec() Spec {
 			Controller: "delivery",
 			Group:      "notification.kos.tsic.top",
 			Manages: []Class{{
-				Group: "notification.kos.tsic.top", Kind: "Channel", Resource: "channels",
+				Group: "notification.kos.tsic.top", Kind: "Channel", Resource: "channels", Status: true,
 			}},
 			Image:               "registry.example.test/notification@sha256:" + strings.Repeat("a", 64),
 			Endpoint:            "https://kos-notification-controller.kos-system.svc:8443",
@@ -495,4 +495,177 @@ func TestDocuments__registers_the_read_range(t *testing.T) {
 	if len(grants) != 2 {
 		t.Fatalf("registration read grants = %v, want exactly the resolved classes", grants)
 	}
+}
+
+// TestDocuments__narrows_a_read_to_its_effective_namespaces pins KOSD-C-118 at
+// the renderer: a namespaced read class declared for one namespace appears only
+// in that namespace's Role and registration entry, while the pre-1.3 form with
+// no namespace list keeps every approved namespace.
+func TestDocuments__narrows_a_read_to_its_effective_namespaces(t *testing.T) {
+	spec := backendSpec()
+	spec.Backends[0].Reads = []Class{
+		{Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Namespaced: true, ReadNamespaces: []string{"team-a"}},
+		{Kind: "Event", Resource: "events", Namespaced: true},
+	}
+	documents, err := Documents(spec)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	const account = "kos-notification-controller"
+	teamRole := documentInNamespace(t, documents, "Role", "team-a", account)
+	namespaceRole := documentInNamespace(t, documents, "Role", "kos-system", account)
+	verbsOf := func(role Document, resource string) []string {
+		for _, rule := range rulesOf(t, role) {
+			if resources := ruleStrings(t, rule, "resources"); len(resources) == 1 && resources[0] == resource {
+				return ruleStrings(t, rule, "verbs")
+			}
+		}
+		return nil
+	}
+	if got := verbsOf(teamRole, "widgets"); strings.Join(got, ",") != "get,list,watch" {
+		t.Fatalf("team-a widgets verbs = %v, want get/list/watch", got)
+	}
+	if got := verbsOf(namespaceRole, "widgets"); len(got) != 0 {
+		t.Fatalf("kos-system widgets verbs = %v, want the declared narrow scope honored", got)
+	}
+	for _, namespace := range []string{"kos-system", "team-a"} {
+		role := documentInNamespace(t, documents, "Role", namespace, account)
+		if got := verbsOf(role, "events"); strings.Join(got, ",") != "get,list,watch" {
+			t.Fatalf("%s events verbs = %v, want every approved namespace for the legacy form", namespace, got)
+		}
+	}
+	registration := documentByName(t, documents, "ConfigMap", ControllerRuntimeConfigMap)
+	encoded, _, _ := unstructured.NestedString(registration.Object.Object, "data", ControllerRuntimeConfigKey)
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(encoded), &entries); err != nil {
+		t.Fatalf("decode the registration entries: %v", err)
+	}
+	raw, _ := entries[0]["reads"].([]any)
+	namespacesOf := map[string][]string{}
+	for _, item := range raw {
+		grant := item.(map[string]any)
+		values, _ := grant["namespaces"].([]any)
+		for _, value := range values {
+			namespacesOf[grant["resource"].(string)] = append(namespacesOf[grant["resource"].(string)], value.(string))
+		}
+	}
+	if strings.Join(namespacesOf["widgets"], ",") != "team-a" {
+		t.Fatalf("registered widgets namespaces = %v, want [team-a]", namespacesOf["widgets"])
+	}
+	if len(namespacesOf["events"]) != 0 {
+		t.Fatalf("registered events namespaces = %v, want none for the unrestricted form", namespacesOf["events"])
+	}
+}
+
+// TestDocuments__grants_only_the_approved_class_verbs pins KOSD-C-107's role
+// matrix: exclusive classes keep main-resource writes, shared classes get
+// status writes and only their approved single-object delete, and no rule
+// carries wildcards or deletecollection (KOSD-TC-207).
+func TestDocuments__grants_only_the_approved_class_verbs(t *testing.T) {
+	spec := Spec{
+		Namespace:    "kos-system",
+		Install:      "install-1",
+		Applications: []string{"team-a"},
+		Backends: []Backend{{
+			Component: "demo", Identifier: "example.demo", Controller: "worker",
+			Group: "widgets.example.test", Namespace: "kos-system", ServiceAccount: "demo-controller",
+			Image:               "registry.example.test/demo@sha256:" + strings.Repeat("a", 64),
+			Endpoint:            "https://demo-controller.kos-system.svc:8443",
+			PermissionsVerified: true,
+			Manages: []Class{
+				{Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Namespaced: true, Exclusive: true, Status: true},
+				{Group: "widgets.example.test", Kind: "Gadget", Resource: "gadgets", Namespaced: true, Status: true, DeleteNamespaces: []string{"team-a"}},
+				{Group: "widgets.example.test", Kind: "ClusterWidget", Resource: "clusterwidgets", Namespaced: false, Status: true, DeleteNamespaces: []string{"team-a"}},
+			},
+		}},
+	}
+	documents, err := Documents(spec)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	// The first Role is in the first grant namespace; documents are ordered.
+	var roleRules []map[string]any
+	var roleNamespace string
+	for _, document := range documents {
+		if document.Object.GetKind() == "Role" && document.Object.GetName() == "demo-controller" && document.Object.GetNamespace() == "team-a" {
+			raw, _, _ := unstructured.NestedSlice(document.Object.Object, "rules")
+			for _, entry := range raw {
+				roleRules = append(roleRules, entry.(map[string]any))
+			}
+			roleNamespace = "team-a"
+			break
+		}
+	}
+	if roleNamespace != "team-a" {
+		t.Fatalf("rendered documents carry no Role in team-a")
+	}
+	hasRule := func(rules []map[string]any, resource string, verbs ...string) bool {
+		for _, rule := range rules {
+			if !strings.Contains(strings.Join(toStrings(rule["resources"]), ","), resource) {
+				continue
+			}
+			if strings.Join(toStrings(rule["verbs"]), ",") == strings.Join(verbs, ",") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []struct {
+		resource string
+		verbs    []string
+	}{
+		{"widgets", []string{"create", "update", "patch"}},
+		{"widgets/status", []string{"update", "patch"}},
+		{"gadgets/status", []string{"update", "patch"}},
+		{"gadgets", []string{"delete"}},
+	} {
+		if !hasRule(roleRules, want.resource, want.verbs...) {
+			t.Fatalf("team-a Role rules = %v, want %s %v", roleRules, want.resource, want.verbs)
+		}
+	}
+	for _, banned := range []string{"create", "update", "patch", "deletecollection", "*"} {
+		for _, rule := range roleRules {
+			if strings.Contains(strings.Join(toStrings(rule["resources"]), ","), "gadgets") &&
+				!strings.Contains(strings.Join(toStrings(rule["resources"]), ","), "gadgets/status") &&
+				strings.Contains(strings.Join(toStrings(rule["verbs"]), ","), banned) {
+				t.Fatalf("shared gadget rule %v carries banned verb %q", rule, banned)
+			}
+		}
+	}
+	// The installation namespace holds no approved delete namespace, so it
+	// renders the exclusive and status rules but no shared delete.
+	systemRules := make([]map[string]any, 0)
+	for _, document := range documents {
+		if document.Object.GetKind() == "Role" && document.Object.GetName() == "demo-controller" && document.Object.GetNamespace() == "kos-system" {
+			raw, _, _ := unstructured.NestedSlice(document.Object.Object, "rules")
+			for _, entry := range raw {
+				systemRules = append(systemRules, entry.(map[string]any))
+			}
+		}
+	}
+	if hasRule(systemRules, "gadgets", "delete") {
+		t.Fatalf("kos-system Role rules = %v, want no shared delete in an unapproved namespace", systemRules)
+	}
+	clusterRole := documentByName(t, documents, "ClusterRole", "demo-controller")
+	raw, _, _ := unstructured.NestedSlice(clusterRole.Object.Object, "rules")
+	clusterRules := make([]map[string]any, 0, len(raw))
+	for _, entry := range raw {
+		clusterRules = append(clusterRules, entry.(map[string]any))
+	}
+	if hasRule(clusterRules, "clusterwidgets", "delete") {
+		t.Fatalf("ClusterRole rules = %v, want no cluster-scoped shared delete", clusterRules)
+	}
+	if !hasRule(clusterRules, "clusterwidgets/status", "update", "patch") {
+		t.Fatalf("ClusterRole rules = %v, want the cluster class status write", clusterRules)
+	}
+}
+
+func toStrings(value any) []string {
+	raw, _ := value.([]any)
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		text, _ := item.(string)
+		out = append(out, text)
+	}
+	return out
 }

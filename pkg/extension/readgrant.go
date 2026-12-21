@@ -161,6 +161,9 @@ type ReadGrantOptions struct {
 	// the extension write grants are scoped to them and to Namespace
 	// (ADM-C-54, KOSD-C-103).
 	Applications []string
+	// Approvals are the installation's independent controller approvals; they
+	// are the only source of the ADR-059 shared class delete exception.
+	Approvals []ControllerApproval
 	// ExecutorNamespace is where the extension executor's identity lives.
 	ExecutorNamespace string
 	// Log records definition conflicts; nil discards them.
@@ -244,6 +247,7 @@ func ReconcileReadGrant(ctx context.Context, client dynamic.Interface, options R
 	return ReconcileControllerBackends(ctx, client, ControllerBackendOptions{
 		Namespace:    options.Namespace,
 		Applications: options.Applications,
+		Approvals:    options.Approvals,
 		Artifacts:    options.Artifacts,
 	})
 }

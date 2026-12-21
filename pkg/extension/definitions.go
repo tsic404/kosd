@@ -47,8 +47,9 @@ type DefinitionComponent struct {
 	// definitions stop serving; the stored objects stay (KOSD-C-19, KOSD-C-29).
 	IsWithdrawn bool
 	// IsUnreadable tells that the component exists but its package could not be
-	// verified. Its definitions stay exactly as they are: an unreadable
-	// declaration keeps its contributions served (KOSD-C-102).
+	// verified. A contributing component's definitions stay exactly as they
+	// are; an explicit withdrawal still takes precedence (KOSD-C-102,
+	// KOSD-C-28).
 	IsUnreadable bool
 }
 
@@ -180,10 +181,11 @@ func ApplyObjectDefinitions(ctx context.Context, client dynamic.Interface, compo
 		if !definitionOwned(current) || !definitionHasServedVersion(current) {
 			continue
 		}
-		// An unreadable declaration keeps its contributions served, so its
-		// definitions stay untouched until the declaration is readable again
-		// (KOSD-C-102).
-		if owner, found := owners[current.GetLabels()[DefinitionOwnerLabel]]; found && owner.IsUnreadable {
+		// An unreadable declaration keeps a contributing component's
+		// definitions served, so they stay untouched until the declaration is
+		// readable again. An explicit withdrawn phase takes precedence
+		// (KOSD-C-102, KOSD-C-28).
+		if owner, found := owners[current.GetLabels()[DefinitionOwnerLabel]]; found && owner.IsUnreadable && !owner.IsWithdrawn {
 			continue
 		}
 		// A definition the installation wrote for a component that no longer
@@ -321,6 +323,9 @@ func definitionVersion(name string, isStorage bool) map[string]any {
 			"type":                                 "object",
 			"x-kubernetes-preserve-unknown-fields": true,
 		}},
+		// Controllers are authorized to write this subresource only when the
+		// definition serves it (KOSD-C-107).
+		"subresources": map[string]any{"status": map[string]any{}},
 	}
 }
 
@@ -560,7 +565,7 @@ func InstalledDefinitions(ctx context.Context, client dynamic.Interface, artifac
 		if err != nil {
 			continue
 		}
-		component := DefinitionComponent{Name: object.GetName(), IsWithdrawn: phase == PhaseDisabled}
+		component := DefinitionComponent{Name: object.GetName(), IsWithdrawn: !phaseContributing(phase)}
 		classes, readable := verifiedClasses(ctx, object, artifacts)
 		if !readable {
 			component.IsUnreadable = true

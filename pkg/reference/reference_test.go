@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/cel-go/cel"
+
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -573,4 +575,264 @@ func contains(haystack, needle string) bool {
 		}
 	}
 	return false
+}
+
+// TestIntroducedTreatsAChangedUIDAsANewEdgeOnAUIDMatchedPath pins KOSD-C-98:
+// a path that opted into UID matching judges a reference to another UID as a
+// new edge, while a path without the option keeps the name key and treats the
+// update as retained.
+func TestIntroducedTreatsAChangedUIDAsANewEdgeOnAUIDMatchedPath(t *testing.T) {
+	stored := referrer(map[string]any{
+		"kind": "Application", "group": "kos.tsic.top", "namespace": "apps", "name": "shop",
+		"uid": "u1", "resourceVersion": "7",
+	})
+	desired := referrer(map[string]any{
+		"kind": "Application", "group": "kos.tsic.top", "namespace": "apps", "name": "shop",
+		"uid": "u2", "resourceVersion": "8",
+	})
+	uidMatched := []Reference{{Path: "spec.applicationRef", Group: "kos.tsic.top", Kind: "Application", MatchTargetUID: true}}
+	if introduced := Introduced(desired, stored, uidMatched); len(introduced) != 1 || introduced[0].Basis.UID != "u2" {
+		t.Fatalf("introduced on the UID path = %+v, want the new UID to be judged", introduced)
+	}
+	if introduced := Introduced(desired, stored, declared); len(introduced) != 0 {
+		t.Fatalf("introduced on the name-key path = %+v, want it retained", introduced)
+	}
+}
+
+// evaluateIntroduces compiles the rendered match condition with the CEL
+// runtime Kubernetes uses and answers whether it selects the write.
+func evaluateIntroduces(t *testing.T, expression string, desired, stored *unstructured.Unstructured) bool {
+	t.Helper()
+	environment, err := cel.NewEnv(
+		cel.Variable("object", cel.DynType),
+		cel.Variable("oldObject", cel.DynType),
+	)
+	if err != nil {
+		t.Fatalf("build CEL environment: %v", err)
+	}
+	ast, issues := environment.Compile(expression)
+	if issues != nil && issues.Err() != nil {
+		t.Fatalf("compile expression %s: %v", expression, issues.Err())
+	}
+	program, err := environment.Program(ast)
+	if err != nil {
+		t.Fatalf("program expression %s: %v", expression, err)
+	}
+	activation := map[string]any{"object": desired.Object}
+	if stored == nil {
+		activation["oldObject"] = nil
+	} else {
+		activation["oldObject"] = stored.Object
+	}
+	out, _, err := program.Eval(activation)
+	if err != nil {
+		t.Fatalf("evaluate expression %s: %v", expression, err)
+	}
+	matched, ok := out.Value().(bool)
+	if !ok {
+		t.Fatalf("expression %s answered %v, want a boolean", expression, out.Value())
+	}
+	return matched
+}
+
+// TestIntroducesExpressionMatchesUIDEdges pins KOSD-C-19/98 at the admission
+// boundary: the CEL match condition must select exactly the writes where
+// Introduced sees a new edge, including a same-name reference whose target UID
+// changed on a matchTargetUID path, while the name-key path and a stored
+// reference without a UID keep their original convention.
+func TestIntroducesExpressionMatchesUIDEdges(t *testing.T) {
+	uidMatched := []Reference{{
+		Path: "spec.applicationRef", Group: "kos.tsic.top", Kind: "Application", MatchTargetUID: true,
+	}}
+	singleExpression, err := IntroducesExpression(uidMatched)
+	if err != nil {
+		t.Fatalf("render single expression: %v", err)
+	}
+	listExpression, err := IntroducesExpression([]Reference{{
+		Path: "spec.applicationRef", Group: "kos.tsic.top", Kind: "Application", MatchTargetUID: true,
+	}})
+	if err != nil {
+		t.Fatalf("render list expression: %v", err)
+	}
+	nameExpression, err := IntroducesExpression(declared)
+	if err != nil {
+		t.Fatalf("render name-key expression: %v", err)
+	}
+
+	referenceValue := func(uid string, version string) map[string]any {
+		value := map[string]any{
+			"kind": "Application", "group": "kos.tsic.top", "namespace": "apps", "name": "shop",
+			"resourceVersion": version,
+		}
+		if uid != "" {
+			value["uid"] = uid
+		}
+		return value
+	}
+	cases := []struct {
+		name         string
+		declarations []Reference
+		expression   string
+		stored       *unstructured.Unstructured
+		desired      *unstructured.Unstructured
+		want         bool
+	}{
+		{
+			name:       "same UID retained single",
+			expression: singleExpression, declarations: uidMatched,
+			stored: referrer(referenceValue("u1", "7")), desired: referrer(referenceValue("u1", "9")),
+			want: false,
+		},
+		{
+			name:       "changed UID same name single",
+			expression: singleExpression, declarations: uidMatched,
+			stored: referrer(referenceValue("u1", "7")), desired: referrer(referenceValue("u2", "8")),
+			want: true,
+		},
+		{
+			name:       "stored legacy without UID stays on the name key",
+			expression: singleExpression, declarations: uidMatched,
+			stored: referrer(referenceValue("", "7")), desired: referrer(referenceValue("", "9")),
+			want: false,
+		},
+		{
+			name:       "adding a UID to the name-key edge is an introduction",
+			expression: singleExpression, declarations: uidMatched,
+			stored: referrer(referenceValue("", "7")), desired: referrer(referenceValue("u1", "8")),
+			want: true,
+		},
+		{
+			name:       "name-key path ignores the UID",
+			expression: nameExpression, declarations: declared,
+			stored: referrer(referenceValue("u1", "7")), desired: referrer(referenceValue("u2", "8")),
+			want: false,
+		},
+		{
+			name:       "changed UID same name in a list",
+			expression: listExpression, declarations: uidMatched,
+			stored:  referrer([]any{referenceValue("u1", "7")}),
+			desired: referrer([]any{referenceValue("u2", "8")}),
+			want:    true,
+		},
+		{
+			name:       "same UID retained in a list",
+			expression: listExpression, declarations: uidMatched,
+			stored:  referrer([]any{referenceValue("u1", "7")}),
+			desired: referrer([]any{referenceValue("u1", "9")}),
+			want:    false,
+		},
+		{
+			name:       "retained list item plus another UID is an introduction",
+			expression: listExpression, declarations: uidMatched,
+			stored:  referrer([]any{referenceValue("u1", "7")}),
+			desired: referrer([]any{referenceValue("u1", "9"), referenceValue("u2", "8")}),
+			want:    true,
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			got := evaluateIntroduces(t, test.expression, test.desired, test.stored)
+			introduced := Introduced(test.desired, test.stored, test.declarations)
+			if got != test.want {
+				t.Fatalf("CEL match = %v, want %v (introduced = %+v)", got, test.want, introduced)
+			}
+			if (len(introduced) > 0) != test.want {
+				t.Fatalf("Introduced = %+v, want new edge %v", introduced, test.want)
+			}
+		})
+	}
+}
+
+// uidReferenceResolver serves the UID-matched declaration so the admission
+// handler has to judge a write the match condition selects.
+type uidReferenceResolver struct {
+	referenceResolver
+}
+
+func (uidReferenceResolver) Class(group, kind string) (Class, bool) {
+	if group != "desktop.example.test" || kind != "DesktopEntry" {
+		return Class{}, false
+	}
+	return Class{
+		Group: group, Kind: kind, Versions: []string{"v1"}, Resource: "desktopentries", Namespaced: true,
+		References: []Reference{{Path: "spec.applicationRef", Group: api.Group, Kind: "Application", MatchTargetUID: true}},
+	}, true
+}
+
+// updateReviewBody builds one admission review for an update of a desktop
+// entry from stored to desired.
+func updateReviewBody(t *testing.T, stored, desired *unstructured.Unstructured) []byte {
+	t.Helper()
+	oldRaw, err := json.Marshal(stored.Object)
+	if err != nil {
+		t.Fatalf("encode the stored object: %v", err)
+	}
+	newRaw, err := json.Marshal(desired.Object)
+	if err != nil {
+		t.Fatalf("encode the desired object: %v", err)
+	}
+	review := admissionv1.AdmissionReview{
+		TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
+		Request: &admissionv1.AdmissionRequest{
+			UID: "request-1", Operation: admissionv1.Update,
+			Kind:     metav1.GroupVersionKind{Group: "desktop.example.test", Version: "v1", Kind: "DesktopEntry"},
+			Resource: metav1.GroupVersionResource{Group: "desktop.example.test", Version: "v1", Resource: "desktopentries"},
+			Name:     desired.GetName(), Namespace: desired.GetNamespace(),
+			Object:    runtime.RawExtension{Raw: newRaw},
+			OldObject: runtime.RawExtension{Raw: oldRaw},
+		},
+	}
+	encoded, err := json.Marshal(review)
+	if err != nil {
+		t.Fatalf("encode the review: %v", err)
+	}
+	return encoded
+}
+
+// TestAdmissionHandlerRefusesMatchedUIDReplacementAndDeletingTarget pins
+// KOSD-C-19/98's admission outcome: when the CEL condition selects a same-name
+// UID change, the handler still rejects a target that was replaced or already
+// started deleting. This closes the bypass path the name-key-only condition
+// opened.
+func TestAdmissionHandlerRefusesMatchedUIDReplacementAndDeletingTarget(t *testing.T) {
+	uidMatched := []Reference{{
+		Path: "spec.applicationRef", Group: api.Group, Kind: "Application", MatchTargetUID: true,
+	}}
+	expression, err := IntroducesExpression(uidMatched)
+	if err != nil {
+		t.Fatalf("render expression: %v", err)
+	}
+	stored := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "desktop.example.test/v1", "kind": "DesktopEntry",
+		"metadata": map[string]any{"name": "first", "namespace": "apps", "resourceVersion": "3",
+			"labels": map[string]any{"managed-by": "kosd"}},
+		"spec": map[string]any{"applicationRef": map[string]any{
+			"apiVersion": api.Group + "/v1beta1", "kind": "Application", "namespace": "apps", "name": "shop",
+			"uid": "u1", "resourceVersion": "7",
+		}},
+	}}
+	desired := stored.DeepCopy()
+	desired.Object["metadata"].(map[string]any)["resourceVersion"] = "4"
+	desired.Object["spec"].(map[string]any)["applicationRef"].(map[string]any)["uid"] = "u2"
+	desired.Object["spec"].(map[string]any)["applicationRef"].(map[string]any)["resourceVersion"] = "8"
+	if !evaluateIntroduces(t, expression, desired, stored) {
+		t.Fatal("the match condition did not select the same-name UID replacement")
+	}
+
+	replaced := application("u1", "7")
+	service := handlerService(t, replaced, &MemoryRegistry{})
+	service.Resolver = uidReferenceResolver{}
+	response := serve(t, service, updateReviewBody(t, stored, desired))
+	if response == nil || response.Allowed {
+		t.Fatalf("a replaced target was admitted: %+v", response)
+	}
+
+	deleting := application("u2", "8")
+	deleting.Object["metadata"].(map[string]any)["deletionTimestamp"] = "2026-12-18T00:00:00Z"
+	service = handlerService(t, deleting, &MemoryRegistry{})
+	service.Resolver = uidReferenceResolver{}
+	response = serve(t, service, updateReviewBody(t, stored, desired))
+	if response == nil || response.Allowed {
+		t.Fatalf("a target already deleting was admitted: %+v", response)
+	}
 }

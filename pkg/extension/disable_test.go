@@ -139,7 +139,7 @@ func disableConsumer(name, identifier, capability string) candidate {
 // TestSupportedFrameworksReturnsACopy keeps the served set from being mutated by
 // a caller that sorts or edits the returned slice.
 func TestSupportedFrameworksReturnsACopy(t *testing.T) {
-	served := []string{FrameworkVersion, FrameworkVersionPageActions}
+	served := []string{FrameworkVersion, FrameworkVersionPageActions, FrameworkVersionSharedClassDelete}
 	first := SupportedFrameworks()
 	if !reflect.DeepEqual(first, served) {
 		t.Fatalf("supported frameworks = %v, want %v", first, served)

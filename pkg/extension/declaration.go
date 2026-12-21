@@ -157,6 +157,56 @@ type Controller struct {
 // package.
 type ControllerRuntime struct {
 	Image string `json:"image"`
+	// SharedClassDelete requests the ADR-059 exception for named namespaced
+	// shared classes (KOSD-C-107). An entry is only a request; the installation
+	// approval decides whether it is granted.
+	SharedClassDelete []SharedClassDelete `json:"sharedClassDelete,omitempty"`
+	// HasSharedClassDelete reports that the artifact carried the key, including
+	// an explicit null, which is invalid rather than an absent request.
+	HasSharedClassDelete bool `json:"-"`
+	// SharedClassDeleteInvalid reports a present value that is not an array of
+	// {group, resource} objects. Such a declaration grants nothing.
+	SharedClassDeleteInvalid bool `json:"-"`
+}
+
+// SharedClassDelete is one controller request for the ADR-059 single-object
+// delete exception. Group and Resource must name one namespaced shared class
+// the same declaration serves (KOSD-C-107).
+type SharedClassDelete struct {
+	Group    string `json:"group"`
+	Resource string `json:"resource"`
+}
+
+// UnmarshalJSON reads the runtime declaration and keeps the three forms of
+// sharedClassDelete apart: absent, an array, and a present invalid value
+// (including null). The artifact keeps the presence information so load and
+// authorization do not read null as an empty request (KOSD-C-107).
+func (r *ControllerRuntime) UnmarshalJSON(data []byte) error {
+	var values struct {
+		Image             string          `json:"image"`
+		SharedClassDelete json.RawMessage `json:"sharedClassDelete"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&values); err != nil {
+		return err
+	}
+	*r = ControllerRuntime{Image: values.Image}
+	if len(values.SharedClassDelete) == 0 {
+		return nil
+	}
+	r.HasSharedClassDelete = true
+	if string(bytes.TrimSpace(values.SharedClassDelete)) == "null" {
+		r.SharedClassDeleteInvalid = true
+		return nil
+	}
+	var entries []SharedClassDelete
+	if err := json.Unmarshal(values.SharedClassDelete, &entries); err != nil {
+		r.SharedClassDeleteInvalid = true
+		return nil
+	}
+	r.SharedClassDelete = entries
+	return nil
 }
 
 // digestPinnedImage matches an OCI reference whose digest replaces any tag.
@@ -195,7 +245,7 @@ func (s WriteScope) Admit() write.Scope {
 type Permission struct {
 	// Contribution names the page or object class the entry belongs to.
 	Contribution string `json:"contribution"`
-	// ReadScope is the API groups and kinds the contribution reads.
+	// ReadScope is the API groups, kinds and namespaces the contribution reads.
 	ReadScope ReadScope `json:"readScope,omitempty"`
 	// RequiredRole is the control-plane session role it needs.
 	RequiredRole string `json:"requiredRole,omitempty"`
@@ -217,10 +267,13 @@ type RoleSet []write.Role
 // artifact keeps carrying it as an empty array.
 func (s RoleSet) IsZero() bool { return s == nil }
 
-// ReadScope is the read side of a declared permission: API groups and kinds.
+// ReadScope is the read side of a declared permission: API groups, kinds and
+// the namespaces the grant covers. An empty namespace list leaves the class
+// scope unrestricted, which is how pre-1.3 declarations read (KOSD-C-18).
 type ReadScope struct {
-	Groups []string    `json:"groups,omitempty"`
-	Kinds  []GroupKind `json:"kinds,omitempty"`
+	Groups     []string    `json:"groups,omitempty"`
+	Kinds      []GroupKind `json:"kinds,omitempty"`
+	Namespaces []string    `json:"namespaces,omitempty"`
 }
 
 // Configuration is the declared component configuration structure and the
@@ -858,6 +911,12 @@ type Loaded struct {
 	// version gate reads it even when the page itself is rejected, because the
 	// version floor belongs to the artifact (KOSD-C-16).
 	UsesRequiredRoles bool
+	// UsesSharedClassDelete reports that a controller runtime carried the
+	// sharedClassDelete key, even when its value is invalid (KOSD-C-16).
+	UsesSharedClassDelete bool
+	// UsesMatchTargetUID reports that a reference enabled UID matching
+	// (KOSD-C-16).
+	UsesMatchTargetUID bool
 }
 
 // Marshal encodes a declaration as the artifact a package carries.
@@ -960,18 +1019,47 @@ func (d Declaration) Load() (Loaded, error) {
 		contributions.Pages[index].Projection12 = projection12 || declaresRoleSet(contributions.Pages[index])
 	}
 	return Loaded{
-		Identifier:        d.Identifier,
-		Version:           d.Version,
-		FrameworkVersion:  strings.TrimSpace(d.FrameworkVersion),
-		APIGroup:          apiGroup,
-		Contributions:     contributions,
-		Dependencies:      dependencies,
-		Permissions:       append([]Permission(nil), d.Permissions...),
-		Configuration:     d.Configuration,
-		Retention:         append([]Retention(nil), d.Retention...),
-		Problems:          problems,
-		UsesRequiredRoles: usesRequiredRoles(d.Contributions.Pages),
+		Identifier:            d.Identifier,
+		Version:               d.Version,
+		FrameworkVersion:      strings.TrimSpace(d.FrameworkVersion),
+		APIGroup:              apiGroup,
+		Contributions:         contributions,
+		Dependencies:          dependencies,
+		Permissions:           append([]Permission(nil), d.Permissions...),
+		Configuration:         d.Configuration,
+		Retention:             append([]Retention(nil), d.Retention...),
+		Problems:              problems,
+		UsesRequiredRoles:     usesRequiredRoles(d.Contributions.Pages),
+		UsesSharedClassDelete: d.usesSharedClassDelete(),
+		UsesMatchTargetUID:    d.usesMatchTargetUID(),
 	}, nil
+}
+
+// usesSharedClassDelete reports that any controller runtime carried the
+// sharedClassDelete key, including a present invalid value (KOSD-C-16).
+func (d Declaration) usesSharedClassDelete() bool {
+	for _, controller := range d.Contributions.Controllers {
+		if controller.Runtime == nil {
+			continue
+		}
+		if controller.Runtime.HasSharedClassDelete || len(controller.Runtime.SharedClassDelete) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// usesMatchTargetUID reports that any declared reference enabled UID matching
+// (KOSD-C-16).
+func (d Declaration) usesMatchTargetUID() bool {
+	for _, class := range d.Contributions.ObjectClasses {
+		for _, declaration := range class.References {
+			if declaration.MatchTargetUID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // declaresRoleSet reports that one page carries the exact role set, so its
@@ -1149,6 +1237,9 @@ type Reference struct {
 	// referenced class is read from each value.
 	Group string `json:"group"`
 	Kind  string `json:"kind"`
+	// MatchTargetUID enables UID matching for this path (KOSD-C-98). A stored
+	// reference without a UID still blocks by its name key.
+	MatchTargetUID bool `json:"matchTargetUID,omitempty"`
 }
 
 // UnmarshalJSON reads both declaration forms: the object form this kernel

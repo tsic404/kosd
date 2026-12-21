@@ -338,7 +338,7 @@ func (c *Controller) expand(ctx context.Context, volume *v1beta1.Volume, claim *
 // decision reads the object field, so the kubectl and panel paths agree. A
 // claim KOS does not own is neither marked nor deleted (C-02, C-04).
 func (c *Controller) release(ctx context.Context, volume *v1beta1.Volume) (reconcile.Result, error) {
-	target := write.Ref{Group: api.Group, Version: "v1beta1", Kind: "Volume", Namespace: volume.Namespace, Name: volume.Name}
+	target := write.Ref{Group: api.Group, Version: "v1beta1", Kind: "Volume", Namespace: volume.Namespace, Name: volume.Name, UID: string(volume.UID)}
 	var held []v1beta1.ObjectRef
 	if c.releaseGate != nil {
 		// The uninstall settles the admitted-but-unconfirmed writes under the

@@ -28,6 +28,10 @@ type Ref struct {
 	Kind      string `json:"kind"`
 	Namespace string `json:"namespace,omitempty"`
 	Name      string `json:"name"`
+	// UID is the object's identity when the caller read it. Reference matching
+	// uses it where the declaration opted in (KOSD-C-98); an empty value is a
+	// reference target whose identity the caller did not supply.
+	UID string `json:"uid,omitempty"`
 }
 
 // RefOf reads the identity of an object.

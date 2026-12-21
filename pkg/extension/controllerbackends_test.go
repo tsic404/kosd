@@ -257,6 +257,93 @@ func TestReconcileControllerBackends__produces_a_late_component(t *testing.T) {
 	}
 }
 
+// TestReconcileControllerBackends__skips_and_revokes_an_incompatible_component
+// pins KOSD-C-28 and KOSD-TC-205: a component rejected for framework
+// incompatibility activates no contribution, so its round creates no workload,
+// identity, Role/RoleBinding or registration and asks no SubjectAccessReview.
+// A component that becomes incompatible after being ready loses the same
+// backend objects it previously had.
+func TestReconcileControllerBackends__skips_and_revokes_an_incompatible_component(t *testing.T) {
+	const componentName = "gate-widened"
+	const account = componentName + "-controller"
+	type backendObject struct {
+		gvr       schema.GroupVersionResource
+		namespace string
+		name      string
+	}
+	backendObjects := []backendObject{
+		{gvr: schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}, namespace: "kos-system", name: account},
+		{gvr: schema.GroupVersionResource{Version: "v1", Resource: "services"}, namespace: "kos-system", name: account},
+		{gvr: schema.GroupVersionResource{Version: "v1", Resource: "serviceaccounts"}, namespace: "kos-system", name: account},
+		{gvr: schema.GroupVersionResource{Version: "v1", Resource: "secrets"}, namespace: "kos-system", name: account + "-client"},
+	}
+	for _, namespace := range []string{"kos-system", "team-a"} {
+		backendObjects = append(backendObjects,
+			backendObject{gvr: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}, namespace: namespace, name: account},
+			backendObject{gvr: schema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}, namespace: namespace, name: account},
+		)
+	}
+	assertNoBackend := func(t *testing.T, client *dynamicfake.FakeDynamicClient) {
+		t.Helper()
+		for _, object := range backendObjects {
+			if !missingObject(t, client, object.gvr, object.namespace, object.name) {
+				t.Errorf("incompatible component kept %s %s/%s", object.gvr.Resource, object.namespace, object.name)
+			}
+		}
+		if entries := registrations(t, client, "kos-system"); len(entries) != 0 {
+			t.Errorf("registrations = %v, want no incompatible backend", entries)
+		}
+		if bound := bindings(t, client, "kos-system"); len(bound) != 0 {
+			t.Errorf("bindings = %v, want no incompatible backend", bound)
+		}
+		for _, action := range client.Actions() {
+			if action.GetResource().Resource == "subjectaccessreviews" {
+				t.Errorf("incompatible component asked a SubjectAccessReview: %v", action)
+			}
+		}
+	}
+	newComponent := func(t *testing.T, artifacts MemoryArtifacts) *unstructured.Unstructured {
+		t.Helper()
+		component, _ := controllerBackendComponentFor(t, componentName, controllerClassDeclaration("example.classes"), artifacts)
+		if err := unstructured.SetNestedField(component.Object, PhaseIncompatible, "status", "phase"); err != nil {
+			t.Fatalf("mark the component incompatible: %v", err)
+		}
+		return component
+	}
+
+	t.Run("rejected before any backend exists", func(t *testing.T) {
+		artifacts := MemoryArtifacts{}
+		component := newComponent(t, artifacts)
+		client := controllerBackendClient(component)
+		if err := ReconcileControllerBackends(context.Background(), client, controllerBackendOptions(artifacts)); err != nil {
+			t.Fatalf("round: %v", err)
+		}
+		assertNoBackend(t, client)
+	})
+
+	t.Run("incompatible after the backend is running", func(t *testing.T) {
+		artifacts := MemoryArtifacts{}
+		component, _ := controllerBackendComponentFor(t, componentName, controllerClassDeclaration("example.classes"), artifacts)
+		client := controllerBackendClient(component)
+		options := controllerBackendOptions(artifacts)
+		if err := ReconcileControllerBackends(context.Background(), client, options); err != nil {
+			t.Fatalf("ready round: %v", err)
+		}
+		stored := storedObject(t, client, systemComponentResource, "", componentName)
+		if err := unstructured.SetNestedField(stored.Object, PhaseIncompatible, "status", "phase"); err != nil {
+			t.Fatalf("mark the component incompatible: %v", err)
+		}
+		if _, err := client.Resource(systemComponentResource).Update(context.Background(), stored, metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("store the incompatible phase: %v", err)
+		}
+		client.ClearActions()
+		if err := ReconcileControllerBackends(context.Background(), client, options); err != nil {
+			t.Fatalf("incompatible round: %v", err)
+		}
+		assertNoBackend(t, client)
+	})
+}
+
 // TestReconcileControllerBackends__keeps_a_reconciled_backend_stable pins the
 // resident-round bound: the next round reuses the issued certificates and does
 // not rewrite the workload or its identity, so a running backend keeps the
@@ -308,7 +395,11 @@ func subjectAccessReviewReactor(allowed bool) clienttesting.ReactionFunc {
 			return false, nil, nil
 		}
 		answered := review.DeepCopy()
-		answered.Object["status"] = map[string]any{"allowed": allowed}
+		status := map[string]any{"allowed": allowed}
+		if !allowed {
+			status["denied"] = true
+		}
+		answered.Object["status"] = status
 		return true, answered, nil
 	}
 }
@@ -555,7 +646,7 @@ func readScopeLoaded() Loaded {
 // the producer: the backend identity carries the declared read classes resolved
 // to exact resources, with the core class taken from the explicit table.
 func TestControllerBackendsOf__carries_the_declared_read_scope(t *testing.T) {
-	backends := controllerBackendsOf("kos-notification", readScopeLoaded(), "kos-system", "install-1")
+	backends := controllerBackendsOf("kos-notification", readScopeLoaded(), "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
 	}
@@ -591,7 +682,7 @@ func TestControllerBackendsOf__grants_nothing_from_a_bare_group(t *testing.T) {
 		Contribution: "delivery",
 		ReadScope:    ReadScope{Groups: []string{"widgets.example.test", ""}},
 	}}
-	backends := controllerBackendsOf("kos-notification", declaration, "kos-system", "install-1")
+	backends := controllerBackendsOf("kos-notification", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
 	}
@@ -609,11 +700,761 @@ func TestControllerBackendsOf__keeps_an_unmapped_core_class_out(t *testing.T) {
 		Contribution: "delivery",
 		ReadScope:    ReadScope{Kinds: []GroupKind{{Kind: "Ingress"}, {Kind: "Policy"}}},
 	}}
-	backends := controllerBackendsOf("kos-notification", declaration, "kos-system", "install-1")
+	backends := controllerBackendsOf("kos-notification", declaration, "", "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
 	if len(backends) != 1 {
 		t.Fatalf("backends = %v, want one", backends)
 	}
 	if len(backends[0].Reads) != 0 {
 		t.Fatalf("reads = %v, want no guessed resource", backends[0].Reads)
 	}
+}
+
+// controllerClassDeclaration is one extension with three namespaced classes:
+// Widget is declared with an explicitly empty user writer set, Gadget with an
+// Owner writer and Note with no writer set at all.
+func controllerClassDeclaration(identifier string) Declaration {
+	image := "registry.example.test/widgets@sha256:" + strings.Repeat("a", 64)
+	return Declaration{
+		Identifier: identifier,
+		Version:    "1.0.0",
+		APIGroup:   "widgets.example.test",
+		Contributions: Contributions{
+			ObjectClasses: []ObjectClass{
+				{Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Versions: []string{"v1"}, Namespaced: true},
+				{Group: "widgets.example.test", Kind: "Gadget", Resource: "gadgets", Versions: []string{"v1"}, Namespaced: true},
+				{Group: "widgets.example.test", Kind: "Note", Resource: "notes", Versions: []string{"v1"}, Namespaced: true},
+			},
+			Controllers: []Controller{{
+				ID: "widget",
+				Manages: []GroupKind{
+					{Group: "widgets.example.test", Kind: "Widget"},
+					{Group: "widgets.example.test", Kind: "Gadget"},
+					{Group: "widgets.example.test", Kind: "Note"},
+				},
+				Runtime: &ControllerRuntime{Image: image},
+			}},
+		},
+		Permissions: []Permission{
+			{Contribution: "Widget", ObjectWriters: RoleSet{}},
+			{Contribution: "Gadget", ObjectWriters: RoleSet{write.RoleOwner}},
+		},
+	}
+}
+
+// loadedDeclaration loads one test declaration and fails on a load error.
+func loadedDeclaration(t *testing.T, declaration Declaration) Loaded {
+	t.Helper()
+	loaded, err := declaration.Load()
+	if err != nil {
+		t.Fatalf("load declaration: %v", err)
+	}
+	return loaded
+}
+
+// TestControllerBackendsOf__classifies_exclusive_and_shared pins KOSD-C-107:
+// only a class written by one controller with an explicitly empty user writer
+// set is exclusive; a non-empty set and an omitted set are shared. Every
+// managed class carries the status subresource permission.
+func TestControllerBackendsOf__classifies_exclusive_and_shared(t *testing.T) {
+	backends := controllerBackendsOf("demo.classes", loadedDeclaration(t, controllerClassDeclaration("example.classes")),
+		"sha256:"+strings.Repeat("b", 64), "kos-system", "install-1", nil, []string{"kos-system", "team-a"})
+	if len(backends) != 1 {
+		t.Fatalf("backends = %v, want one", backends)
+	}
+	byKind := map[string]controllerbackend.Class{}
+	for _, class := range backends[0].Manages {
+		byKind[class.Kind] = class
+	}
+	if !byKind["Widget"].Exclusive || !byKind["Widget"].Status {
+		t.Fatalf("Widget = %+v, want an exclusive class with status", byKind["Widget"])
+	}
+	for _, kind := range []string{"Gadget", "Note"} {
+		if byKind[kind].Exclusive {
+			t.Fatalf("%s = %+v, want a shared class", kind, byKind[kind])
+		}
+		if !byKind[kind].Status {
+			t.Fatalf("%s = %+v, want the status permission", kind, byKind[kind])
+		}
+	}
+}
+
+// TestControllerBackendsOf__grants_shared_delete_only_from_a_matching_approval
+// pins ADR-059 and KOSD-C-107: the declared sharedClassDelete request grants a
+// delete namespace only when the approved package digest, controller, class and
+// namespace all match; the rendered Role carries the delete verb only in that
+// namespace, while the status grant stays separate.
+func TestControllerBackendsOf__grants_shared_delete_only_from_a_matching_approval(t *testing.T) {
+	declaration := controllerClassDeclaration("example.classes")
+	declaration.Contributions.Controllers[0].Runtime.SharedClassDelete = []SharedClassDelete{
+		{Group: "widgets.example.test", Resource: "gadgets"},
+	}
+	digest := "sha256:" + strings.Repeat("b", 64)
+	approval := ControllerApproval{
+		Digest:     digest,
+		Controller: "widget",
+		SharedClassDelete: []SharedClassDeleteApproval{{
+			Group: "widgets.example.test", Resource: "gadgets",
+			Namespaces: []string{"team-a", "team-b"},
+		}},
+	}
+	backends := controllerBackendsOf("demo.classes", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
+		[]ControllerApproval{approval}, []string{"kos-system", "team-a"})
+	if len(backends) != 1 {
+		t.Fatalf("backends = %v, want one", backends)
+	}
+	var gadget controllerbackend.Class
+	for _, class := range backends[0].Manages {
+		if class.Kind == "Gadget" {
+			gadget = class
+		}
+	}
+	if strings.Join(gadget.DeleteNamespaces, ",") != "team-a" {
+		t.Fatalf("delete namespaces = %v, want only the installation-approved team-a", gadget.DeleteNamespaces)
+	}
+	if backends[0].PermissionsProblem != "" {
+		t.Fatalf("permission problem = %q, want a fully approved backend", backends[0].PermissionsProblem)
+	}
+
+	documents, err := controllerbackend.Documents(controllerbackend.Spec{
+		Namespace: "kos-system", Install: "install-1", Applications: []string{"team-a"},
+		Backends: backends,
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	for _, namespace := range []string{"kos-system", "team-a"} {
+		role := documentForTest(t, documents, "Role", namespace)
+		verbs := resourceVerbs(role, "gadgets")
+		if namespace == "team-a" && !contains(verbs, "delete") {
+			t.Fatalf("team-a role verbs = %v, want the approved delete", verbs)
+		}
+		if namespace == "kos-system" && contains(verbs, "delete") {
+			t.Fatalf("kos-system role verbs = %v, want no unapproved delete", verbs)
+		}
+	}
+	// A missing or mismatched approval grants no delete and keeps the backend
+	// unready (KOSD-C-108).
+	unapproved := controllerBackendsOf("demo.classes", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
+		nil, []string{"kos-system", "team-a"})
+	if len(unapproved) != 1 || unapproved[0].PermissionsProblem == "" {
+		t.Fatalf("unapproved backend = %+v, want a permission problem", unapproved)
+	}
+	for _, class := range unapproved[0].Manages {
+		if class.Kind == "Gadget" && len(class.DeleteNamespaces) != 0 {
+			t.Fatalf("unapproved delete namespaces = %v, want none", class.DeleteNamespaces)
+		}
+	}
+}
+
+// TestControllerBackendsOf__revokes_the_grant_for_a_duplicate_delete_request
+// pins ADR-059 and KOSD-C-107: a repeated sharedClassDelete entry is invalid,
+// so the first entry's grant is withdrawn too; no Role grants the shared class
+// delete and the backend stays unready with a diagnostic.
+func TestControllerBackendsOf__revokes_the_grant_for_a_duplicate_delete_request(t *testing.T) {
+	declaration := controllerClassDeclaration("example.classes")
+	declaration.Contributions.Controllers[0].Runtime.SharedClassDelete = []SharedClassDelete{
+		{Group: "widgets.example.test", Resource: "gadgets"},
+		{Group: "widgets.example.test", Resource: "gadgets"},
+	}
+	digest := "sha256:" + strings.Repeat("b", 64)
+	approval := ControllerApproval{
+		Digest:     digest,
+		Controller: "widget",
+		SharedClassDelete: []SharedClassDeleteApproval{{
+			Group: "widgets.example.test", Resource: "gadgets",
+			Namespaces: []string{"team-a"},
+		}},
+	}
+	backends := controllerBackendsOf("demo.classes", loadedDeclaration(t, declaration), digest, "kos-system", "install-1",
+		[]ControllerApproval{approval}, []string{"kos-system", "team-a"})
+	if len(backends) != 1 {
+		t.Fatalf("backends = %v, want one", backends)
+	}
+	if !strings.Contains(backends[0].PermissionsProblem, "重复") {
+		t.Fatalf("permission problem = %q, want the duplicate diagnostic", backends[0].PermissionsProblem)
+	}
+	for _, class := range backends[0].Manages {
+		if class.Kind == "Gadget" && len(class.DeleteNamespaces) != 0 {
+			t.Fatalf("duplicate request kept delete namespaces = %v, want none", class.DeleteNamespaces)
+		}
+	}
+	documents, err := controllerbackend.Documents(controllerbackend.Spec{
+		Namespace: "kos-system", Install: "install-1", Applications: []string{"team-a"},
+		Backends: backends,
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	role := documentForTest(t, documents, "Role", "team-a")
+	if verbs := resourceVerbs(role, "gadgets"); contains(verbs, "delete") {
+		t.Fatalf("team-a role verbs = %v, want no shared delete after a duplicate request", verbs)
+	}
+	if ok, _, problem := controllerPermissionsVerified(context.Background(), controllerBackendClient(), backends[0],
+		[]string{"kos-system", "team-a"}); ok || problem == "" {
+		t.Fatalf("duplicate request verification = %v/%q, want unready with the duplicate diagnostic", ok, problem)
+	}
+}
+
+// TestControllerBackendsOf__keeps_declared_read_namespaces_in_role_and_check
+// pins KOSD-C-118 through the producer, renderer, registration and permission
+// check: two read scopes for the same class merge their declared namespaces,
+// the intersection with the approved installation namespaces bounds both the
+// Role and the SubjectAccessReview, and a pre-1.3 declaration without a
+// namespace list keeps every approved namespace.
+func TestControllerBackendsOf__keeps_declared_read_namespaces_in_role_and_check(t *testing.T) {
+	approved := []string{"kos-system", "team-a", "team-b"}
+	withReadScopes := func(scopes ...ReadScope) Loaded {
+		declaration := controllerClassDeclaration("example.classes")
+		declaration.Permissions = make([]Permission, 0, len(scopes))
+		for index, scope := range scopes {
+			declaration.Permissions = append(declaration.Permissions, Permission{
+				Contribution: fmt.Sprintf("reader-%d", index),
+				ReadScope:    scope,
+			})
+		}
+		return loadedDeclaration(t, declaration)
+	}
+
+	for _, test := range []struct {
+		name  string
+		reads Loaded
+		want  []string
+	}{
+		{
+			name: "single declared namespace",
+			reads: withReadScopes(ReadScope{
+				Kinds:      []GroupKind{{Group: "widgets.example.test", Kind: "Gadget"}},
+				Namespaces: []string{"team-a"},
+			}),
+			want: []string{"team-a"},
+		},
+		{
+			name: "two scopes for the same class merge",
+			reads: withReadScopes(
+				ReadScope{Kinds: []GroupKind{{Group: "widgets.example.test", Kind: "Gadget"}}, Namespaces: []string{"team-a"}},
+				ReadScope{Kinds: []GroupKind{{Group: "widgets.example.test", Kind: "Gadget"}}, Namespaces: []string{"team-b"}},
+			),
+			want: []string{"team-a", "team-b"},
+		},
+		{
+			name: "legacy declaration without namespaces",
+			reads: withReadScopes(ReadScope{
+				Kinds: []GroupKind{{Group: "widgets.example.test", Kind: "Gadget"}},
+			}),
+			want: []string{"kos-system", "team-a", "team-b"},
+		},
+		{
+			name: "declared namespace outside the installation is dropped",
+			reads: withReadScopes(ReadScope{
+				Kinds:      []GroupKind{{Group: "widgets.example.test", Kind: "Gadget"}},
+				Namespaces: []string{"team-a", "team-c"},
+			}),
+			want: []string{"team-a"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			backends := controllerBackendsOf("demo.classes", test.reads, "", "kos-system", "install-1", nil, approved)
+			if len(backends) != 1 {
+				t.Fatalf("backends = %v, want one", backends)
+			}
+			var gadget controllerbackend.Class
+			for _, class := range backends[0].Reads {
+				if class.Kind == "Gadget" {
+					gadget = class
+				}
+			}
+			if strings.Join(gadget.ReadNamespaces, ",") != strings.Join(test.want, ",") {
+				t.Fatalf("read namespaces = %v, want %v", gadget.ReadNamespaces, test.want)
+			}
+			if len(backends[0].Reads) != 1 {
+				t.Fatalf("reads = %v, want exactly the declared class", backends[0].Reads)
+			}
+
+			documents, err := controllerbackend.Documents(controllerbackend.Spec{
+				Namespace: "kos-system", Install: "install-1", Applications: []string{"team-a", "team-b"},
+				Backends: backends,
+			})
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			for _, namespace := range approved {
+				role := documentForTest(t, documents, "Role", namespace)
+				verbs := resourceVerbs(role, "gadgets")
+				grantsRead := contains(verbs, "get") || contains(verbs, "list") || contains(verbs, "watch")
+				if contains(test.want, namespace) != grantsRead {
+					t.Fatalf("Role %s gadgets verbs = %v, want read granted=%v", namespace, verbs, contains(test.want, namespace))
+				}
+			}
+			registration := registrationReadNamespaces(t, documents, "gadgets")
+			if strings.Join(registration, ",") != strings.Join(test.want, ",") {
+				t.Fatalf("registered read namespaces = %v, want %v", registration, test.want)
+			}
+
+			var asked []map[string]any
+			client := controllerBackendClient()
+			client.PrependReactor("create", "subjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				review := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+				attributes, _, _ := unstructured.NestedMap(review.Object, "spec", "resourceAttributes")
+				if attributes != nil {
+					asked = append(asked, attributes)
+				}
+				answer := review.DeepCopy()
+				answer.Object["status"] = map[string]any{"allowed": true}
+				return true, answer, nil
+			})
+			if ok, unverifiable, problem := controllerPermissionsVerified(context.Background(), client, backends[0], approved); !ok || unverifiable || problem != "" {
+				t.Fatalf("permissions = %v/%v/%q, want verified", ok, unverifiable, problem)
+			}
+			for _, namespace := range approved {
+				wantAsked := contains(test.want, namespace)
+				for _, verb := range []string{"get", "list", "watch"} {
+					if got := hasQuestion(asked, "gadgets", "", verb, namespace); got != wantAsked {
+						t.Fatalf("SAR %s in %s = %v, want %v (asked: %v)", verb, namespace, got, wantAsked, asked)
+					}
+				}
+			}
+		})
+	}
+}
+
+// registrationReadNamespaces reads the namespaces one resource's registration
+// read grant carries.
+func registrationReadNamespaces(t *testing.T, documents []controllerbackend.Document, resource string) []string {
+	t.Helper()
+	var registration controllerbackend.Document
+	found := false
+	for _, document := range documents {
+		if document.Object.GetKind() == "ConfigMap" && document.Object.GetName() == controllerbackend.ControllerRuntimeConfigMap {
+			registration = document
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("rendered documents carry no %s", controllerbackend.ControllerRuntimeConfigMap)
+	}
+	encoded, _, _ := unstructured.NestedString(registration.Object.Object, "data", controllerbackend.ControllerRuntimeConfigKey)
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(encoded), &entries); err != nil {
+		t.Fatalf("decode the registrations: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("registrations = %v, want one", entries)
+	}
+	raw, _ := entries[0]["reads"].([]any)
+	for _, item := range raw {
+		grant, _ := item.(map[string]any)
+		if grant["resource"] != resource {
+			continue
+		}
+		values, _ := grant["namespaces"].([]any)
+		namespaces := make([]string, 0, len(values))
+		for _, value := range values {
+			if text, ok := value.(string); ok {
+				namespaces = append(namespaces, text)
+			}
+		}
+		return namespaces
+	}
+	t.Fatalf("registration carries no read grant for %s: %s", resource, encoded)
+	return nil
+}
+
+// controllerBackendComponentFor packs one custom declaration and returns the
+// component naming it plus its verified digest.
+func controllerBackendComponentFor(t *testing.T, name string, declaration Declaration, artifacts MemoryArtifacts) (*unstructured.Unstructured, string) {
+	t.Helper()
+	reference := "test://" + name
+	content, digest, err := Pack(declaration, nil)
+	if err != nil {
+		t.Fatalf("pack %s: %v", name, err)
+	}
+	artifacts[reference] = content
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": api.Group + "/" + v1beta1.GroupVersion.Version,
+		"kind":       "SystemComponent",
+		"metadata": map[string]any{
+			"name":   name,
+			"uid":    "uid-" + name,
+			"labels": map[string]any{markers.ManagedBy: write.ManagedByValue},
+		},
+		"spec":   map[string]any{"package": map[string]any{"reference": reference, "digest": digest}},
+		"status": map[string]any{"phase": PhaseReady},
+	}}, digest
+}
+
+// TestReconcileControllerBackends__distinguishesDeniedDeleteFromUnansweredSAR
+// pins KOSD-C-107/108/110/116 through the complete verification path: the round
+// writes the approved Role, asks SubjectAccessReview for every grant, and
+// records False with the delete diagnostic when only delete is denied, or
+// Unknown when the API server cannot answer, without attempting a business
+// write.
+func TestReconcileControllerBackends__distinguishesDeniedDeleteFromUnansweredSAR(t *testing.T) {
+	declaration := controllerClassDeclaration("example.classes")
+	declaration.Contributions.Controllers[0].Runtime.SharedClassDelete = []SharedClassDelete{
+		{Group: "widgets.example.test", Resource: "gadgets"},
+	}
+	artifacts := MemoryArtifacts{}
+	component, digest := controllerBackendComponentFor(t, "demo-classes", declaration, artifacts)
+	options := controllerBackendOptions(artifacts)
+	options.Approvals = []ControllerApproval{{
+		Digest:     digest,
+		Controller: "widget",
+		SharedClassDelete: []SharedClassDeleteApproval{{
+			Group: "widgets.example.test", Resource: "gadgets",
+			Namespaces: []string{"team-a"},
+		}},
+	}}
+
+	t.Run("delete alone denied", func(t *testing.T) {
+		client := controllerBackendClient(component)
+		client.PrependReactor("create", "subjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			review := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+			attributes, _, _ := unstructured.NestedMap(review.Object, "spec", "resourceAttributes")
+			denied := text(attributes["resource"]) == "gadgets" && text(attributes["verb"]) == "delete" &&
+				text(attributes["namespace"]) == "team-a"
+			answer := review.DeepCopy()
+			answer.Object["status"] = map[string]any{"allowed": !denied, "denied": denied}
+			return true, answer, nil
+		})
+		if err := ReconcileControllerBackends(context.Background(), client, options); err != nil {
+			t.Fatalf("round: %v", err)
+		}
+		role := storedObject(t, client, schema.GroupVersionResource{
+			Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles",
+		}, "team-a", "demo-classes-controller")
+		if verbs := resourceVerbs(controllerbackend.Document{Object: role}, "gadgets"); !contains(verbs, "delete") {
+			t.Fatalf("team-a role verbs = %v, want the approved delete grant written before the check", verbs)
+		}
+		entries := registrations(t, client, "kos-system")
+		if len(entries) != 1 {
+			t.Fatalf("registrations = %v, want one", entries)
+		}
+		entry := entries[0]
+		if entry["permissionsVerified"] != false || entry["permissionsUnverifiable"] != false {
+			t.Fatalf("registration = %v, want confirmed denial (verified false, unverifiable false)", entry)
+		}
+		problem, _ := entry["permissionsProblem"].(string)
+		for _, want := range []string{"gadgets", "delete", "team-a"} {
+			if !strings.Contains(problem, want) {
+				t.Fatalf("permissionsProblem = %q, want it to name %q", problem, want)
+			}
+		}
+		for _, action := range client.Actions() {
+			if action.GetVerb() == "delete" {
+				t.Fatalf("the permission check attempted a business delete: %v", action)
+			}
+		}
+	})
+
+	t.Run("SAR cannot answer", func(t *testing.T) {
+		client := controllerBackendClient(component)
+		client.PrependReactor("create", "subjectaccessreviews", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(fmt.Errorf("subjectaccessreviews unavailable"))
+		})
+		if err := ReconcileControllerBackends(context.Background(), client, options); err != nil {
+			t.Fatalf("round: %v", err)
+		}
+		entries := registrations(t, client, "kos-system")
+		if len(entries) != 1 {
+			t.Fatalf("registrations = %v, want one", entries)
+		}
+		entry := entries[0]
+		if entry["permissionsVerified"] != false || entry["permissionsUnverifiable"] != true {
+			t.Fatalf("registration = %v, want unanswered evidence (verified false, unverifiable true)", entry)
+		}
+		if problem, _ := entry["permissionsProblem"].(string); problem != "" {
+			t.Fatalf("permissionsProblem = %q, want no confirmed denial for an unanswered review", problem)
+		}
+	})
+
+	t.Run("SAR evaluation error leaves the decision undecided", func(t *testing.T) {
+		client := controllerBackendClient(component)
+		client.PrependReactor("create", "subjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			review := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+			attributes, _, _ := unstructured.NestedMap(review.Object, "spec", "resourceAttributes")
+			answer := review.DeepCopy()
+			if text(attributes["resource"]) == "gadgets" && text(attributes["verb"]) == "delete" &&
+				text(attributes["namespace"]) == "team-a" {
+				answer.Object["status"] = map[string]any{
+					"allowed": false, "denied": false, "evaluationError": "authorization evaluation failed",
+				}
+			} else {
+				answer.Object["status"] = map[string]any{"allowed": true}
+			}
+			return true, answer, nil
+		})
+		if err := ReconcileControllerBackends(context.Background(), client, options); err != nil {
+			t.Fatalf("round: %v", err)
+		}
+		entries := registrations(t, client, "kos-system")
+		if len(entries) != 1 {
+			t.Fatalf("registrations = %v, want one", entries)
+		}
+		entry := entries[0]
+		if entry["permissionsVerified"] != false || entry["permissionsUnverifiable"] != true {
+			t.Fatalf("registration = %v, want undecided evidence (verified false, unverifiable true)", entry)
+		}
+		if problem, _ := entry["permissionsProblem"].(string); problem != "" {
+			t.Fatalf("permissionsProblem = %q, want no confirmed denial for an evaluation error with no decision", problem)
+		}
+	})
+
+	t.Run("clear decision with evaluation error stays confirmed", func(t *testing.T) {
+		client := controllerBackendClient(component)
+		client.PrependReactor("create", "subjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			review := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+			attributes, _, _ := unstructured.NestedMap(review.Object, "spec", "resourceAttributes")
+			denied := text(attributes["resource"]) == "gadgets" && text(attributes["verb"]) == "delete" &&
+				text(attributes["namespace"]) == "team-a"
+			answer := review.DeepCopy()
+			answer.Object["status"] = map[string]any{
+				"allowed": !denied, "denied": denied, "evaluationError": "partial evaluation failure",
+			}
+			return true, answer, nil
+		})
+		if err := ReconcileControllerBackends(context.Background(), client, options); err != nil {
+			t.Fatalf("round: %v", err)
+		}
+		entries := registrations(t, client, "kos-system")
+		if len(entries) != 1 {
+			t.Fatalf("registrations = %v, want one", entries)
+		}
+		entry := entries[0]
+		if entry["permissionsVerified"] != false || entry["permissionsUnverifiable"] != false {
+			t.Fatalf("registration = %v, want confirmed denial despite the evaluation error", entry)
+		}
+		problem, _ := entry["permissionsProblem"].(string)
+		for _, want := range []string{"gadgets", "delete", "team-a"} {
+			if !strings.Contains(problem, want) {
+				t.Fatalf("permissionsProblem = %q, want it to name %q", problem, want)
+			}
+		}
+	})
+}
+
+// TestReconcileControllerBackends__leaves_observed_classes_out_of_read_grants
+// pins KOSD-C-078, KOSD-C-107 and KOSD-C-118 through a complete round: an
+// observed class triggers rounds but grants no read permission, so an observed
+// class with no read declaration or a read scope wholly outside the
+// installation never enters a read Role, the registration or a
+// SubjectAccessReview, while the controller's legitimate writes still verify.
+func TestReconcileControllerBackends__leaves_observed_classes_out_of_read_grants(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		scopes []ReadScope
+	}{
+		{name: "observed class has no read declaration"},
+		{
+			name: "observed class read scope is outside the installation",
+			scopes: []ReadScope{{
+				Kinds:      []GroupKind{{Group: "widgets.example.test", Kind: "Gadget"}},
+				Namespaces: []string{"team-c"},
+			}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			declaration := controllerClassDeclaration("example.classes")
+			declaration.Contributions.Controllers[0].Manages = []GroupKind{
+				{Group: "widgets.example.test", Kind: "Widget"},
+			}
+			declaration.Contributions.Controllers[0].Observes = []GroupKind{
+				{Group: "widgets.example.test", Kind: "Gadget"},
+				{Group: "widgets.example.test", Kind: "Note"},
+			}
+			for index, scope := range test.scopes {
+				declaration.Permissions = append(declaration.Permissions, Permission{
+					Contribution: fmt.Sprintf("reader-%d", index),
+					ReadScope:    scope,
+				})
+			}
+			artifacts := MemoryArtifacts{}
+			component, _ := controllerBackendComponentFor(t, "demo-classes", declaration, artifacts)
+			client := controllerBackendClient(component)
+			var asked []map[string]any
+			client.PrependReactor("create", "subjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				review := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+				attributes, _, _ := unstructured.NestedMap(review.Object, "spec", "resourceAttributes")
+				asked = append(asked, attributes)
+				answer := review.DeepCopy()
+				allowed := text(attributes["resource"]) == "widgets"
+				answer.Object["status"] = map[string]any{"allowed": allowed, "denied": !allowed}
+				return true, answer, nil
+			})
+			if err := ReconcileControllerBackends(context.Background(), client, controllerBackendOptions(artifacts)); err != nil {
+				t.Fatalf("round: %v", err)
+			}
+			for _, namespace := range []string{"kos-system", "team-a"} {
+				role := storedObject(t, client, schema.GroupVersionResource{
+					Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles",
+				}, namespace, "demo-classes-controller")
+				verbs := resourceVerbs(controllerbackend.Document{Object: role}, "widgets")
+				for _, verb := range []string{"create", "update", "patch"} {
+					if !contains(verbs, verb) {
+						t.Fatalf("%s role widgets verbs = %v, want the legitimate write %s", namespace, verbs, verb)
+					}
+				}
+				for _, observed := range []string{"gadgets", "notes"} {
+					if got := resourceVerbs(controllerbackend.Document{Object: role}, observed); len(got) != 0 {
+						t.Fatalf("%s role %s verbs = %v, want no grant for an observed class", namespace, observed, got)
+					}
+				}
+			}
+			entries := registrations(t, client, "kos-system")
+			if len(entries) != 1 {
+				t.Fatalf("registrations = %v, want one", entries)
+			}
+			entry := entries[0]
+			if entry["permissionsVerified"] != true || entry["permissionsUnverifiable"] != false {
+				t.Fatalf("registration = %v, want verified writes", entry)
+			}
+			if problem, _ := entry["permissionsProblem"].(string); problem != "" {
+				t.Fatalf("permissionsProblem = %q, want verified writes", problem)
+			}
+			if reads, _ := entry["reads"].([]any); len(reads) != 0 {
+				t.Fatalf("registered reads = %v, want no read grant for the observed classes", reads)
+			}
+			for _, question := range asked {
+				if resource, _ := question["resource"].(string); resource != "widgets" {
+					t.Fatalf("SubjectAccessReview asked %v, want only the managed class write check", question)
+				}
+			}
+			for _, verb := range []string{"create", "update", "patch"} {
+				if !hasQuestion(asked, "widgets", "", verb, "team-a") {
+					t.Fatalf("SubjectAccessReviews = %v, want the %s write in team-a", asked, verb)
+				}
+			}
+		})
+	}
+}
+
+// TestControllerPermissionsVerified__asks_every_approved_verb_and_subresource
+// pins KOSD-C-107's SubjectAccessReview set: a shared class asks status
+// update/patch and its approved delete, never create/update/patch on the main
+// resource; an exclusive class asks the main-resource write verbs.
+func TestControllerPermissionsVerified__asks_every_approved_verb_and_subresource(t *testing.T) {
+	var asked []map[string]any
+	client := controllerBackendClient()
+	client.PrependReactor("create", "subjectaccessreviews", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		review := action.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured)
+		attributes, _, _ := unstructured.NestedMap(review.Object, "spec", "resourceAttributes")
+		if attributes != nil {
+			asked = append(asked, attributes)
+		}
+		answer := review.DeepCopy()
+		answer.Object["status"] = map[string]any{"allowed": true}
+		return true, answer, nil
+	})
+	shared := controllerbackend.Backend{
+		Namespace: "kos-system", ServiceAccount: "demo-controller",
+		Manages: []controllerbackend.Class{{
+			Group: "widgets.example.test", Kind: "Gadget", Resource: "gadgets", Namespaced: true,
+			Status: true, DeleteNamespaces: []string{"team-a"},
+		}},
+	}
+	if ok, unverifiable, problem := controllerPermissionsVerified(context.Background(), client, shared,
+		[]string{"kos-system", "team-a"}); !ok || unverifiable || problem != "" {
+		t.Fatalf("shared permissions = %v/%v/%q, want verified", ok, unverifiable, problem)
+	}
+	if !hasQuestion(asked, "gadgets", "status", "update", "kos-system") ||
+		!hasQuestion(asked, "gadgets", "status", "patch", "team-a") ||
+		!hasQuestion(asked, "gadgets", "", "delete", "team-a") {
+		t.Fatalf("shared permission questions = %v, want status in both namespaces and delete in team-a", asked)
+	}
+	if hasQuestion(asked, "gadgets", "", "delete", "kos-system") {
+		t.Fatalf("shared permission questions = %v, want no delete in the unapproved namespace", asked)
+	}
+	for _, verb := range []string{"create", "update", "patch"} {
+		if hasQuestion(asked, "gadgets", "", verb, "team-a") {
+			t.Fatalf("shared permission questions = %v, want no main-resource %s", asked, verb)
+		}
+	}
+
+	asked = nil
+	exclusive := controllerbackend.Backend{
+		Namespace: "kos-system", ServiceAccount: "demo-controller",
+		Manages: []controllerbackend.Class{{
+			Group: "widgets.example.test", Kind: "Widget", Resource: "widgets", Namespaced: true,
+			Exclusive: true,
+		}},
+	}
+	if ok, unverifiable, problem := controllerPermissionsVerified(context.Background(), client, exclusive,
+		[]string{"kos-system", "team-a"}); !ok || unverifiable || problem != "" {
+		t.Fatalf("exclusive permissions = %v/%v/%q, want verified", ok, unverifiable, problem)
+	}
+	for _, verb := range []string{"create", "update", "patch"} {
+		if !hasQuestion(asked, "widgets", "", verb, "team-a") {
+			t.Fatalf("exclusive permission questions = %v, want %s", asked, verb)
+		}
+	}
+}
+
+// documentForTest finds one rendered object by kind and namespace.
+func documentForTest(t *testing.T, documents []controllerbackend.Document, kind, namespace string) controllerbackend.Document {
+	t.Helper()
+	for _, document := range documents {
+		if document.Object.GetKind() == kind && document.Object.GetNamespace() == namespace {
+			return document
+		}
+	}
+	t.Fatalf("rendered documents carry no %s in %s", kind, namespace)
+	return controllerbackend.Document{}
+}
+
+// resourceVerbs reads the verbs of the rule that names one resource.
+func resourceVerbs(document controllerbackend.Document, resource string) []string {
+	rules, _, _ := unstructured.NestedSlice(document.Object.Object, "rules")
+	var verbs []string
+	for _, raw := range rules {
+		rule, _ := raw.(map[string]any)
+		for _, value := range stringValues(rule["resources"]) {
+			if value != resource {
+				continue
+			}
+			verbs = append(verbs, stringValues(rule["verbs"])...)
+		}
+	}
+	return verbs
+}
+
+// stringValues reads one string list from an unstructured rule.
+func stringValues(value any) []string {
+	raw, _ := value.([]any)
+	values := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if text, ok := item.(string); ok {
+			values = append(values, text)
+		}
+	}
+	return values
+}
+
+// contains reports whether values carries one string.
+func contains(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+// hasQuestion reports whether one SubjectAccessReview question matches.
+func hasQuestion(asked []map[string]any, resource, subresource, verb, namespace string) bool {
+	for _, attributes := range asked {
+		if text(attributes["resource"]) != resource || text(attributes["verb"]) != verb || text(attributes["namespace"]) != namespace {
+			continue
+		}
+		wantSubresource, _ := attributes["subresource"].(string)
+		if wantSubresource == subresource {
+			return true
+		}
+	}
+	return false
+}
+
+// text reads one unstructured string value.
+func text(value any) string {
+	text, _ := value.(string)
+	return text
 }

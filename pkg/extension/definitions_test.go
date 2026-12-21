@@ -311,6 +311,127 @@ func TestInstalledDefinitions__reads_classes_from_the_verified_package(t *testin
 	}
 }
 
+// TestInstalledDefinitions__withdraws_an_incompatible_components_definition
+// pins KOSD-C-28 and KOSD-TC-205: a framework-incompatible component declares
+// its classes in the package but does not serve them, so no definition is
+// created for it and an existing owned definition stops serving.
+func TestInstalledDefinitions__withdraws_an_incompatible_components_definition(t *testing.T) {
+	artifacts := MemoryArtifacts{}
+	content, digest, err := Pack(Declaration{
+		Identifier: "demo.widgets", Version: "1.0.0", APIGroup: "widgets.example.test",
+		Contributions: Contributions{ObjectClasses: []ObjectClass{widgetClass()}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("pack the declaration: %v", err)
+	}
+	artifacts["widgets"] = content
+	component := componentObject("widgets", "widgets", digest)
+	if err := unstructured.SetNestedField(component.Object, PhaseIncompatible, "status", "phase"); err != nil {
+		t.Fatalf("mark the component incompatible: %v", err)
+	}
+	resource := schema.GroupVersionResource{Group: "kos.tsic.top", Version: "v1beta1", Resource: "systemcomponents"}
+	installed := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{resource: "SystemComponentList"}, component)
+	components, err := InstalledDefinitions(context.Background(), installed, artifacts)
+	if err != nil {
+		t.Fatalf("read the installed definitions: %v", err)
+	}
+	if len(components) != 1 || !components[0].IsWithdrawn || len(components[0].Classes) != 1 {
+		t.Fatalf("components = %+v, want the verified classes marked withdrawn", components)
+	}
+
+	empty := definitionClient()
+	result, err := ApplyObjectDefinitions(context.Background(), empty, components)
+	if err != nil {
+		t.Fatalf("apply the definitions to an empty cluster: %v", err)
+	}
+	if len(result.ServedGroups) != 0 {
+		t.Fatalf("served groups = %v, want none for an incompatible component", result.ServedGroups)
+	}
+	listed, err := definitionsResourceClient(empty).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list definitions: %v", err)
+	}
+	if len(listed.Items) != 0 {
+		t.Fatalf("definitions = %v, want none for an incompatible component", listed.Items)
+	}
+
+	existing := definitionObject("widgets.widgets.example.test", "widgets.example.test",
+		"Widget", "widgets", "Namespaced", []string{"v1"}, true)
+	existing.SetLabels(map[string]string{DefinitionOwnerLabel: "widgets"})
+	retained := definitionClient(existing)
+	result, err = ApplyObjectDefinitions(context.Background(), retained, components)
+	if err != nil {
+		t.Fatalf("withdraw the existing definition: %v", err)
+	}
+	if len(result.ServedGroups) != 0 {
+		t.Fatalf("served groups = %v, want none after the component became incompatible", result.ServedGroups)
+	}
+	versions, _, _ := unstructured.NestedSlice(storedDefinition(t, retained, "widgets.widgets.example.test").Object, "spec", "versions")
+	for _, raw := range versions {
+		version := raw.(map[string]any)
+		if served, _ := version["served"].(bool); served {
+			t.Fatalf("version %v still serves for an incompatible component", version["name"])
+		}
+	}
+}
+
+// TestInstalledDefinitions__prefers_withdrawal_over_an_unreadable_package pins
+// KOSD-C-28, KOSD-C-102, KOSD-C-19 and KOSD-TC-205: an explicit
+// non-contributing phase withdraws an existing owned definition even when the
+// package is unreadable, while an active component's unreadable package keeps
+// its definition served.
+func TestInstalledDefinitions__prefers_withdrawal_over_an_unreadable_package(t *testing.T) {
+	resource := schema.GroupVersionResource{Group: "kos.tsic.top", Version: "v1beta1", Resource: "systemcomponents"}
+	for _, test := range []struct {
+		name   string
+		phase  string
+		served bool
+	}{
+		{name: "incompatible component", phase: PhaseIncompatible},
+		{name: "ready component", phase: PhaseReady, served: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			component := componentObject("widgets", "widgets", "sha256:"+strings.Repeat("0", 64))
+			if err := unstructured.SetNestedField(component.Object, test.phase, "status", "phase"); err != nil {
+				t.Fatalf("set the component phase: %v", err)
+			}
+			installed := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+				map[schema.GroupVersionResource]string{resource: "SystemComponentList"}, component)
+			components, err := InstalledDefinitions(context.Background(), installed, MemoryArtifacts{})
+			if err != nil {
+				t.Fatalf("read the installed definitions: %v", err)
+			}
+			if len(components) != 1 || !components[0].IsUnreadable || components[0].IsWithdrawn == test.served {
+				t.Fatalf("components = %+v, want an unreadable component with withdrawn=%v", components, !test.served)
+			}
+
+			existing := definitionObject("widgets.widgets.example.test", "widgets.example.test",
+				"Widget", "widgets", "Namespaced", []string{"v1"}, true)
+			existing.SetLabels(map[string]string{DefinitionOwnerLabel: "widgets"})
+			client := definitionClient(existing)
+			result, err := ApplyObjectDefinitions(context.Background(), client, components)
+			if err != nil {
+				t.Fatalf("apply the definitions: %v", err)
+			}
+			if test.served {
+				if len(result.ServedGroups) != 1 || result.ServedGroups[0] != "widgets.example.test" {
+					t.Fatalf("served groups = %v, want the active component's unreadable definition retained", result.ServedGroups)
+				}
+			} else if len(result.ServedGroups) != 0 {
+				t.Fatalf("served groups = %v, want none after explicit withdrawal", result.ServedGroups)
+			}
+			versions, _, _ := unstructured.NestedSlice(storedDefinition(t, client, "widgets.widgets.example.test").Object, "spec", "versions")
+			for _, raw := range versions {
+				version := raw.(map[string]any)
+				if served, _ := version["served"].(bool); served != test.served {
+					t.Fatalf("version %v served = %v, want %v", version["name"], served, test.served)
+				}
+			}
+		})
+	}
+}
+
 // componentObject renders one installed SystemComponent naming a package.
 func componentObject(name, reference, digest string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
@@ -323,6 +444,7 @@ func componentObject(name, reference, digest string) *unstructured.Unstructured 
 		"spec": map[string]any{
 			"package": map[string]any{"reference": reference, "digest": digest},
 		},
+		"status": map[string]any{"phase": PhaseReady},
 	}}
 }
 

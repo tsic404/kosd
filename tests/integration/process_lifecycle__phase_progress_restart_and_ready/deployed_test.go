@@ -438,6 +438,12 @@ func widgetDeclaration() extension.Declaration {
 				ID: "widget", Manages: []extension.GroupKind{{Group: widgetGroup, Kind: widgetKind}},
 			}},
 		},
+		Permissions: []extension.Permission{{
+			Contribution: widgetKind,
+			ReadScope: extension.ReadScope{
+				Kinds: []extension.GroupKind{{Group: widgetGroup, Kind: widgetKind}},
+			},
+		}},
 	}
 }
 

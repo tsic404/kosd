@@ -693,7 +693,13 @@ func (i *Installer) frameworks() []string {
 // ready, degraded, installed (an extension with no contribution to activate) or
 // terminating while a dependent holds the uninstall open.
 func isContributing(result ComponentResult) bool {
-	switch result.Phase {
+	return phaseContributing(result.Phase)
+}
+
+// phaseContributing reports whether a component phase keeps its declared
+// contributions active (KOSD-C-28).
+func phaseContributing(phase string) bool {
+	switch phase {
 	case PhaseReady, PhaseDegraded, PhaseInstalled, PhaseTerminating:
 		return true
 	default:

@@ -37,11 +37,37 @@ type ControllerBackendOptions struct {
 	// Applications are the application namespaces the installation approved;
 	// namespaced grants are written in them too (KOSD-C-107).
 	Applications []string
+	// Approvals are the installation's independent controller approvals. They
+	// are the only source of the shared class delete exception; a declaration
+	// request without a matching approval grants nothing (ADR-059).
+	Approvals []ControllerApproval
 	// Artifacts resolves a component's package reference to its bytes.
 	Artifacts ArtifactSource
 	// Now overrides the clock that stamps each reconciled registration entry;
 	// nil uses time.Now.
 	Now func() time.Time
+}
+
+// ControllerApproval is one installation approval of a controller backend. It
+// binds the verified package digest and controller identity the installation
+// approved, plus the namespaced shared classes and namespaces where the
+// ADR-059 single-object delete exception applies. A changed package digest
+// therefore revokes the old approval (KOSD-C-107, KOSD-C-108).
+type ControllerApproval struct {
+	// Digest is the verified package digest in its sha256:<hex> wire form.
+	Digest string
+	// Controller is the declared controller ID.
+	Controller string
+	// SharedClassDelete lists the approved class grants.
+	SharedClassDelete []SharedClassDeleteApproval
+}
+
+// SharedClassDeleteApproval is one approved namespaced shared class and the
+// namespaces its single-object delete applies to.
+type SharedClassDeleteApproval struct {
+	Group      string
+	Resource   string
+	Namespaces []string
 }
 
 // controllerBackendStep is one round's backend work: the documents it writes,
@@ -110,7 +136,12 @@ func ReconcileControllerBackends(ctx context.Context, client dynamic.Interface, 
 		// records the backend unverified instead of aborting the round.
 		granted := append([]string{options.Namespace}, options.Applications...)
 		for index := range step.spec.Backends {
-			step.spec.Backends[index].PermissionsVerified = controllerPermissionsVerified(ctx, client, step.spec.Backends[index], granted)
+			verified, unverifiable, problem := controllerPermissionsVerified(ctx, client, step.spec.Backends[index], granted)
+			step.spec.Backends[index].PermissionsVerified = verified
+			step.spec.Backends[index].PermissionsUnverifiable = unverifiable
+			if problem != "" {
+				step.spec.Backends[index].PermissionsProblem = problem
+			}
 		}
 		rendered, err := controllerbackend.Documents(step.spec)
 		if err != nil {
@@ -129,12 +160,9 @@ func ReconcileControllerBackends(ctx context.Context, client dynamic.Interface, 
 	return revokeControllerBackendObjects(ctx, client, options, install, step)
 }
 
-// controllerWriteVerbs and controllerReadVerbs are the verbs the rendered
-// grants carry; the permission check asks for exactly those.
-var (
-	controllerWriteVerbs = []string{"get", "list", "watch", "create", "update", "patch"}
-	controllerReadVerbs  = []string{"get", "list", "watch"}
-)
+// controllerReadVerbs are the verbs the read grants carry; the permission check
+// asks for exactly those.
+var controllerReadVerbs = []string{"get", "list", "watch"}
 
 // registrationDocument reports whether one rendered document is a registration
 // document, which a round writes only after the permission check.
@@ -147,53 +175,134 @@ func registrationDocument(document controllerbackend.Document) bool {
 }
 
 // controllerPermissionsVerified asks the API server whether the backend
-// account's effective permissions cover the declaration in every approved
-// namespace (KOSD-C-107, KOSD-C-108). A backend that declares no class is not
-// verified: there is nothing the installation could have confirmed.
-func controllerPermissionsVerified(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, namespaces []string) bool {
-	if len(backend.Manages) == 0 && len(backend.Observes) == 0 {
-		return false
+// account's effective permissions cover the declared writes and effective read
+// grants in every approved namespace (KOSD-C-107, KOSD-C-108). Observed
+// classes trigger rounds but grant no permissions, so they are not asked
+// (KOSD-C-078, KOSD-C-118). It reports a confirmation, an unverifiable answer,
+// and the declaration or approval problem that keeps the backend unready. A
+// backend that declares no class is not verified: there is nothing the
+// installation could have confirmed.
+func controllerPermissionsVerified(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, namespaces []string) (bool, bool, string) {
+	if len(backend.Manages) == 0 && len(backend.Observes) == 0 && len(backend.Reads) == 0 {
+		return false, false, ""
+	}
+	if backend.PermissionsProblem != "" {
+		return false, false, backend.PermissionsProblem
 	}
 	for _, class := range backend.Manages {
-		for _, verb := range controllerWriteVerbs {
-			if !controllerPermission(ctx, client, backend, class, verb, namespaces) {
-				return false
+		if class.Exclusive {
+			for _, verb := range []string{"create", "update", "patch"} {
+				if ok, unverifiable, problem := verifyPermission(ctx, client, backend, class, "", verb, classNamespaces(class, namespaces)); !ok {
+					return false, unverifiable, problem
+				}
+			}
+		}
+		if class.Status {
+			for _, verb := range []string{"update", "patch"} {
+				if ok, unverifiable, problem := verifyPermission(ctx, client, backend, class, "status", verb, classNamespaces(class, namespaces)); !ok {
+					return false, unverifiable, problem
+				}
+			}
+		}
+		if class.Namespaced && len(class.DeleteNamespaces) > 0 {
+			for _, namespace := range class.DeleteNamespaces {
+				if ok, unverifiable, problem := verifyPermission(ctx, client, backend, class, "", "delete", []string{namespace}); !ok {
+					return false, unverifiable, problem
+				}
 			}
 		}
 	}
-	for _, class := range backend.Observes {
+	type readCheck struct {
+		class      controllerbackend.Class
+		namespaces []string
+	}
+	checks := make([]readCheck, 0, len(backend.Reads))
+	seenReads := map[string]bool{}
+	for _, class := range backend.Reads {
+		key := class.Group + "/" + class.Resource + "/" + fmt.Sprint(class.Namespaced)
+		if seenReads[key] {
+			continue
+		}
+		seenReads[key] = true
+		checks = append(checks, readCheck{class: class, namespaces: readClassNamespaces(class, namespaces)})
+	}
+	for _, check := range checks {
 		for _, verb := range controllerReadVerbs {
-			if !controllerPermission(ctx, client, backend, class, verb, namespaces) {
-				return false
+			if ok, unverifiable, problem := verifyPermission(ctx, client, backend, check.class, "", verb, check.namespaces); !ok {
+				return false, unverifiable, problem
 			}
 		}
 	}
-	return true
+	return true, false, ""
 }
 
-// controllerPermission asks for one class and verb. A namespaced class is asked
-// in every approved namespace; a cluster-scoped class is asked with an empty
-// namespace, where its grant lives.
-func controllerPermission(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, class controllerbackend.Class, verb string, namespaces []string) bool {
+// readClassNamespaces lists the namespaces a read grant covers: a class the
+// declaration narrowed keeps only its effective approved namespaces, while the
+// pre-1.3 unrestricted form covers every approved namespace (KOSD-C-118).
+func readClassNamespaces(class controllerbackend.Class, namespaces []string) []string {
 	if !class.Namespaced {
-		return permissionIn(ctx, client, backend, class, verb, "")
+		return []string{""}
 	}
+	if len(class.ReadNamespaces) > 0 {
+		return class.ReadNamespaces
+	}
+	return namespaces
+}
+
+// classNamespaces lists the namespaces a class's grant covers: every approved
+// namespace for a namespaced class, and the empty namespace the ClusterRole
+// grant lives in for a cluster-scoped one.
+func classNamespaces(class controllerbackend.Class, namespaces []string) []string {
+	if !class.Namespaced {
+		return []string{""}
+	}
+	return namespaces
+}
+
+// verifyPermission asks one resource, subresource, verb and namespace question
+// for every namespace the class grant covers. A missing grant is a confirmed
+// denial; an API server that cannot answer keeps the evidence missing rather
+// than reporting a denial (KOSD-C-110, KOSD-C-116).
+func verifyPermission(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, class controllerbackend.Class, subresource, verb string, namespaces []string) (bool, bool, string) {
 	if len(namespaces) == 0 {
-		return false
+		return false, false, fmt.Sprintf("缺少 %s/%s 的授权：没有获准的命名空间", class.Group, class.Resource)
 	}
 	for _, namespace := range namespaces {
-		if !permissionIn(ctx, client, backend, class, verb, namespace) {
-			return false
+		allowed, answered := permissionIn(ctx, client, backend, class, subresource, verb, namespace)
+		if !answered {
+			return false, true, ""
+		}
+		if !allowed {
+			scope := "集群作用域"
+			if namespace != "" {
+				scope = "命名空间 " + namespace
+			}
+			return false, false, fmt.Sprintf("缺少 %s/%s%s 的 %s 授权（%s）", class.Group, class.Resource,
+				subresourceSuffix(subresource), verb, scope)
 		}
 	}
-	return true
+	return true, false, ""
 }
 
-// permissionIn asks one SubjectAccessReview question. A review the API server
-// cannot answer is not an allowance, so the backend registers unverified.
-func permissionIn(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, class controllerbackend.Class, verb, namespace string) bool {
+// subresourceSuffix renders a subresource for a diagnostic.
+func subresourceSuffix(subresource string) string {
+	if subresource == "" {
+		return ""
+	}
+	return "/" + subresource
+}
+
+// permissionIn asks one SubjectAccessReview question. answered is false when
+// the API server could not return a decision; such a question is not an
+// allowance (KOSD-C-107). An evaluation error without an allow or deny
+// decision leaves the answer missing, while a decision stands even when the
+// evaluation reported an error (KOSD-C-110, KOSD-C-116).
+func permissionIn(ctx context.Context, client dynamic.Interface, backend controllerbackend.Backend, class controllerbackend.Class, subresource, verb, namespace string) (bool, bool) {
 	attributes := map[string]any{
 		"group": class.Group, "resource": class.Resource, "verb": verb,
+	}
+	if subresource != "" {
+		attributes["subresource"] = subresource
 	}
 	if namespace != "" {
 		attributes["namespace"] = namespace
@@ -210,10 +319,26 @@ func permissionIn(ctx context.Context, client dynamic.Interface, backend control
 		Group: "authorization.k8s.io", Version: "v1", Resource: "subjectaccessreviews",
 	}).Create(ctx, review, metav1.CreateOptions{FieldManager: InstallerServiceAccount})
 	if err != nil {
-		return false
+		return false, false
 	}
-	allowed, found, err := unstructured.NestedBool(created.Object, "status", "allowed")
-	return err == nil && found && allowed
+	status, found, err := unstructured.NestedMap(created.Object, "status")
+	if err != nil || !found {
+		return false, false
+	}
+	allowed, hasAllowed := status["allowed"].(bool)
+	if !hasAllowed {
+		return false, false
+	}
+	if allowed {
+		return true, true
+	}
+	if denied, _ := status["denied"].(bool); denied {
+		return false, true
+	}
+	if evaluationError, _ := status["evaluationError"].(string); evaluationError != "" {
+		return false, false
+	}
+	return false, true
 }
 
 // controllerBackendStepFor reads the installed declarations and turns them into
@@ -223,7 +348,7 @@ func permissionIn(ctx context.Context, client dynamic.Interface, backend control
 // (KOSD-C-102, KOSD-C-106).
 func controllerBackendStepFor(ctx context.Context, client dynamic.Interface, options ControllerBackendOptions, install string) (controllerBackendStep, error) {
 	step := controllerBackendStep{desired: map[objectKey]bool{}, accounts: map[string]bool{}, known: map[string]bool{}, held: map[string]bool{}}
-	backends, err := declaredControllerBackends(ctx, client, options.Artifacts, options.Namespace, install, step.held)
+	backends, err := declaredControllerBackends(ctx, client, options.Artifacts, options.Namespace, install, step.held, options.Approvals, options.Applications)
 	if err != nil {
 		return step, err
 	}
@@ -477,7 +602,7 @@ func storedBindings(ctx context.Context, configMaps dynamic.ResourceInterface) (
 // does not serve is refused rather than guessed. The accounts of components
 // whose package cannot be verified are reported as held, so the revocation
 // step leaves them alone (KOSD-C-102).
-func declaredControllerBackends(ctx context.Context, client dynamic.Interface, artifacts ArtifactSource, namespace, install string, held map[string]bool) ([]controllerbackend.Backend, error) {
+func declaredControllerBackends(ctx context.Context, client dynamic.Interface, artifacts ArtifactSource, namespace, install string, held map[string]bool, approvals []ControllerApproval, applications []string) ([]controllerbackend.Backend, error) {
 	plural, known := api.ResourceName("SystemComponent")
 	if !known {
 		return nil, fmt.Errorf("no resource name for SystemComponent")
@@ -488,6 +613,7 @@ func declaredControllerBackends(ctx context.Context, client dynamic.Interface, a
 	if err != nil {
 		return nil, fmt.Errorf("list system components: %w", err)
 	}
+	installationNamespaces := append([]string{namespace}, applications...)
 	var backends []controllerbackend.Backend
 	for index := range list.Items {
 		object := &list.Items[index]
@@ -498,10 +624,10 @@ func declaredControllerBackends(ctx context.Context, client dynamic.Interface, a
 		// A component whose contributions are withdrawn runs no backend; the
 		// revocation step removes what it had (KOSD-C-111).
 		phase, _, err := unstructured.NestedString(object.Object, "status", "phase")
-		if err != nil || phase == PhaseDisabled || object.GetDeletionTimestamp() != nil {
+		if err != nil || !phaseContributing(phase) || object.GetDeletionTimestamp() != nil {
 			continue
 		}
-		declaration, _, readable := verifiedDeclaration(ctx, object, artifacts)
+		declaration, digest, readable := verifiedDeclaration(ctx, object, artifacts)
 		if !readable {
 			// An unreadable declaration is not a withdrawal: its backends stay
 			// exactly as they are until the package verifies again
@@ -509,7 +635,7 @@ func declaredControllerBackends(ctx context.Context, client dynamic.Interface, a
 			held[object.GetName()+"-controller"] = true
 			continue
 		}
-		backends = append(backends, controllerBackendsOf(object.GetName(), declaration, namespace, install)...)
+		backends = append(backends, controllerBackendsOf(object.GetName(), declaration, digest, namespace, install, approvals, installationNamespaces)...)
 	}
 	sort.Slice(backends, func(left, right int) bool {
 		if backends[left].ServiceAccount != backends[right].ServiceAccount {
@@ -524,14 +650,18 @@ func declaredControllerBackends(ctx context.Context, client dynamic.Interface, a
 // controller without a digest-pinned runtime image, or one naming a class the
 // declaration does not serve, is skipped: reporting a backend ready that
 // nothing stands behind would be a claim, not an observation (KOSD-C-106,
-// KOSD-C-110).
-func controllerBackendsOf(component string, declaration Loaded, namespace, install string) []controllerbackend.Backend {
+// KOSD-C-110). Each managed class is classified as exclusive or shared, and
+// the ADR-059 delete exception is granted only where the declaration requests
+// it and the independent installation approval matches (KOSD-C-107).
+func controllerBackendsOf(component string, declaration Loaded, digest, namespace, install string, approvals []ControllerApproval, installationNamespaces []string) []controllerbackend.Backend {
 	serviceAccount := component + "-controller"
 	served := make(map[schema.GroupKind]controllerbackend.Class, len(declaration.Contributions.ObjectClasses))
+	classes := make(map[schema.GroupKind]ObjectClass, len(declaration.Contributions.ObjectClasses))
 	for _, class := range declaration.Contributions.ObjectClasses {
 		served[class.GroupKind().Schema()] = controllerbackend.Class{
 			Group: class.Group, Kind: class.Kind, Resource: class.Resource, Namespaced: class.Namespaced,
 		}
+		classes[class.GroupKind().Schema()] = class
 	}
 	var backends []controllerbackend.Backend
 	for _, controller := range declaration.Contributions.Controllers {
@@ -543,21 +673,169 @@ func controllerBackendsOf(component string, declaration Loaded, namespace, insta
 		if !managed || !observed {
 			continue
 		}
+		deleteGrants, problems := sharedClassDeleteGrants(controller, declaration, digest, approvals, installationNamespaces)
+		for index := range manages {
+			resolved := manages[index]
+			class, ok := classes[schema.GroupKind{Group: resolved.Group, Kind: resolved.Kind}]
+			if !ok {
+				continue
+			}
+			resolved.Status = true
+			resolved.Exclusive = classIsExclusive(declaration, class)
+			resolved.DeleteNamespaces = deleteGrants[resolved.Group+"/"+resolved.Resource]
+			manages[index] = resolved
+		}
 		backends = append(backends, controllerbackend.Backend{
-			Component:      component,
-			Identifier:     declaration.Identifier,
-			Controller:     controller.ID,
-			Group:          declaration.APIGroup,
-			Manages:        manages,
-			Observes:       observes,
-			Reads:          readClasses(declaration, served),
-			Image:          controller.Runtime.Image,
-			Endpoint:       "https://" + serviceAccount + "." + namespace + ".svc:8443",
-			ServiceAccount: serviceAccount,
-			Namespace:      namespace,
+			Component:          component,
+			Identifier:         declaration.Identifier,
+			Controller:         controller.ID,
+			Group:              declaration.APIGroup,
+			Manages:            manages,
+			Observes:           observes,
+			Reads:              readClasses(declaration, served, installationNamespaces),
+			Image:              controller.Runtime.Image,
+			Endpoint:           "https://" + serviceAccount + "." + namespace + ".svc:8443",
+			ServiceAccount:     serviceAccount,
+			Namespace:          namespace,
+			PermissionsProblem: strings.Join(problems, "; "),
 		})
 	}
 	return backends
+}
+
+// classIsExclusive reports whether a class's main resource is written only by
+// one controller and its user writer set is explicitly empty (KOSD-C-107). A
+// non-empty role set, an omitted set, null and an invalid value are all shared.
+func classIsExclusive(declaration Loaded, class ObjectClass) bool {
+	managers := 0
+	for _, controller := range declaration.Contributions.Controllers {
+		for _, managed := range controller.Manages {
+			if managed.Schema() == class.GroupKind().Schema() {
+				managers++
+			}
+		}
+	}
+	if managers != 1 {
+		return false
+	}
+	for _, permission := range declaration.Permissions {
+		if permission.ObjectWriters == nil {
+			continue
+		}
+		if permission.Contribution != class.Kind && permission.Contribution != class.Group+"/"+class.Kind {
+			continue
+		}
+		return len(permission.ObjectWriters) == 0
+	}
+	return false
+}
+
+// sharedClassDeleteGrants matches the controller's runtime.sharedClassDelete
+// requests with the installation approvals and the installation namespaces
+// (KOSD-C-107). Every invalid or unapproved request becomes one diagnostic and
+// grants nothing; the backend stays unready.
+func sharedClassDeleteGrants(controller Controller, declaration Loaded, digest string, approvals []ControllerApproval, installationNamespaces []string) (map[string][]string, []string) {
+	grants := map[string][]string{}
+	var problems []string
+	runtime := controller.Runtime
+	if runtime == nil {
+		return grants, problems
+	}
+	if runtime.SharedClassDeleteInvalid {
+		problems = append(problems, "runtime.sharedClassDelete 必须是 {group, resource} 对象的数组")
+	}
+	if len(runtime.SharedClassDelete) == 0 {
+		return grants, problems
+	}
+	installation := map[string]bool{}
+	for _, namespace := range installationNamespaces {
+		if namespace != "" {
+			installation[namespace] = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, request := range runtime.SharedClassDelete {
+		label := request.Group + "/" + request.Resource
+		if strings.TrimSpace(request.Group) == "" || strings.TrimSpace(request.Resource) == "" ||
+			strings.TrimSpace(request.Group) != request.Group || strings.TrimSpace(request.Resource) != request.Resource {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 需要非空的 group 与 resource")
+			continue
+		}
+		if strings.ContainsAny(request.Group, "*/") || strings.ContainsAny(request.Resource, "*/") {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 不能是通配或子资源")
+			continue
+		}
+		var class *ObjectClass
+		for index := range declaration.Contributions.ObjectClasses {
+			candidate := &declaration.Contributions.ObjectClasses[index]
+			if candidate.Group == request.Group && candidate.Resource == request.Resource {
+				class = candidate
+				break
+			}
+		}
+		if class == nil {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 不是本扩展声明的已服务类")
+			continue
+		}
+		if !class.Namespaced {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 不能申请集群级共享类删除")
+			continue
+		}
+		managed := false
+		for _, candidate := range controller.Manages {
+			if candidate.Schema() == class.GroupKind().Schema() {
+				managed = true
+				break
+			}
+		}
+		if !managed {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 不是本控制器管理的类")
+			continue
+		}
+		if classIsExclusive(declaration, *class) {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 不能申请独占类，只接受命名空间共享类")
+			continue
+		}
+		if seen[label] {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 重复声明")
+			delete(grants, label)
+			continue
+		}
+		seen[label] = true
+		namespaces := approvedDeleteNamespaces(approvals, digest, controller.ID, request.Group, request.Resource, installation)
+		if len(namespaces) == 0 {
+			problems = append(problems, "runtime.sharedClassDelete 条目 "+label+" 没有与包摘要和控制器匹配的安装批准及获准命名空间")
+			continue
+		}
+		grants[label] = namespaces
+	}
+	return grants, problems
+}
+
+// approvedDeleteNamespaces intersects the matching installation approval's
+// namespaces with the namespaces the installation approved (KOSD-C-107).
+func approvedDeleteNamespaces(approvals []ControllerApproval, digest, controller, group, resource string, installation map[string]bool) []string {
+	seen := map[string]bool{}
+	var namespaces []string
+	for _, approval := range approvals {
+		if approval.Digest != digest || approval.Controller != controller {
+			continue
+		}
+		for _, grant := range approval.SharedClassDelete {
+			if grant.Group != group || grant.Resource != resource {
+				continue
+			}
+			for _, namespace := range grant.Namespaces {
+				if !installation[namespace] || seen[namespace] {
+					continue
+				}
+				seen[namespace] = true
+				namespaces = append(namespaces, namespace)
+			}
+		}
+	}
+	sort.Strings(namespaces)
+	return namespaces
 }
 
 // coreReadClasses is the explicit core-group table a declared read scope
@@ -570,31 +848,81 @@ var coreReadClasses = map[string]controllerbackend.Class{
 }
 
 // readClasses resolves a declaration's declared read scope into the exact
-// resources the backend identity may read (KOSD-C-118). Every declared class
-// must resolve to a resource and a scope: an extension class the declaration
-// serves, a kernel class the kernel model names, or a core class in the
-// explicit table. A class that resolves to none is dropped instead of guessed,
-// and a bare group entry grants nothing -- only classes name resources, so an
-// empty group never widens into the whole core group or into another group.
-func readClasses(declaration Loaded, served map[schema.GroupKind]controllerbackend.Class) []controllerbackend.Class {
-	seen := make(map[schema.GroupKind]bool)
-	var reads []controllerbackend.Class
+// resources and effective namespaces the backend identity may read
+// (KOSD-C-118). Every declared class must resolve to a resource and a scope: an
+// extension class the declaration serves, a kernel class the kernel model
+// names, or a core class in the explicit table. A class that resolves to none
+// is dropped instead of guessed, and a bare group entry grants nothing -- only
+// classes name resources, so an empty group never widens into the whole core
+// group or into another group. Multiple read scopes naming the same class merge
+// their namespaces, an unrestricted scope covers every approved namespace, and
+// a scope whose namespaces are all outside the installation approves nothing.
+func readClasses(declaration Loaded, served map[schema.GroupKind]controllerbackend.Class, approved []string) []controllerbackend.Class {
+	approvedSet := make(map[string]bool, len(approved))
+	for _, namespace := range approved {
+		if namespace != "" {
+			approvedSet[namespace] = true
+		}
+	}
+	type readScope struct {
+		class        controllerbackend.Class
+		namespaces   map[string]bool
+		unrestricted bool
+	}
+	scopes := make(map[schema.GroupKind]*readScope)
+	order := make([]schema.GroupKind, 0)
 	for _, permission := range declaration.Permissions {
 		for _, class := range permission.ReadScope.Kinds {
 			key := class.Schema()
-			if seen[key] {
+			scope, seen := scopes[key]
+			if !seen {
+				resolved, ok := served[key]
+				if !ok {
+					resolved, ok = knownReadClass(class)
+				}
+				if !ok || resolved.Resource == "" {
+					continue
+				}
+				scope = &readScope{class: resolved, namespaces: map[string]bool{}}
+				scopes[key] = scope
+				order = append(order, key)
+			}
+			if !scope.class.Namespaced {
 				continue
 			}
-			resolved, ok := served[key]
-			if !ok {
-				resolved, ok = knownReadClass(class)
-			}
-			if !ok || resolved.Resource == "" {
+			if len(permission.ReadScope.Namespaces) == 0 {
+				scope.unrestricted = true
 				continue
 			}
-			seen[key] = true
-			reads = append(reads, resolved)
+			for _, namespace := range permission.ReadScope.Namespaces {
+				if approvedSet[namespace] {
+					scope.namespaces[namespace] = true
+				}
+			}
 		}
+	}
+	reads := make([]controllerbackend.Class, 0, len(order))
+	for _, key := range order {
+		scope := scopes[key]
+		resolved := scope.class
+		if resolved.Namespaced {
+			namespaces := make([]string, 0, len(scope.namespaces))
+			if scope.unrestricted {
+				for namespace := range approvedSet {
+					namespaces = append(namespaces, namespace)
+				}
+			} else {
+				for namespace := range scope.namespaces {
+					namespaces = append(namespaces, namespace)
+				}
+			}
+			if len(namespaces) == 0 {
+				continue
+			}
+			sort.Strings(namespaces)
+			resolved.ReadNamespaces = namespaces
+		}
+		reads = append(reads, resolved)
 	}
 	return reads
 }
