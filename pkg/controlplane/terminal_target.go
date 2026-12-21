@@ -35,19 +35,27 @@ func (s *Server) terminalSourceUnavailable(message string, err error) *Error {
 // resolveTerminalTarget reads the live object behind one target and verifies
 // its immutable identity (KOSD-C-95). A same-name replacement carries a new
 // UID and is refused, so a session never inherits another object's authority.
+// A missing object, a replaced UID or a missing container is reported as
+// absent rather than as a failure, so a create and an existing session settle
+// that confirmed ending by their own rules (KOSD-C-90, KOSD-C-93). An
+// unreadable source stays a failure and is never treated as an absent target.
 func (s *Server) resolveTerminalTarget(ctx context.Context, target TerminalTarget) (terminalResolvedTarget, *Error) {
 	resolved := terminalResolvedTarget{target: target}
+	absent := func() (terminalResolvedTarget, *Error) {
+		resolved.absent = true
+		return resolved, nil
+	}
 	switch target.Type {
 	case TerminalTargetTypeNode:
 		observed, err := s.source.Get(ctx, terminalNodeType(), "", target.ID)
 		switch {
 		case apierrors.IsNotFound(err):
-			return terminalResolvedTarget{}, terminalUnavailable()
+			return absent()
 		case err != nil:
 			return terminalResolvedTarget{}, s.terminalSourceUnavailable("节点目标来源不可用，无法判断目标", err)
 		}
 		if nestedText(observed.Object, "metadata", "uid") != target.UID {
-			return terminalResolvedTarget{}, terminalUnavailable()
+			return absent()
 		}
 		resolved.node = observed.Object
 		resolved.nodeReady = nodeReady(observed.Object)
@@ -57,15 +65,15 @@ func (s *Server) resolveTerminalTarget(ctx context.Context, target TerminalTarge
 		observed, err := s.source.Get(ctx, terminalPodType(), target.Namespace, target.ID)
 		switch {
 		case apierrors.IsNotFound(err):
-			return terminalResolvedTarget{}, terminalUnavailable()
+			return absent()
 		case err != nil:
 			return terminalResolvedTarget{}, s.terminalSourceUnavailable("Pod 目标来源不可用，无法判断目标", err)
 		}
 		if nestedText(observed.Object, "metadata", "uid") != target.UID {
-			return terminalResolvedTarget{}, terminalUnavailable()
+			return absent()
 		}
 		if !podHasContainer(observed.Object, target.Container) {
-			return terminalResolvedTarget{}, terminalUnavailable()
+			return absent()
 		}
 		resolved.pod = observed.Object
 		resolved.ended = podEnded(observed.Object)

@@ -14,6 +14,14 @@ import (
 // grow the session's memory without bound.
 const maximumTerminalInputBytes = 64 * 1024
 
+// Create idempotency (KOSD-C-90).
+const (
+	// terminalIdempotencyHeader names the create idempotency key.
+	terminalIdempotencyHeader = "Idempotency-Key"
+	// terminalIdempotencyMaxKeyLength bounds one accepted key.
+	terminalIdempotencyMaxKeyLength = 64
+)
+
 // One audit read page (KOSD-C-96).
 const (
 	terminalAuditPageSize = 50
@@ -172,6 +180,22 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, invalidField("必须给出终端组件标识"))
 		return
 	}
+	key, failure := terminalIdempotencyKeyOf(r)
+	if failure != nil {
+		writeError(w, failure)
+		return
+	}
+	scope := terminalIdempotencyScope{
+		account:     console.Username,
+		consoleHash: console.ConsoleHash,
+		origin:      terminalOriginOf(r),
+		extension:   request.Extension,
+		key:         key,
+	}
+	if key != "" {
+		release := s.terminal.lockIdempotency(scope)
+		defer release()
+	}
 	if s.terminal.config.Extensions == nil || !s.terminal.config.Extensions.IsActive(request.Extension) {
 		writeError(w, &Error{
 			Code:        CodeCapabilityMissing,
@@ -181,8 +205,42 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if key != "" {
+		binding, bound, matched, failure := s.terminal.idempotencyMatch(r.Context(), scope, s.terminal.now())
+		if failure != nil {
+			s.rejectTerminal(r, console, request.Extension, target, failure)
+			writeError(w, failure)
+			return
+		}
+		if matched {
+			if binding.target != target {
+				conflictFailure := terminalFailure(CodeConflict, StageValidate, "Idempotency-Key 已绑定到另一目标")
+				conflictFailure.RequiresUserAction = true
+				s.rejectTerminal(r, console, request.Extension, target, conflictFailure)
+				writeError(w, conflictFailure)
+				return
+			}
+			if failure, settle := s.authorizeTerminalReplay(r.Context(), console, bound); failure != nil {
+				if settle {
+					s.failTerminalSession(r.Context(), bound, failure.Code)
+				}
+				s.rejectTerminal(r, console, request.Extension, target, failure)
+				writeError(w, failure)
+				return
+			}
+			s.expireTerminal(r.Context(), bound)
+			writeJSON(w, http.StatusOK, terminalCreateResponse{terminalView: s.terminal.view(bound)})
+			return
+		}
+	}
 	resolved, failure := s.resolveTerminalTarget(r.Context(), target)
 	if failure != nil {
+		s.rejectTerminal(r, console, request.Extension, target, failure)
+		writeError(w, failure)
+		return
+	}
+	if resolved.absent {
+		failure := terminalUnavailable()
 		s.rejectTerminal(r, console, request.Extension, target, failure)
 		writeError(w, failure)
 		return
@@ -223,7 +281,7 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		account:      console.Username,
 		role:         console.Role,
 		extension:    request.Extension,
-		origin:       terminalOriginOf(r),
+		origin:       scope.origin,
 		consoleHash:  console.ConsoleHash,
 		target:       target,
 		identity:     target.Identity(),
@@ -235,10 +293,15 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		created:      now,
 		receipts:     map[uint64]TerminalReceipt{},
 		pending:      map[uint64]bool{},
+		keyed:        key != "",
 	}
 	stored, failure := s.terminal.registry.insert(session)
 	if failure != nil {
-		s.rejectTerminal(r, console, request.Extension, target, failure)
+		if err := s.rejectTerminal(r, console, request.Extension, target, failure); err != nil && failure.Code == CodeConflict {
+			s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+			writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，会话未建立"))
+			return
+		}
 		writeError(w, failure)
 		return
 	}
@@ -252,6 +315,9 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
 		writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，会话未建立"))
 		return
+	}
+	if key != "" {
+		s.terminal.registry.bindIdempotency(scope, target, session.id)
 	}
 	writeJSON(w, http.StatusCreated, terminalCreateResponse{terminalView: s.terminal.view(session), Token: token})
 }
@@ -712,7 +778,7 @@ func (s *Server) failAllSessions(ctx context.Context, reason string) {
 // rejectTerminal records a refused create, so a rejection is as visible as an
 // accepted session (KOSD-C-92). A trail that cannot record the refusal is
 // itself reported, never hidden.
-func (s *Server) rejectTerminal(r *http.Request, console TerminalSession, extension string, target TerminalTarget, failure *Error) {
+func (s *Server) rejectTerminal(r *http.Request, console TerminalSession, extension string, target TerminalTarget, failure *Error) error {
 	event := TerminalEvent{
 		Actor:             console.Username,
 		Extension:         extension,
@@ -727,7 +793,9 @@ func (s *Server) rejectTerminal(r *http.Request, console TerminalSession, extens
 	}
 	if err := s.terminal.append(r.Context(), event); err != nil {
 		s.log.Error("terminal rejection could not be audited", "code", failure.Code, "error", err)
+		return err
 	}
+	return nil
 }
 
 // terminalRejectResult names why a create was refused without leaking the
@@ -756,11 +824,14 @@ func (s *Server) terminalSessionFor(console TerminalSession, id string) (*termin
 // consoleForSession rebuilds the console session a token is bound to, so the
 // binding survives the token-auth path without trusting a cookie.
 func (s *Server) consoleForSession(ctx context.Context, session *terminalSession) (TerminalSession, *Error) {
-	if s.terminal.config.Console == nil || session.consoleHash == "" {
+	if session.consoleHash == "" {
 		return TerminalSession{}, terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "控制台会话已结束")
 	}
-	current, ok := s.terminal.config.Console.Alive(ctx, session.consoleHash)
-	if !ok || current.Username != session.account {
+	current, alive, failure := consoleRecheck(ctx, s.terminal.config.Console, session.consoleHash)
+	if failure != nil {
+		return TerminalSession{}, failure
+	}
+	if !alive || current.Username != session.account {
 		return TerminalSession{}, terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "控制台会话已结束")
 	}
 	return current, nil
@@ -817,18 +888,45 @@ func (s *Server) checkTerminalToken(ctx context.Context, session *terminalSessio
 		s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonUnauthenticated)
 		return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "终端组件未激活，令牌已失效")
 	}
-	if session.consoleHash != "" && (s.terminal.config.Console == nil ||
-		!consoleAlive(ctx, s.terminal.config.Console, session.consoleHash)) {
-		s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonUnauthenticated)
-		return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "控制台会话已结束")
+	if session.consoleHash != "" {
+		_, alive, failure := consoleRecheck(ctx, s.terminal.config.Console, session.consoleHash)
+		if failure != nil {
+			// The account store cannot answer, so the console session is
+			// unknown rather than ended: keep the session and let the caller
+			// retry (KOSD-C-12).
+			return failure
+		}
+		if !alive {
+			s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonUnauthenticated)
+			return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "控制台会话已结束")
+		}
 	}
 	return nil
 }
 
-// consoleAlive is the token path's console check.
-func consoleAlive(ctx context.Context, console TerminalConsole, hash string) bool {
-	_, ok := console.Alive(ctx, hash)
-	return ok
+// consoleRecheck checks the console session a terminal session is bound to. A
+// nil failure with alive false is a confirmed end; a non-nil failure means the
+// account store could not answer, so the console session is unknown and the
+// caller must neither settle a terminal session nor forget its binding, and
+// answers a retryable service_unavailable (KOSD-C-12, KOSD-C-86). A deployment
+// without the console seam has no live console session.
+func consoleRecheck(ctx context.Context, console TerminalConsole, hash string) (TerminalSession, bool, *Error) {
+	if console == nil {
+		return TerminalSession{}, false, nil
+	}
+	current, alive, err := console.Alive(ctx, hash)
+	if err != nil {
+		return TerminalSession{}, false, terminalConsoleUnknown()
+	}
+	return current, alive, nil
+}
+
+// terminalConsoleUnknown is the retryable refusal for a console session whose
+// state the account store cannot answer for right now.
+func terminalConsoleUnknown() *Error {
+	failure := terminalFailure(CodeServiceUnavailable, StageAuthorize, "暂时无法确认控制台会话，请稍后重试")
+	failure.Retryable = true
+	return failure
 }
 
 // expireTerminal closes a session whose token or idle bound ran out without a
@@ -874,14 +972,56 @@ func (s *Server) failTerminalSessionBestEffort(session *terminalSession, state, 
 // reattach (KOSD-C-91): a revoked permission ends the session instead of
 // extending it.
 func (s *Server) reauthorizeTerminal(ctx context.Context, console TerminalSession, session *terminalSession) *Error {
+	if failure := terminalRevocationOf(console, session.target); failure != nil {
+		return failure
+	}
 	resolved, failure := s.resolveTerminalTarget(ctx, session.target)
 	if failure != nil {
 		return failure
+	}
+	if resolved.absent {
+		return terminalUnavailable()
 	}
 	if failure := s.authorizeTerminalTarget(ctx, console, resolved); failure != nil {
 		return failure
 	}
 	return s.judgeTerminalBoundary(ctx, resolved)
+}
+
+// authorizeTerminalReplay re-judges the target behind an existing keyed
+// session before its view is replayed (KOSD-C-90, KOSD-C-93). A confirmed
+// target ending or revoked permission settles the session under its own
+// reason; an unreadable target source refuses the replay without touching the
+// session.
+func (s *Server) authorizeTerminalReplay(ctx context.Context, console TerminalSession, session *terminalSession) (*Error, bool) {
+	if failure := terminalRevocationOf(console, session.target); failure != nil {
+		return failure, true
+	}
+	resolved, failure := s.resolveTerminalTarget(ctx, session.target)
+	if failure != nil {
+		return failure, false
+	}
+	if resolved.absent {
+		return terminalFailure(CodeTerminalTargetEnded, StageConnect, "目标已终止，需重新选择"), true
+	}
+	if failure := s.authorizeTerminalTarget(ctx, console, resolved); failure != nil {
+		return failure, true
+	}
+	if resolved.ended {
+		return terminalFailure(CodeTerminalTargetEnded, StageConnect, "目标已终止，需重新选择"), true
+	}
+	return nil, false
+}
+
+// terminalRevocationOf settles a node target whose execution permission the
+// console session no longer carries. The account's current role alone confirms
+// the revocation, so it holds even when the node is also gone or replaced, and
+// outranks the target-gone row of the termination table (KOSD-C-90).
+func terminalRevocationOf(console TerminalSession, target TerminalTarget) *Error {
+	if target.Type == TerminalTargetTypeNode && console.Role != "Owner" {
+		return terminalUnavailable()
+	}
+	return nil
 }
 
 // openTerminalChannel opens the executor channel of one attach.
@@ -906,16 +1046,28 @@ func (s *Server) terminalExecutorReady(ctx context.Context, resolved terminalRes
 	if resolved.ended {
 		return terminalFailure(CodeTerminalTargetEnded, StageConnect, "目标已终止，需重新选择")
 	}
+	// An unreachable node or an unavailable executor can recover while the
+	// target and account stay unchanged, so repeating this create can succeed;
+	// an attach or input failure ends the session and is not retryable
+	// (KOSD-C-12, KOSD-C-93).
 	if resolved.target.Type == TerminalTargetTypeNode && !resolved.nodeReady {
-		return terminalFailure(CodeTerminalNodeUnreachable, StageConnect, "节点失联，暂不能建立会话")
+		failure := terminalFailure(CodeTerminalNodeUnreachable, StageConnect, "节点失联，暂不能建立会话")
+		failure.Retryable = true
+		return failure
 	}
 	if s.terminal.config.Executor == nil {
-		return terminalFailure(CodeTerminalExecutorUnavailable, StageConnect, "执行服务不可用，暂不能建立会话")
+		failure := terminalFailure(CodeTerminalExecutorUnavailable, StageConnect, "执行服务不可用，暂不能建立会话")
+		failure.Retryable = true
+		return failure
 	}
 	if failure := s.terminal.config.Executor.Available(ctx); failure != nil {
-		failure.Stage = StageConnect
-		failure.SideEffects = SideEffectsNone
-		return failure
+		normalized := *failure
+		normalized.Stage = StageConnect
+		normalized.SideEffects = SideEffectsNone
+		if normalized.Code == CodeTerminalExecutorUnavailable || normalized.Code == CodeTerminalNodeUnreachable {
+			normalized.Retryable = true
+		}
+		return &normalized
 	}
 	return nil
 }
@@ -971,6 +1123,35 @@ func terminalOriginOf(r *http.Request) string {
 		origin = origin[:512]
 	}
 	return origin
+}
+
+// terminalIdempotencyKeyOf reads the create idempotency key (KOSD-C-90). A
+// missing header is a keyless request; several values or a value outside the
+// accepted ASCII set are invalid_field.
+func terminalIdempotencyKeyOf(r *http.Request) (string, *Error) {
+	values := r.Header.Values(terminalIdempotencyHeader)
+	if len(values) == 0 {
+		return "", nil
+	}
+	if len(values) > 1 {
+		return "", invalidField("Idempotency-Key 只能出现一个值")
+	}
+	key := values[0]
+	if len(key) == 0 || len(key) > terminalIdempotencyMaxKeyLength {
+		return "", invalidField("Idempotency-Key 必须是 1 至 64 位 ASCII 字母、数字、- 或 _")
+	}
+	for index := 0; index < len(key); index++ {
+		character := key[index]
+		switch {
+		case character >= 'a' && character <= 'z',
+			character >= 'A' && character <= 'Z',
+			character >= '0' && character <= '9',
+			character == '-', character == '_':
+		default:
+			return "", invalidField("Idempotency-Key 必须是 1 至 64 位 ASCII 字母、数字、- 或 _")
+		}
+	}
+	return key, nil
 }
 
 // bearerOf reads one bearer token; no cookie is consulted (KOSD-C-91).

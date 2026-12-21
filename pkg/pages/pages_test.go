@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -336,6 +337,188 @@ func TestReadRejectsContradictoryItems(t *testing.T) {
 			}
 			if !strings.Contains(failure.Message, testCase.want) {
 				t.Fatalf("message = %q, want %q", failure.Message, testCase.want)
+			}
+		})
+	}
+}
+
+// TestReadMarksOnlyTheKosConsoleTerminalPage__withTerminalPresentation checks
+// KOSD-C-53: the single-page success response carries the reserved
+// presentation only for the active terminal page contributed by kos-console,
+// while the list keeps its shape and another contributor's same-ID page omits
+// the marker.
+func TestReadMarksOnlyTheKosConsoleTerminalPage__withTerminalPresentation(t *testing.T) {
+	terminalPage := extension.Page{
+		ID: terminalPageID, Title: "Terminal", Location: "native", ReadOnly: true,
+		ReadOnlyReason: "终端页只读展示",
+		Items:          []extension.PageItem{localItem("sessions")},
+		Contributor:    terminalPageContributor,
+	}
+	service := New(declarations{terminalPage}, Config{})
+	page, failure := service.Read(context.Background(), sessionWith(write.RoleOwner), terminalPageID)
+	if failure != nil {
+		t.Fatalf("read terminal page: %v", failure)
+	}
+	if page.ID != terminalPageID || page.Presentation != terminalPresentation {
+		t.Fatalf("terminal page = id %q presentation %q", page.ID, page.Presentation)
+	}
+	encoded, err := json.Marshal(page)
+	if err != nil {
+		t.Fatalf("marshal terminal page: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("decode terminal page: %v", err)
+	}
+	if decoded["id"] != terminalPageID || decoded["presentation"] != terminalPresentation {
+		t.Fatalf("single-page JSON = %s, want the terminal presentation", encoded)
+	}
+	for _, forbidden := range []string{"token", "scripts", "documents", "input", "output", "stream"} {
+		if _, present := decoded[forbidden]; present {
+			t.Fatalf("terminal projection carries %q: %s", forbidden, encoded)
+		}
+	}
+	listJSON, err := json.Marshal(service.List(sessionWith(write.RoleOwner)))
+	if err != nil {
+		t.Fatalf("marshal list: %v", err)
+	}
+	if strings.Contains(string(listJSON), "presentation") {
+		t.Fatalf("list response carries presentation: %s", listJSON)
+	}
+
+	otherSource := terminalPage
+	otherSource.Contributor = "another-component"
+	otherService := New(declarations{otherSource}, Config{})
+	otherPage, failure := otherService.Read(
+		context.Background(), sessionWith(write.RoleOwner), terminalPageID)
+	if failure != nil {
+		t.Fatalf("read other contributor terminal page: %v", failure)
+	}
+	if otherPage.Presentation != "" {
+		t.Fatalf("other contributor presentation = %q, want omitted", otherPage.Presentation)
+	}
+	otherJSON, err := json.Marshal(otherPage)
+	if err != nil {
+		t.Fatalf("marshal other contributor page: %v", err)
+	}
+	if strings.Contains(string(otherJSON), "presentation") {
+		t.Fatalf("other contributor page carries presentation: %s", otherJSON)
+	}
+
+	otherID := terminalPage
+	otherID.ID = "console-status"
+	otherIDPage, failure := New(declarations{otherID}, Config{}).Read(
+		context.Background(), sessionWith(write.RoleOwner), otherID.ID)
+	if failure != nil {
+		t.Fatalf("read kos-console page with another id: %v", failure)
+	}
+	if otherIDPage.Presentation != "" {
+		t.Fatalf("non-terminal page presentation = %q, want omitted", otherIDPage.Presentation)
+	}
+
+	unowned := terminalPage
+	unowned.Contributor = ""
+	plainPage, failure := New(declarations{unowned}, Config{}).Read(
+		context.Background(), sessionWith(write.RoleOwner), terminalPageID)
+	if failure != nil {
+		t.Fatalf("read page without verified contributor: %v", failure)
+	}
+	if plainPage.Presentation != "" {
+		t.Fatalf("page without verified ownership presentation = %q, want omitted", plainPage.Presentation)
+	}
+
+	restricted := terminalPage
+	restricted.RequiredRole = string(write.RoleOwner)
+	_, failure = New(declarations{restricted}, Config{}).Read(
+		context.Background(), sessionWith(write.RoleGuest), terminalPageID)
+	if failure == nil || failure.Code != controlplane.CodeNotFound {
+		t.Fatalf("guest read failure = %+v, want not found", failure)
+	}
+}
+
+// swappingDeclarations models a projection replaced while one read is in
+// flight: the first PageFor resolves one snapshot and publishes the
+// replacement, so a second lookup of either content or contributor sees only
+// the replacement.
+type swappingDeclarations struct {
+	current declarations
+	after   declarations
+	swapped bool
+}
+
+// Pages implements Declarations.
+func (d *swappingDeclarations) Pages() []extension.Page { return d.current }
+
+// PageFor implements Declarations and publishes the replacement after the
+// first resolution.
+func (d *swappingDeclarations) PageFor(id string, role write.Role) (extension.Page, bool) {
+	page, found := d.current.PageFor(id, role)
+	if !d.swapped {
+		d.swapped = true
+		d.current = d.after
+	}
+	return page, found
+}
+
+// PageContributor resolves against the current snapshot; it exists so this
+// fixture would catch a read that looked ownership up after the swap.
+func (d *swappingDeclarations) PageContributor(id string, role write.Role) (string, bool) {
+	page, found := d.current.PageFor(id, role)
+	if !found {
+		return "", false
+	}
+	return page.Contributor, true
+}
+
+// TestReadDerivesTheTerminalPresentationFromTheSelectedPage__acrossProjectionSwap
+// checks KOSD-C-53: a projection published between page selection and marker
+// judgement cannot lend another component's same-ID page kos-console's marker,
+// and the reverse swap cannot take it away from the selected kos-console page.
+func TestReadDerivesTheTerminalPresentationFromTheSelectedPage__acrossProjectionSwap(t *testing.T) {
+	consolePage := extension.Page{
+		ID: terminalPageID, Title: "Terminal", Location: "native", ReadOnly: true,
+		ReadOnlyReason: "终端页只读展示",
+		Items:          []extension.PageItem{localItem("sessions")},
+		Contributor:    terminalPageContributor,
+	}
+	otherPage := consolePage
+	otherPage.Contributor = "another-component"
+
+	for _, testCase := range []struct {
+		name    string
+		before  extension.Page
+		after   extension.Page
+		marker  string
+		contrib string
+	}{
+		{
+			name:    "kos-console page replaced by another component's page",
+			before:  consolePage,
+			after:   otherPage,
+			marker:  terminalPresentation,
+			contrib: terminalPageContributor,
+		},
+		{
+			name:    "other component's page replaced by kos-console's page",
+			before:  otherPage,
+			after:   consolePage,
+			marker:  "",
+			contrib: "another-component",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			swapping := &swappingDeclarations{
+				current: declarations{testCase.before},
+				after:   declarations{testCase.after},
+			}
+			page, failure := New(swapping, Config{}).Read(
+				context.Background(), sessionWith(write.RoleOwner), terminalPageID)
+			if failure != nil {
+				t.Fatalf("read terminal page: %v", failure)
+			}
+			if page.Presentation != testCase.marker {
+				t.Fatalf("presentation = %q, want %q derived from the selected %s page",
+					page.Presentation, testCase.marker, testCase.contrib)
 			}
 		})
 	}
