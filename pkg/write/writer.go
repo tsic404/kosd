@@ -317,10 +317,19 @@ func (w *Writer) transferOwner(ctx context.Context, subject Subject, session Ses
 // SetFinalizers writes the finalizer list of one object as the reconciler that
 // also writes its status. Finalizers are the uninstall gate of C-33/C-54: the
 // object stays until its own reconciler says the work is done.
+//
+// When ref carries the UID the caller observed, the write is refused if the
+// object now at that name is a replacement. The check runs after this writer's
+// own read, so a replacement between the caller's read and the update cannot
+// inherit the caller's finalizer list; a replacement after this read is
+// refused by the resourceVersion carried on the update.
 func (w *Writer) SetFinalizers(ctx context.Context, subject Subject, ref Ref, finalizers []string) (*unstructured.Unstructured, error) {
 	current, err := w.Get(ctx, ref)
 	if err != nil {
 		return nil, err
+	}
+	if ref.UID != "" && string(current.GetUID()) != ref.UID {
+		return nil, apierrors.NewConflict(schema.GroupResource{Group: ref.Group, Resource: ref.Kind}, ref.Name, fmt.Errorf("object no longer matches the observed UID"))
 	}
 	request := Request{
 		Subject: subject,

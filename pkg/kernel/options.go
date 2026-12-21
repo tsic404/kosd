@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tsic404/kosd/api"
+	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/install"
 )
 
@@ -143,6 +144,10 @@ type Options struct {
 	// (KOSD-C-110). It is not a flag: whether a deployment can host a workload
 	// is a property of where the process runs.
 	ControllerRuntimeMode string
+	// ConsoleOrigin is the validated KOSD_CONSOLE_ORIGIN of this deployment
+	// (KOSD-C-130, KOSD-C-137). Empty leaves it unconfigured and no new App
+	// contribution can activate.
+	ConsoleOrigin string
 }
 
 // ControllerRuntimeExternal tells the process that the installation's
@@ -194,6 +199,14 @@ func parseOptions(args []string, namespaceFile string) (Options, error) {
 	}
 	if options.Namespace == "" {
 		options.Namespace = installationNamespaceFromFile(namespaceFile)
+	}
+	rawConsoleOrigin := os.Getenv(extension.ConsoleOriginEnv)
+	if rawConsoleOrigin != "" {
+		consoleOrigin, err := extension.ParseConsoleOrigin(rawConsoleOrigin)
+		if err != nil {
+			return Options{}, err
+		}
+		options.ConsoleOrigin = consoleOrigin
 	}
 	return options, nil
 }

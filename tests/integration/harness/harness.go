@@ -30,11 +30,16 @@ import (
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/reference"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
 // Namespace is where namespaced kernel objects of the acceptance cases live.
 const Namespace = "default"
+
+// ConsoleOrigin is the console origin the acceptance deployment passes through
+// KOSD_CONSOLE_ORIGIN (KOSD-C-130, KOSD-C-137).
+const ConsoleOrigin = "https://console.example"
 
 // requestTimeout bounds every API call so a wedged server fails the case.
 const requestTimeout = 30 * time.Second
@@ -157,6 +162,14 @@ func start(t *testing.T, audited, bare bool) *Cluster {
 	// inventories and residual manifests; a real cluster gets it from the
 	// installer, so every acceptance cluster starts with it.
 	cluster.EnsureNamespace(t, api.SystemNamespace)
+	// The install command provisions the authoritative origin registry as an
+	// empty object for a new installation (KOSD-C-115, KOSD-C-130).
+	if _, err := cluster.Kube.CoreV1().ConfigMaps(api.SystemNamespace).Create(context.Background(), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: windowrouting.OriginsConfigMapName, Namespace: api.SystemNamespace},
+		Data:       map[string]string{windowrouting.ClaimsKey: "{}"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("provision the origin registry: %v", err)
+	}
 	return cluster
 }
 

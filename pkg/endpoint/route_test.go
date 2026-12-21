@@ -143,7 +143,7 @@ func TestMulticastEntryMapsToNoObject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read spec: %v", err)
 	}
-	document, err := (&Reconciler{}).routeDocument(context.Background(), endpoint, Entry{Spec: spec})
+	document, err := (&Reconciler{}).routeDocument(context.Background(), endpoint, Entry{Spec: spec}, "")
 	if err != nil {
 		t.Fatalf("mdns route: %v", err)
 	}

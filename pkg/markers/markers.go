@@ -56,6 +56,12 @@ const (
 	Invalid = "invalid"
 	// Stale marks a device fact that is no longer refreshed.
 	Stale = "stale"
+	// CatalogueSourceLabel names the catalogue source of one definition (C-24,
+	// KOSD-C-141). It is a plain label, not a C-02 marker.
+	CatalogueSourceLabel = "kos.tsic.top/catalogue-source"
+	// CatalogueEntryLabel names the entry inside that source (C-24,
+	// KOSD-C-141).
+	CatalogueEntryLabel = "kos.tsic.top/catalogue-entry"
 )
 
 // marker describes where a key lives and what it expresses.

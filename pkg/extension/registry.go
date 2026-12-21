@@ -45,6 +45,9 @@ type Registry struct {
 	// appOrigins maps an extension identifier and application to the entry
 	// origin the application declares (KOSD-C-87).
 	appOrigins map[string]map[string]string
+	// appBackendOrigins maps an extension identifier and application to the
+	// backend origin its http health address declares (KOSD-C-130).
+	appBackendOrigins map[string]map[string]string
 	// appInstances maps an extension identifier and application to the install
 	// instance that declared it: the component object's identity. A reinstall
 	// creates a new object, so a token bound to the old instance stops
@@ -190,6 +193,16 @@ func (r *Registry) AppOrigin(identifier, appID string) (string, bool) {
 		return "", false
 	}
 	origin, ok := r.appOrigins[identifier][appID]
+	return origin, ok
+}
+
+// AppBackendOrigin returns the backend origin one installed application
+// declares through backend.health (KOSD-C-130). A UI-only application has none.
+func (r *Registry) AppBackendOrigin(identifier, appID string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	origin, ok := r.appBackendOrigins[identifier][appID]
 	return origin, ok
 }
 
@@ -605,7 +618,11 @@ func buildRegistry(components []activated) (*Registry, map[string]Contributions,
 			key := capabilityKey(capability.Name, capability.Version)
 			registry.capabilityOwners[key] = append(registry.capabilityOwners[key], ServedCapability{UID: component.uid, Digest: component.digest})
 		}
-		registry.pages = append(registry.pages, entry.Pages...)
+		for _, page := range entry.Pages {
+			page.Contributor = component.loaded.Identifier
+			page.ContributorDigest = component.digest
+			registry.pages = append(registry.pages, page)
+		}
 		registry.settings = append(registry.settings, entry.Settings...)
 		registry.sources = append(registry.sources, keptSources...)
 		for _, schema := range entry.Preferences {
@@ -617,20 +634,6 @@ func buildRegistry(components []activated) (*Registry, map[string]Contributions,
 		registry.discovery = append(registry.discovery, entry.DiscoveryAdapters...)
 		registry.diagnostics = append(registry.diagnostics, entry.DiagnosticAdapters...)
 		registry.reads[component.loaded.Identifier] = declaredReads(component.loaded.Permissions)
-		for _, app := range entry.Apps {
-			origin := entryOrigin(app.Entry)
-			if origin == "" {
-				continue
-			}
-			if registry.appOrigins[component.loaded.Identifier] == nil {
-				registry.appOrigins[component.loaded.Identifier] = map[string]string{}
-			}
-			registry.appOrigins[component.loaded.Identifier][app.ID] = origin
-			if registry.appInstances[component.loaded.Identifier] == nil {
-				registry.appInstances[component.loaded.Identifier] = map[string]string{}
-			}
-			registry.appInstances[component.loaded.Identifier][app.ID] = component.uid
-		}
 	}
 	return registry, effective, conflicts
 }

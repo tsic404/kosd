@@ -810,7 +810,7 @@ func (p *Policy) matchedOwners(ctx context.Context, kind string, selector labels
 	}
 	observed, err := p.Objects.List(ctx, objectType, "")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: list %s: %v", controlplane.ErrUnavailable, kind, err)
 	}
 	owners := make([]string, 0, len(observed))
 	for _, item := range observed {
@@ -840,7 +840,7 @@ func (p *Policy) ownerOf(ctx context.Context, kind, namespace, name string) (str
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("%w: read %s/%s/%s: %v", controlplane.ErrUnavailable, kind, namespace, name, err)
 	}
 	owner, _ := ownerOf(observed.Object)
 	return owner, true, nil

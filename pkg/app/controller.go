@@ -25,6 +25,7 @@ import (
 	"github.com/tsic404/kosd/pkg/reconcile"
 	"github.com/tsic404/kosd/pkg/state"
 	"github.com/tsic404/kosd/pkg/volume"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -246,36 +247,51 @@ type Options struct {
 	// Changes receives the instance change records of C-123; nil keeps no
 	// history.
 	Changes change.Recorder
+	// WindowRouting reads the authoritative ConfigMap/kosd-window-routing
+	// snapshot for the C-130 splitter binding; nil keeps no asset injection.
+	WindowRouting windowrouting.RoutingReader
+	// WindowClaims reads the authoritative origin claim registry; nil keeps no
+	// C-130 same-origin window scope check.
+	WindowClaims windowrouting.ClaimReader
+	// AssetObserver reads the latest asset readiness observation of the C-130
+	// splitter pods; nil reports every bound application as unobserved.
+	AssetObserver windowrouting.AssetObserver
 }
 
 // Controller reconciles applications: it renders the definition's package into
 // the declared namespace and drives the phase of C-33.
 type Controller struct {
-	store        Store
-	namespace    string
-	capabilities CapabilitySource
-	volumes      VolumeSource
-	providers    ProviderSource
-	nodeGrace    time.Duration
-	nodes        NodeSource
-	references   ReferenceGate
-	clock        func() time.Time
-	changes      change.Recorder
+	store         Store
+	namespace     string
+	capabilities  CapabilitySource
+	volumes       VolumeSource
+	providers     ProviderSource
+	nodeGrace     time.Duration
+	nodes         NodeSource
+	references    ReferenceGate
+	clock         func() time.Time
+	changes       change.Recorder
+	windowRouting windowrouting.RoutingReader
+	windowClaims  windowrouting.ClaimReader
+	assetObserver windowrouting.AssetObserver
 }
 
 // NewController builds a controller over one store.
 func NewController(store Store, options Options) *Controller {
 	controller := &Controller{
-		store:        store,
-		namespace:    options.Namespace,
-		capabilities: options.Capabilities,
-		volumes:      options.Volumes,
-		providers:    options.Providers,
-		nodeGrace:    options.NodeGrace,
-		nodes:        options.Nodes,
-		references:   options.References,
-		clock:        options.Clock,
-		changes:      options.Changes,
+		store:         store,
+		namespace:     options.Namespace,
+		capabilities:  options.Capabilities,
+		volumes:       options.Volumes,
+		providers:     options.Providers,
+		nodeGrace:     options.NodeGrace,
+		nodes:         options.Nodes,
+		references:    options.References,
+		clock:         options.Clock,
+		changes:       options.Changes,
+		windowRouting: options.WindowRouting,
+		windowClaims:  options.WindowClaims,
+		assetObserver: options.AssetObserver,
 	}
 	if controller.capabilities == nil {
 		controller.capabilities = StaticCapabilities(nil)
@@ -336,18 +352,42 @@ func (c *Controller) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 	now := c.clock()
 
+	if application.DeletionTimestamp != nil {
+		action, record, err := c.pendingAction(ctx, application)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		return c.uninstall(ctx, application, action, record, now)
+	}
+	if !hasFinalizer(application) {
+		finalizers := append(append([]string{}, application.Finalizers...), Finalizer)
+		gate := ref
+		gate.UID = string(application.UID)
+		if _, err := c.store.SetFinalizers(ctx, gate, finalizers); err != nil {
+			return reconcile.Result{}, err
+		}
+		// Re-read the application after establishing the gate: the pending
+		// action and the status preconditions must come from one observation,
+		// never a fresh resourceVersion paired with an older judgement (C-06,
+		// KOSD-C-141).
+		stored, err = c.store.Get(ctx, ref)
+		if apierrors.IsNotFound(err) {
+			return reconcile.Result{}, nil
+		}
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		application = &v1beta1.Application{}
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(stored.Object, application); err != nil {
+			return reconcile.Result{}, fmt.Errorf("decode the application: %w", err)
+		}
+	}
 	action, record, err := c.pendingAction(ctx, application)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
 	if application.DeletionTimestamp != nil {
 		return c.uninstall(ctx, application, action, record, now)
-	}
-	if !hasFinalizer(application) {
-		finalizers := append(append([]string{}, application.Finalizers...), Finalizer)
-		if _, err := c.store.SetFinalizers(ctx, ref, finalizers); err != nil {
-			return reconcile.Result{}, err
-		}
 	}
 	if action == ActionRetry {
 		return c.retry(ctx, application, record, now)
@@ -363,6 +403,9 @@ func (c *Controller) Reconcile(ctx context.Context, request reconcile.Request) (
 	}
 	if action == ActionRollback {
 		return c.acceptRollback(ctx, application, record, now)
+	}
+	if action == ActionRetryUpgrade {
+		return c.takeoverRetryUpgrade(ctx, application, record, now)
 	}
 	if record != nil {
 		// An orphan without an uninstall has nothing to abandon; drop it so it
@@ -688,6 +731,7 @@ func (c *Controller) rebuildWorkloads(ctx context.Context, application *v1beta1.
 	if err != nil {
 		return err
 	}
+	c.prepareAssetWorkloads(ctx, application, objects, c.clock())
 	deleted := make(map[string]bool, len(workloads))
 	for _, ref := range workloads {
 		deleted[identityOfRef(ref)] = true
@@ -1044,14 +1088,36 @@ func (c *Controller) deleteRecord(ctx context.Context, record *unstructured.Unst
 // clearFinalizer releases the uninstall gate so the API server can remove the
 // object (C-33).
 func (c *Controller) clearFinalizer(ctx context.Context, application *v1beta1.Application) error {
-	ref := write.Ref{Group: api.Group, Version: "v1beta1", Kind: "Application", Namespace: application.Namespace, Name: application.Name}
-	remaining := make([]string, 0, len(application.Finalizers))
-	for _, finalizer := range application.Finalizers {
+	ref := write.Ref{
+		Group: api.Group, Version: "v1beta1", Kind: "Application",
+		Namespace: application.Namespace, Name: application.Name, UID: string(application.UID),
+	}
+	current, err := c.store.Get(ctx, ref)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Only the object this round observed can have its gate released: a
+	// replacement at the same name or a deletion that stopped keeps its own
+	// finalizers (C-19, C-97).
+	if application.UID != "" && string(current.GetUID()) != string(application.UID) {
+		return nil
+	}
+	if current.GetDeletionTimestamp() == nil {
+		return nil
+	}
+	remaining := make([]string, 0, len(current.GetFinalizers()))
+	for _, finalizer := range current.GetFinalizers() {
 		if finalizer != Finalizer {
 			remaining = append(remaining, finalizer)
 		}
 	}
-	_, err := c.store.SetFinalizers(ctx, ref, remaining)
+	if len(remaining) == len(current.GetFinalizers()) {
+		return nil
+	}
+	_, err = c.store.SetFinalizers(ctx, ref, remaining)
 	return err
 }
 
@@ -1101,8 +1167,9 @@ func (c *Controller) releaseFinalizer(ctx context.Context, application *v1beta1.
 	return reconcile.Result{}, nil
 }
 
-// writeStatus writes the status only when it changed, so a repeat observation
-// produces no write (C-06).
+// writeStatus writes the status only when it changed, carrying the observed
+// object's UID and resourceVersion as preconditions so a concurrent write
+// conflicts instead of landing on a newer version (C-06).
 func (c *Controller) writeStatus(ctx context.Context, application *v1beta1.Application, status v1beta1.ApplicationStatus) error {
 	if sameStatus(application.Status, status) {
 		return nil
@@ -1111,14 +1178,21 @@ func (c *Controller) writeStatus(ctx context.Context, application *v1beta1.Appli
 	if err != nil {
 		return fmt.Errorf("encode the application status: %w", err)
 	}
+	metadata := map[string]any{
+		"name":      application.Name,
+		"namespace": application.Namespace,
+	}
+	if application.UID != "" {
+		metadata["uid"] = string(application.UID)
+	}
+	if application.ResourceVersion != "" {
+		metadata["resourceVersion"] = application.ResourceVersion
+	}
 	document := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": api.Group + "/v1beta1",
 		"kind":       "Application",
-		"metadata": map[string]any{
-			"name":      application.Name,
-			"namespace": application.Namespace,
-		},
-		"status": encoded,
+		"metadata":   metadata,
+		"status":     encoded,
 	}}
 	_, err = c.store.ApplyStatus(ctx, document)
 	return err
@@ -1153,6 +1227,7 @@ func baseStatus(application *v1beta1.Application) v1beta1.ApplicationStatus {
 		Applied:          application.Status.Applied,
 		Upgrade:          application.Status.Upgrade,
 		PreviousApplied:  application.Status.PreviousApplied,
+		UpgradeHold:      application.Status.UpgradeHold,
 		Rollback:         application.Status.Rollback,
 		Drift:            append([]v1beta1.DriftEntry(nil), application.Status.Drift...),
 		Resources:        application.Status.Resources,

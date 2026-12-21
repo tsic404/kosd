@@ -73,6 +73,9 @@ func (f fixedDeclarations) AppInstall(_, appID string) (access.AppInstall, bool)
 // fixedObjects answers kernel-object reads from a fixed list.
 type fixedObjects struct {
 	applications []map[string]any
+	// getErr fails every object read, which is what an unreachable API server
+	// looks like to a policy that has to resolve an owner.
+	getErr error
 	// onList runs when the object source is asked for the list, which is the
 	// point a handshake has read its install snapshot but not yet stored the
 	// token.
@@ -93,6 +96,9 @@ func (f fixedObjects) List(context.Context, controlplane.ObjectType, string) ([]
 
 // Get implements controlplane.ObjectSource.
 func (f fixedObjects) Get(_ context.Context, _ controlplane.ObjectType, namespace, name string) (controlplane.ObservedObject, error) {
+	if f.getErr != nil {
+		return controlplane.ObservedObject{}, f.getErr
+	}
 	for _, application := range f.applications {
 		metadata, _ := application["metadata"].(map[string]any)
 		if metadata["name"] == name && metadata["namespace"] == namespace {

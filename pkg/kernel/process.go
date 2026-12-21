@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/transport"
 
 	"github.com/tsic404/kos-sdk/manifest"
 
@@ -43,6 +44,7 @@ import (
 	"github.com/tsic404/kosd/pkg/settings"
 	terminalpkg "github.com/tsic404/kosd/pkg/terminal"
 	"github.com/tsic404/kosd/pkg/upgrade"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 	"github.com/tsic404/kosd/pkg/write"
 	"github.com/tsic404/kosd/pkg/writeexec"
 )
@@ -82,6 +84,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		return nil, err
 	}
+	restConfig.WrapTransport = transport.Wrappers(restConfig.WrapTransport, reference.WrapTransport)
 	dynamicClient, err := dynamic.NewForConfig(restConfig)
 	if err != nil {
 		return nil, fmt.Errorf("build kubernetes client: %w", err)
@@ -98,6 +101,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		return nil, fmt.Errorf("build run kernel client: %w", err)
 	}
+	credentialSeams := newInstallationCredentialSeams(namespace, dynamicClient, kubeClient, logger)
 	switch options.ControllerRuntimeMode {
 	case "", ControllerRuntimeExternal:
 	default:
@@ -209,13 +213,14 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// installer the loops build from their own config, so the definition
 	// source belongs there (ADR-046).
 	componentInstaller := &extension.Installer{
-		Dynamic:   dynamicClient,
-		Namespace: namespace,
-		Resources: resources,
-		Artifacts: artifacts,
-		Status:    kernelWriter,
-		Admission: kubeClient,
-		Webhook:   webhookOf(endpoint),
+		Dynamic:       dynamicClient,
+		Namespace:     namespace,
+		Resources:     resources,
+		Artifacts:     artifacts,
+		Status:        kernelWriter,
+		Admission:     kubeClient,
+		Webhook:       webhookOf(endpoint),
+		ConsoleOrigin: options.ConsoleOrigin,
 	}
 	upgrades := upgrade.New(upgrade.Config{
 		Store: store,
@@ -234,12 +239,21 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Log:        logger,
 	})
 	catalogueService := catalogue.New(projection, dynamicClient)
+	// The catalogue offer records and the instance action receipts share the
+	// control-plane database with the audit trail, so the catalogue sync and
+	// the confirmations order against the same store (KOSD-C-141).
+	offerLedger := identity.OfferLedger{Store: store}
+	receiptLedger := identity.ReceiptLedger{Store: store}
+	catalogueService.Offers = offerLedger
 	controllers := extension.NewControllerSet(extension.DefaultFailureThreshold)
 	// The stop judgement reads the same in-flight count the loops maintain, so
 	// a stopping component never reports stopped while a round still runs
 	// (KOSD-C-111).
 	runtimeManager.inFlight = controllers.InFlight
 	owner := firstOwnerName(ctx, store)
+	// The C-130 asset readiness observer probes splitter pods directly outside
+	// the application reconcile loop (KOSD-C-130).
+	assetObserver := windowrouting.NewClusterAssetObserver(kubeClient, nil, time.Now)
 	loops, err := newKernelLoops(loopConfig{
 		Dynamic:             dynamicClient,
 		Namespace:           namespace,
@@ -261,6 +275,8 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		MigrationImage:      options.MigrationImage,
 		Changes:             changes,
 		Owner:               owner,
+		ConsoleOrigin:       options.ConsoleOrigin,
+		AssetObserver:       assetObserver,
 		Logger:              logger,
 	})
 	if err != nil {
@@ -329,7 +345,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Logs:        controlplane.NewClusterLogs(kubeClient),
 		// Channel credentials are the control plane's own Secret: the executor
 		// identity never sees them (KOSD-C-14, NOTIFY-C-5).
-		ChannelCredentials: credential.ClusterCredentials{Kube: kubeClient, Namespace: namespace},
+		ChannelCredentials: credentialSeams.Store,
 		Terminal: controlplane.TerminalConfig{
 			Console:     identity.TerminalSessions{Service: accounts, Store: store},
 			Audit:       identity.TerminalAuditTrail{Store: store},
@@ -347,20 +363,34 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}
 
 	settingsService := settings.New(projection, store, settings.Config{Auditor: trail})
+	// The app-center instance action projection is ready only when this build
+	// registered the six v1 routes and the contribution declares them
+	// (APPSTORE-C-87).
+	instanceActionRoutes := map[string]bool{}
+	for _, route := range extension.InstanceActionRoutePrototypes() {
+		instanceActionRoutes[route] = true
+	}
 	pagesService := panel.New(projection, panel.Config{
-		Dynamic:      dynamicClient,
-		Audit:        store,
-		Banners:      banner,
-		Catalogue:    catalogueService,
-		Applications: func() []manifest.AppManifest { return panel.WindowApplications(projection.Apps()) },
-		Artifacts:    artifacts,
-		Preflights:   upgrades,
-		Settings:     settingsService,
-		Members:      memberSource{store: store},
-		Terminal:     domain,
-		NotificationSecrets: credential.SecretSource{Channels: credential.ClusterChannels{
-			Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace,
-		}},
+		Dynamic:         dynamicClient,
+		Audit:           store,
+		Banners:         banner,
+		Catalogue:       catalogueService,
+		Applications:    func() []manifest.AppManifest { return panel.WindowApplications(projection.Apps()) },
+		Artifacts:       artifacts,
+		Preflights:      upgrades,
+		Settings:        settingsService,
+		Members:         memberSource{store: store},
+		Terminal:        domain,
+		InstanceActions: panel.AppCenterInstanceActions{Routes: instanceActionRoutes},
+		RowProjector: panel.AppCenterRowProjector{
+			Source:     controlplane.NewClusterSource(dynamicClient),
+			Authorizer: authorizer,
+			Offers:     offerLedger,
+		},
+		// The installation-scoped reads belong to the namespace this process
+		// runs in; a non-default installation must read its own objects
+		// (KOSD-C-140).
+		NotificationSecrets: credentialSeams.Page,
 	})
 	appsService := apps.New(projection)
 	settingsAPI := settings.NewAPI(settingsService).Handler()
@@ -368,11 +398,21 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	pagesAPI := pages.NewAPI(pagesService, authorizer)
 	appsAPI := apps.NewAPI(appsService).Handler()
 	upgradesAPI := upgrade.NewAPI(upgrades).Handler()
-	instancesAPI := instance.NewAPI(instance.New(instance.Config{
+	instanceService := instance.New(instance.Config{
 		Source:     controlplane.NewClusterSource(dynamicClient),
 		Authorizer: authorizer,
 		Changes:    changes,
-	})).Handler()
+		Receipts:   receiptLedger,
+		Offers:     offerLedger,
+		Terminal:   reference.AuditTerminal{Path: options.AuditLogPath},
+		// The preview key ring and the installation identity belong to the
+		// namespace this process runs in (KOSD-C-140).
+		PreviewRefs:  installationPreviewRefs(namespace, kubeClient),
+		Dynamic:      dynamicClient,
+		Installation: namespace,
+	})
+	loops.config.ReceiptRecovery = instanceService.RecoverPending
+	instancesAPI := instance.NewAPI(instanceService).Handler()
 	shell := http.NewServeMux()
 	shell.Handle("/api/v1/settings", settingsAPI)
 	shell.Handle("/api/v1/settings/", settingsAPI)
@@ -446,12 +486,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// (KOSD-C-112 to KOSD-C-114). A configured entry that cannot serve leaves
 	// every delivery without an input, so its failure reaches the process exit
 	// path instead of staying a log line.
-	credentialFailure := startCredentialEntry(ctx, options, &credential.Handler{
-		Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: namespace},
-		Channels: credential.ClusterChannels{Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace},
-		Ledger:   credential.SecretLedger{Kube: kubeClient, Namespace: namespace},
-		Log:      logger,
-	}, logger)
+	credentialFailure := startCredentialEntry(ctx, options, credentialSeams.Entry, logger)
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -687,6 +722,49 @@ func clusterConfig(kubeconfig string) (*rest.Config, error) {
 		config.Burst = controlPlaneBurst
 	}
 	return config, nil
+}
+
+// installationCredentialSeams binds every control-plane credential path of one
+// installation to the namespace it runs in: the channel credential store the
+// notification write path saves through, the page read, and the private
+// delivery entry's approvals, channel read and attempt ledger (KOSD-C-113,
+// KOSD-C-114, KOSD-C-140).
+type installationCredentialSeams struct {
+	Store credential.ClusterCredentials
+	Page  credential.SecretSource
+	Entry *credential.Handler
+}
+
+// newInstallationCredentialSeams builds those seams over one installation
+// namespace so a save, a page read and a delivery read cannot target different
+// records.
+func newInstallationCredentialSeams(namespace string, dynamicClient dynamic.Interface, kubeClient kubernetes.Interface, logger *slog.Logger) installationCredentialSeams {
+	return installationCredentialSeams{
+		Store: credential.ClusterCredentials{Kube: kubeClient, Namespace: namespace},
+		Page:  installationSecrets(namespace, dynamicClient, kubeClient),
+		Entry: &credential.Handler{
+			Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: namespace},
+			Channels: credential.ClusterChannels{Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace},
+			Ledger:   credential.SecretLedger{Kube: kubeClient, Namespace: namespace},
+			Log:      logger,
+		},
+	}
+}
+
+// installationSecrets binds the channel credential read to the installation
+// namespace so a non-default installation sees its own Secret.
+func installationSecrets(namespace string, dynamicClient dynamic.Interface, kubeClient kubernetes.Interface) credential.SecretSource {
+	return credential.SecretSource{Channels: credential.ClusterChannels{
+		Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace,
+	}}
+}
+
+// installationPreviewRefs binds the preview key ring and installation identity
+// to the installation namespace.
+func installationPreviewRefs(namespace string, kubeClient kubernetes.Interface) *instance.PreviewRefs {
+	return instance.NewPreviewRefs(
+		instance.ClusterPreviewKeys{Kube: kubeClient, Namespace: namespace},
+		namespace, nil)
 }
 
 // extensionWriterClient builds the executor client the production assembly uses

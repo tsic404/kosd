@@ -33,6 +33,12 @@ const (
 	// the request was judged against, so a version that moved meanwhile is
 	// refused instead of being applied to the wrong state.
 	ActionRollback = "rollback"
+	// ActionRetryUpgrade takes over a spec target a rollback had held back
+	// (KOSD-C-141). The record binds the confirmation, the rollback identity,
+	// the suppressed definition reference and the candidate snapshot; it is
+	// created by the API process on the confirmation and consumed once by the
+	// application reconciler.
+	ActionRetryUpgrade = "retryUpgrade"
 )
 
 // Application actions the control plane performs as a spec write (C-66). They
@@ -67,6 +73,22 @@ const (
 	// ActionRollbackBaselineKey is the rollback record field naming the render
 	// digest of the effective version the preflight judged (C-120).
 	ActionRollbackBaselineKey = "baselineDigest"
+	// ActionRetryConfirmationKey is the retryUpgrade record field naming the
+	// confirmation identifier the confirmation bound (KOSD-C-141).
+	ActionRetryConfirmationKey = "confirmationId"
+	// ActionRetryRollbackKey is the retryUpgrade record field naming the rollback
+	// identity the hold belongs to (KOSD-C-141).
+	ActionRetryRollbackKey = "rollbackId"
+	// ActionRetryDefinitionRefKey is the retryUpgrade record field naming the
+	// suppressed spec definitionRef (KOSD-C-141).
+	ActionRetryDefinitionRefKey = "definitionRef"
+	// ActionRetryCandidateDigestKey is the retryUpgrade record field naming the
+	// package digest of the candidate the confirmation previewed (KOSD-C-141).
+	ActionRetryCandidateDigestKey = "candidateDigest"
+	// ActionRetryBasisKey is the retryUpgrade record field naming the instance
+	// basis digest the confirmation bound and the reconciler re-verifies before
+	// taking over (KOSD-C-141).
+	ActionRetryBasisKey = "basisDigest"
 	// AbandonmentKey holds the abandonment manifest in its record.
 	AbandonmentKey = "abandonment"
 	// actionRecordPrefix and abandonmentPrefix keep both objects inside the KOS
@@ -112,6 +134,15 @@ func ConfirmRecordName(applicationUID, targetDigest string) string {
 func RollbackRecordName(applicationUID, targetDigest, baselineDigest string) string {
 	sum := sha256.Sum256([]byte(targetDigest + "|" + baselineDigest))
 	return actionRecordPrefix + applicationUID + "-" + ActionRollback + "-" + hex.EncodeToString(sum[:6])
+}
+
+// RetryUpgradeRecordName is the name of the record carrying one retryUpgrade
+// action of one rollback hold (KOSD-C-141). The rollback identity is part of
+// the name, so a repeated confirmation of the same hold is idempotent while a
+// confirmation of another hold is another request (C-12).
+func RetryUpgradeRecordName(applicationUID, rollbackID string) string {
+	sum := sha256.Sum256([]byte(rollbackID))
+	return actionRecordPrefix + applicationUID + "-" + ActionRetryUpgrade + "-" + hex.EncodeToString(sum[:6])
 }
 
 // AbandonmentName is the name of the abandonment manifest of one application.

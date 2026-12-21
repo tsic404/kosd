@@ -21,6 +21,7 @@ import (
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/reconcile"
 	"github.com/tsic404/kosd/pkg/state"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -71,6 +72,16 @@ type Reconciler struct {
 	facts  Facts
 	ledger *Ledger
 	lister Lister
+	// Policy judges the deployment's Ingress path capability for HTTP entries
+	// (KOSD-C-130). Nil keeps the pre-C-130 behaviour for assemblies that
+	// configure no window routing.
+	Policy IngressPolicy
+	// Origins records the endpoint reconciler's field of the origin registry
+	// (KOSD-C-130). Nil keeps the route and status only.
+	Origins OriginBinder
+	// Backend reads the HTTP Service each route references (KOSD-C-129). Nil
+	// reads through the cluster writer.
+	Backend BackendSource
 
 	mu         sync.Mutex
 	rebuilt    bool
@@ -129,7 +140,9 @@ func (r *Reconciler) rebuild(ctx context.Context) error {
 	targets := make(map[string]targetState, len(applications))
 	for _, application := range applications {
 		paused, _, _ := unstructured.NestedBool(application.Object, "spec", "paused")
-		targets[application.GetNamespace()+"/"+application.GetName()] = targetState{present: true, paused: paused}
+		targets[application.GetNamespace()+"/"+application.GetName()] = targetState{
+			present: true, paused: paused, uid: string(application.GetUID()),
+		}
 	}
 	entries := make([]Entry, 0, len(endpoints))
 	for _, object := range endpoints {
@@ -146,6 +159,17 @@ func (r *Reconciler) rebuild(ctx context.Context) error {
 	}
 	if err := r.removeUnownedRoutes(ctx, owners); err != nil {
 		return fmt.Errorf("remove unowned routes: %w", err)
+	}
+	if r.Origins != nil {
+		live := make(map[string]bool, len(owners))
+		for _, uid := range owners {
+			if uid != "" {
+				live[uid] = true
+			}
+		}
+		if err := r.Origins.DetachOrphans(ctx, live); err != nil {
+			return fmt.Errorf("release orphaned origin bindings: %w", err)
+		}
 	}
 	r.rebuilt = true
 	r.generation++
@@ -298,6 +322,11 @@ func (r *Reconciler) reconcileEndpoint(ctx context.Context, namespace, name stri
 			if err := r.deleteRoutes(ctx, ref); err != nil {
 				return reconcile.Result{}, err
 			}
+			if entry, ok := r.ledger.Entry(ref); ok {
+				if err := r.clearDeletedBinding(ctx, entry); err != nil {
+					return reconcile.Result{}, err
+				}
+			}
 			r.clearPending(ref)
 			r.clearRefused(ref)
 			return r.settle(ctx, r.ledger.Remove(ref), write.Ref{})
@@ -321,7 +350,7 @@ func (r *Reconciler) reconcileApplication(ctx context.Context, namespace, name s
 		return reconcile.Result{}, err
 	default:
 		paused, _, _ := unstructured.NestedBool(object.Object, "spec", "paused")
-		targets[key] = targetState{present: true, paused: paused}
+		targets[key] = targetState{present: true, paused: paused, uid: string(object.GetUID())}
 	}
 	objects, err := r.lister.List(ctx, "Endpoint", namespace)
 	if err != nil {
@@ -381,8 +410,22 @@ func (r *Reconciler) settle(ctx context.Context, refs []write.Ref, request write
 		}
 		object, err := r.writer.Get(ctx, ref)
 		if apierrors.IsNotFound(err) {
-			// The peer's own deletion round removes its route objects; this
-			// path only releases the keys it held.
+			// The endpoint disappeared while the ledger still held it: remove
+			// its route before releasing the binding and keys it held.
+			if err := r.deleteRoutes(ctx, ref); err != nil {
+				r.keepPending(ref)
+				if ref.Key() == request.Key() {
+					requestErr = err
+				}
+				continue
+			}
+			if err := r.clearDeletedBinding(ctx, entry); err != nil {
+				r.keepPending(ref)
+				if ref.Key() == request.Key() {
+					requestErr = err
+				}
+				continue
+			}
 			r.clearPending(ref)
 			queue = append(queue, r.ledger.Remove(ref)...)
 			continue
@@ -415,6 +458,8 @@ type targetState struct {
 	present bool
 	// paused reports whether the application carries the stop marker.
 	paused bool
+	// uid is the application's identity when it exists.
+	uid string
 }
 
 // entry describes one stored endpoint: its shape, its attribution, whether its
@@ -434,6 +479,7 @@ func (r *Reconciler) entry(ctx context.Context, object *unstructured.Unstructure
 	}
 	entry.TargetMissing = !target.present
 	entry.TargetPaused = target.paused
+	entry.TargetUID = target.uid
 	certificate, err := r.certificateState(ctx, entry)
 	if err != nil {
 		return Entry{}, err
@@ -460,7 +506,7 @@ func (r *Reconciler) targetState(ctx context.Context, namespace, app string, tar
 		return targetState{}, err
 	}
 	paused, _, _ := unstructured.NestedBool(object.Object, "spec", "paused")
-	return targetState{present: true, paused: paused}, nil
+	return targetState{present: true, paused: paused, uid: string(object.GetUID())}, nil
 }
 
 // settleOne applies the route object and then the status of one endpoint, so a
@@ -468,8 +514,52 @@ func (r *Reconciler) targetState(ctx context.Context, namespace, app string, tar
 // condition that claims the desired state is applied (C-06, C-07, C-43).
 func (r *Reconciler) settleOne(ctx context.Context, object *unstructured.Unstructured, entry Entry) (reconcile.Result, error) {
 	conflicts := r.ledger.Conflicts(entry.Ref)
-	routeErr := r.syncRoute(ctx, object, entry, entry.Invalid == nil && len(conflicts) == 0)
-	if err := r.writeStatus(ctx, object, entry, conflicts, routeErr); err != nil {
+	admitted := entry.Invalid == nil && len(conflicts) == 0
+	backend := r.observeBackend(ctx, entry)
+	var (
+		class     string
+		policyErr error
+	)
+	if admitted && r.Policy != nil && isHTTPShape(entry.Spec.Kind) {
+		class, policyErr = r.Policy.Class(ctx, object, entry.Spec)
+	}
+	publish := admitted && policyErr == nil
+	var routeErr error
+	// KOSD-C-130 requires the origin binding to be recorded before the route
+	// is published, so an unbound route can never expose a window origin.
+	if publish && isHTTPShape(entry.Spec.Kind) && r.Origins != nil && !entry.TargetMissing {
+		if err := r.Origins.Bind(ctx, object, entry.Spec, entry.TargetUID); err != nil {
+			routeErr = err
+			publish = false
+		}
+	}
+	syncErr := r.syncRoute(ctx, object, entry, publish, class)
+	if routeErr == nil {
+		routeErr = syncErr
+	}
+	if publish && routeErr == nil && isHTTPShape(entry.Spec.Kind) && r.Origins != nil && !entry.TargetMissing {
+		if err := r.recordPublished(ctx, object, entry); err != nil {
+			routeErr = err
+		}
+	}
+	if publish && routeErr == nil && isHTTPShape(entry.Spec.Kind) && r.Origins != nil && entry.EndpointUID != "" {
+		keepOrigin := ""
+		if entry.Spec.Kind == v1beta1.EndpointKindHTTPHost {
+			keepOrigin, _ = windowrouting.OriginForHost(entry.Spec.Host)
+		}
+		if err := r.Origins.Detach(ctx, entry.EndpointUID, keepOrigin); err != nil {
+			routeErr = err
+		}
+	}
+	// A binding is only cleared after the old host route is confirmed
+	// unpublished: either the route was removed in this round or it never
+	// existed.
+	if !publish && syncErr == nil && isHTTPShape(entry.Spec.Kind) && r.Origins != nil {
+		if err := r.Origins.Unbind(ctx, entry.Spec, entry.EndpointUID); err != nil && routeErr == nil {
+			routeErr = err
+		}
+	}
+	if err := r.writeStatus(ctx, object, entry, conflicts, routeErr, backend, policyErr); err != nil {
 		return reconcile.Result{}, err
 	}
 	var denied *write.Denied
@@ -493,10 +583,38 @@ func (r *Reconciler) settleOne(ctx context.Context, object *unstructured.Unstruc
 	}
 }
 
+// recordPublished records the Ingress UID after the route was written
+// (KOSD-C-130). The binder preserves every loader-owned field and only updates
+// the binding of an existing claim.
+func (r *Reconciler) recordPublished(ctx context.Context, object *unstructured.Unstructured, entry Entry) error {
+	if r.writer == nil {
+		return nil
+	}
+	ingress, err := r.writer.Get(ctx, routeRef(RouteIngress, entry.Ref.Namespace, entry.Ref.Name))
+	if err != nil {
+		return fmt.Errorf("read published ingress %s: %w", entry.Ref.Name, err)
+	}
+	return r.Origins.Published(ctx, object, string(ingress.GetUID()))
+}
+
+// clearDeletedBinding releases the origin binding after the deleted endpoint's
+// route was confirmed removed (KOSD-C-130).
+func (r *Reconciler) clearDeletedBinding(ctx context.Context, entry Entry) error {
+	if r.Origins == nil || entry.Invalid != nil || entry.EndpointUID == "" {
+		return nil
+	}
+	return r.Origins.Unbind(ctx, entry.Spec, entry.EndpointUID)
+}
+
+// isHTTPShape reports the two shapes KOSD-C-129 gives an HTTP backend Service.
+func isHTTPShape(kind v1beta1.EndpointKind) bool {
+	return kind == v1beta1.EndpointKindHTTPHost || kind == v1beta1.EndpointKindHTTPPath
+}
+
 // writeStatus settles the two status axes of an endpoint: Reconciled follows
 // admission and the route write, and the failure condition names what blocks it
 // (C-07).
-func (r *Reconciler) writeStatus(ctx context.Context, object *unstructured.Unstructured, entry Entry, conflicts []Conflict, routeErr error) error {
+func (r *Reconciler) writeStatus(ctx context.Context, object *unstructured.Unstructured, entry Entry, conflicts []Conflict, routeErr error, backend BackendObservation, policyErr error) error {
 	conditions, err := conditionsOf(object)
 	if err != nil {
 		return err
@@ -517,6 +635,19 @@ func (r *Reconciler) writeStatus(ctx context.Context, object *unstructured.Unstr
 		message := conflictMessage(conflicts)
 		status.Conditions = state.Set(conditions, state.Failure(ConditionConflict, generation, ReasonConflict, message))
 		status.Conditions = state.Set(status.Conditions, state.Blocked(generation, ReasonConflict, message))
+		status.Health.State = v1beta1.HealthStateUnavailable
+	case backend.State == BackendServiceMissing:
+		status.Conditions = state.Set(conditions, state.Blocked(generation, ReasonBackendServiceMissing, backend.Message))
+		status.Health.State = v1beta1.HealthStateUnavailable
+	case backend.State == BackendPortMissing:
+		status.Conditions = state.Set(conditions, state.Blocked(generation, ReasonBackendPortMissing, backend.Message))
+		status.Health.State = v1beta1.HealthStateUnavailable
+	case backend.State == BackendUnobserved:
+		status.Conditions = state.Set(conditions, state.Unobserved(generation, backend.Message))
+		status.Health.State = v1beta1.HealthStateUnknown
+	case policyErr != nil:
+		message := policyErr.Error()
+		status.Conditions = state.Set(conditions, state.Blocked(generation, ReasonAppOriginPathPolicyUnsupported, message))
 		status.Health.State = v1beta1.HealthStateUnavailable
 	case routeErr != nil:
 		message := routeErr.Error()

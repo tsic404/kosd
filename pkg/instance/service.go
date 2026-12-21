@@ -13,6 +13,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
@@ -21,6 +22,7 @@ import (
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -48,6 +50,26 @@ type Config struct {
 	// Changes reads the instance change records (C-123); nil leaves the
 	// history unreadable, which the route reports instead of an empty list.
 	Changes change.Store
+	// Receipts keeps the instance action receipts (C-123, KOSD-C-141); nil
+	// makes the confirmations report an unavailable receipt store.
+	Receipts change.ReceiptStore
+	// Offers keeps the catalogue offer records (KOSD-C-141); nil makes the
+	// upgrade preflight and confirmation report an unavailable offer store.
+	Offers change.OfferStore
+	// Terminal reports the running kernel's authoritative terminal record of a
+	// storage request (KOSD-C-101, KOSD-C-141); nil keeps a pending receipt
+	// unknown instead of guessing whether the write landed.
+	Terminal reference.Terminal
+	// PreviewRefs signs and verifies the preview references (KOSD-C-140); nil
+	// makes a preflight that would issue one report an unavailable key ring.
+	PreviewRefs *PreviewRefs
+	// Installation is the installation identity bound into every preview
+	// reference payload (KOSD-C-140).
+	Installation string
+	// Dynamic writes the confirmation targets: the conditional spec update,
+	// the retryUpgrade action record and the uninstall delete. nil makes the
+	// confirmations report an unavailable write surface.
+	Dynamic dynamic.Interface
 	// Now supplies the read clock; defaults to time.Now.
 	Now func() time.Time
 }
@@ -55,19 +77,31 @@ type Config struct {
 // Service answers the per-instance reads over one cluster source and the
 // control-plane database.
 type Service struct {
-	source     controlplane.ObjectSource
-	authorizer controlplane.Authorizer
-	changes    change.Store
-	now        func() time.Time
+	source       controlplane.ObjectSource
+	authorizer   controlplane.Authorizer
+	changes      change.Store
+	receipts     change.ReceiptStore
+	offers       change.OfferStore
+	terminal     reference.Terminal
+	previewRefs  *PreviewRefs
+	installation string
+	dynamic      dynamic.Interface
+	now          func() time.Time
 }
 
 // New builds the service.
 func New(config Config) *Service {
 	service := &Service{
-		source:     config.Source,
-		authorizer: config.Authorizer,
-		changes:    config.Changes,
-		now:        config.Now,
+		source:       config.Source,
+		authorizer:   config.Authorizer,
+		changes:      config.Changes,
+		receipts:     config.Receipts,
+		offers:       config.Offers,
+		terminal:     config.Terminal,
+		previewRefs:  config.PreviewRefs,
+		installation: config.Installation,
+		dynamic:      config.Dynamic,
+		now:          config.Now,
 	}
 	if service.now == nil {
 		service.now = time.Now
@@ -285,21 +319,32 @@ func (s *Service) instance(ctx context.Context, namespace, name string) (control
 // the config structure only to redact sensitive fields, so an absent definition
 // redacts nothing it cannot name.
 func (s *Service) definition(ctx context.Context, name string) (*v1beta1.ApplicationDefinition, error) {
+	_, definition, found, err := s.readDefinition(ctx, name)
+	if err != nil || !found {
+		return nil, err
+	}
+	return definition, nil
+}
+
+// readDefinition reads one definition object and decodes it, keeping the
+// object's labels and UID with the decoded spec (KOSD-C-141). A missing
+// definition is reported as not found, not as an error.
+func (s *Service) readDefinition(ctx context.Context, name string) (*unstructured.Unstructured, *v1beta1.ApplicationDefinition, bool, error) {
 	if name == "" {
-		return nil, nil
+		return nil, nil, false, nil
 	}
 	observed, err := s.source.Get(ctx, definitionType, "", name)
 	if err != nil {
 		if isNotFound(err) {
-			return nil, nil
+			return nil, nil, false, nil
 		}
-		return nil, err
+		return nil, nil, false, err
 	}
 	definition := &v1beta1.ApplicationDefinition{}
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(observed.Object, definition); err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
-	return definition, nil
+	return &unstructured.Unstructured{Object: observed.Object}, definition, true, nil
 }
 
 // endpoints lists the endpoints of one namespace and reads what the uninstall

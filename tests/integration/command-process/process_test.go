@@ -45,6 +45,7 @@ func TestProcessServesProbeAndGuardsTheAPI(t *testing.T) {
 		"-database", database,
 		"-address", address,
 	)
+	command.Env = append(os.Environ(), "KOSD_CONSOLE_ORIGIN="+harness.ConsoleOrigin)
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
@@ -243,6 +244,7 @@ func TestProcessInstallsPackagesFromItsDirectory(t *testing.T) {
 		"-address", address,
 		"-packages", packages,
 	)
+	command.Env = append(os.Environ(), "KOSD_CONSOLE_ORIGIN="+harness.ConsoleOrigin)
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output

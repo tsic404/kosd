@@ -16,6 +16,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/extension"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 )
 
 // ExtensionState runs one install pass over the components in the cluster.
@@ -48,12 +49,14 @@ func (c *Cluster) ExtensionStateWith(t *testing.T, artifacts extension.ArtifactS
 // ExtensionInstaller returns the install pipeline over this cluster.
 func (c *Cluster) ExtensionInstaller(artifacts extension.ArtifactSource) *extension.Installer {
 	return &extension.Installer{
-		Dynamic:   c.Dynamic,
-		Resources: c.Resources(),
-		Artifacts: artifacts,
-		Status:    c.Writer(),
-		Admission: c.Kube,
-		Webhook:   c.webhook,
+		Dynamic:       c.Dynamic,
+		Resources:     c.Resources(),
+		Artifacts:     artifacts,
+		Status:        c.Writer(),
+		Admission:     c.Kube,
+		Webhook:       c.webhook,
+		ConsoleOrigin: ConsoleOrigin,
+		Claims:        windowrouting.ClusterClaimStore{Kube: c.Kube, Namespace: api.SystemNamespace},
 	}
 }
 

@@ -35,6 +35,7 @@ import (
 	"github.com/tsic404/kosd/pkg/reconcile"
 	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/volume"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -101,9 +102,19 @@ type loopConfig struct {
 	// Owner is the global Owner's username; an empty value leaves the restore
 	// preflight without its Owner exemption (C-59, C-60).
 	Owner string
+	// ConsoleOrigin is the validated KOSD_CONSOLE_ORIGIN of this deployment
+	// (KOSD-C-130). Empty leaves new App contributions inactive.
+	ConsoleOrigin string
 	// Changes receives the instance change records the application loop writes
 	// (C-123); nil keeps no history.
 	Changes change.Recorder
+	// AssetObserver reads the splitter readiness observations the C-130 window
+	// assembly needs; nil keeps the application loop without the injection.
+	AssetObserver windowrouting.AssetObserver
+	// ReceiptRecovery settles pending instance action receipts from the
+	// authoritative terminal record (KOSD-C-123, KOSD-C-141); nil leaves
+	// recovery to the request paths.
+	ReceiptRecovery func(context.Context) error
 	// Logger records the loops' failures.
 	Logger *slog.Logger
 }
@@ -116,6 +127,18 @@ func (c loopConfig) systemNamespace() string {
 	return api.SystemNamespace
 }
 
+// windowRoutingReader reads ConfigMap/kosd-window-routing from the installation
+// namespace the install command renders it into (KOSD-C-130).
+func (c loopConfig) windowRoutingReader() windowrouting.ClusterRoutingReader {
+	return windowrouting.ClusterRoutingReader{Kube: c.Kube, Namespace: c.systemNamespace()}
+}
+
+// windowClaimStore reads ConfigMap/kosd-app-origins from the installation
+// namespace the install command renders it into (KOSD-C-130).
+func (c loopConfig) windowClaimStore() windowrouting.ClusterClaimStore {
+	return windowrouting.ClusterClaimStore{Kube: c.Kube, Namespace: c.systemNamespace()}
+}
+
 // kernelLoops runs every kernel reconcile subject and the two periodic jobs the
 // deployment owns: the install pass that refreshes the projection and the
 // catalogue sync that writes application definitions (KOSD-C-03, KOSD-C-24).
@@ -126,6 +149,14 @@ type kernelLoops struct {
 	// application is the application reconciler, kept so the process assembly
 	// can be checked without running a round (C-19).
 	application *app.Controller
+	// endpoint is the endpoint reconciler, kept so the process assembly can be
+	// checked without running a round (KOSD-C-43, KOSD-C-130).
+	endpoint *endpoint.Reconciler
+	// windowRouting and windowClaims are the readers the application reconciler
+	// was assembled with, kept so the process assembly can be checked without a
+	// round (KOSD-C-130).
+	windowRouting windowrouting.ClusterRoutingReader
+	windowClaims  windowrouting.ClusterClaimStore
 	// hosted records the controller contributions the set holds, keyed by
 	// component object name, with the signature of the set it was built from.
 	// The install pass compares a fresh signature so a changed declaration
@@ -181,6 +212,8 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 	// The loop's own config is the copy installLoop reads, so the gate has to be
 	// written there, not only into the by-value local.
 	loops.config.References = gate
+	loops.windowRouting = config.windowRoutingReader()
+	loops.windowClaims = config.windowClaimStore()
 	application := app.NewController(
 		app.NewWriterStore(config.Writer),
 		app.Options{
@@ -191,6 +224,10 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 			// C-101).
 			References: gate,
 			Changes:    config.Changes,
+			// C-130 splitter injection and AppAssetsReady observation.
+			WindowRouting: loops.windowRouting,
+			WindowClaims:  loops.windowClaims,
+			AssetObserver: config.AssetObserver,
 		},
 	)
 	if !application.ReferencesInstalled() {
@@ -213,6 +250,18 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 	// The endpoint reconciler observes its own class and the applications its
 	// routes point at (KOSD-C-43, KOSD-C-45).
 	endpointReconciler := endpoint.NewReconciler(config.Writer, endpointFacts{catalogue: capabilities})
+	if config.Kube != nil {
+		claimStore := config.windowClaimStore()
+		observed := windowrouting.DynamicObservedSource{Dynamic: config.Dynamic}
+		endpointReconciler.Policy = endpoint.WindowPolicy{
+			Claims:   claimStore,
+			Routing:  config.windowRoutingReader(),
+			Classes:  observed,
+			Observed: observed,
+		}
+		endpointReconciler.Origins = endpoint.WindowOriginBinder{Store: claimStore}
+	}
+	loops.endpoint = endpointReconciler
 	endpoints, err := loops.register("Endpoint", endpointReconciler)
 	if err != nil {
 		return nil, err
@@ -293,6 +342,8 @@ func (l *kernelLoops) run(ctx context.Context) {
 		l.installLoop,
 		l.sweepLoop,
 		l.catalogueLoop,
+		l.assetObserveLoop,
+		l.receiptRecoveryLoop,
 	} {
 		running.Add(1)
 		go func() {
@@ -308,21 +359,26 @@ func (l *kernelLoops) run(ctx context.Context) {
 // the component release needs (C-101, C-102) and the definition source the
 // readiness gate reads (ADR-046).
 func (l *kernelLoops) installInstaller() *extension.Installer {
-	return &extension.Installer{
-		Dynamic:     l.config.Dynamic,
-		Namespace:   l.config.systemNamespace(),
-		Resources:   l.config.Resources,
-		Artifacts:   l.config.Artifacts,
-		Status:      l.config.Writer,
-		Admission:   l.config.Kube,
-		Webhook:     l.config.Webhook,
-		Controllers: l.config.Controllers,
-		References:  l.config.References,
-		Definitions: l.config.Definitions,
-		Readiness:   l.config.Readiness,
-		Publish:     l.config.Projection.Publish,
-		Log:         l.config.Logger,
+	installer := &extension.Installer{
+		Dynamic:       l.config.Dynamic,
+		Namespace:     l.config.systemNamespace(),
+		Resources:     l.config.Resources,
+		Artifacts:     l.config.Artifacts,
+		Status:        l.config.Writer,
+		Admission:     l.config.Kube,
+		Webhook:       l.config.Webhook,
+		Controllers:   l.config.Controllers,
+		References:    l.config.References,
+		Definitions:   l.config.Definitions,
+		Readiness:     l.config.Readiness,
+		Publish:       l.config.Projection.Publish,
+		ConsoleOrigin: l.config.ConsoleOrigin,
+		Log:           l.config.Logger,
 	}
+	if l.config.Kube != nil {
+		installer.Claims = l.config.windowClaimStore()
+	}
+	return installer
 }
 
 // installLoop runs the extension install pass and publishes what it produced. A
@@ -520,6 +576,108 @@ func (l *kernelLoops) syncCatalogue(ctx context.Context) {
 	}
 	if err := l.config.Catalogue.Sync(ctx); err != nil {
 		l.config.Logger.Error("catalogue sync failed", "error", err)
+	}
+}
+
+// assetObserveLoop refreshes the C-130 splitter readiness observations of the
+// same-origin window applications the authoritative origin registry binds,
+// outside the application reconcile loop (KOSD-C-130). Each round replaces the
+// stored observation of every bound application.
+const assetObserveInterval = 10 * time.Second
+
+// receiptRecoveryInterval bounds how long a pending confirmation whose write
+// ended while the consumer was gone stays blocked before the kernel settles it
+// from the authoritative terminal record (KOSD-C-123, KOSD-C-141).
+const receiptRecoveryInterval = 10 * time.Second
+
+// receiptRecoveryLoop settles persisted pending receipts whose write terminal
+// is already known, so an expired preview reference, a restart or an ended
+// session never keeps the instance or its catalogue offer blocked.
+func (l *kernelLoops) receiptRecoveryLoop(ctx context.Context) {
+	if l.config.ReceiptRecovery == nil {
+		return
+	}
+	ticker := time.NewTicker(receiptRecoveryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := l.config.ReceiptRecovery(ctx); err != nil {
+				l.config.Logger.Error("instance receipt recovery failed", "error", err)
+			}
+		}
+	}
+}
+
+func (l *kernelLoops) assetObserveLoop(ctx context.Context) {
+	if l.config.AssetObserver == nil {
+		return
+	}
+	ticker := time.NewTicker(assetObserveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			l.observeWindowApplications(ctx)
+		}
+	}
+}
+
+// observeWindowApplications reads the routing snapshot and the origin claims,
+// then probes each bound application's splitter pods.
+func (l *kernelLoops) observeWindowApplications(ctx context.Context) {
+	observer, ok := l.config.AssetObserver.(*windowrouting.ClusterAssetObserver)
+	if !ok || observer == nil || l.config.Kube == nil {
+		return
+	}
+	routing, err := l.config.windowRoutingReader().Read(ctx)
+	if err != nil {
+		if !errors.Is(err, windowrouting.ErrRoutingMissing) && !errors.Is(err, windowrouting.ErrRoutingInvalid) {
+			l.config.Logger.Error("window routing read failed", "error", err)
+		}
+		return
+	}
+	claims, err := l.config.windowClaimStore().Read(ctx)
+	if err != nil {
+		if errors.Is(err, windowrouting.ErrClaimsMissing) {
+			return
+		}
+		l.config.Logger.Error("window origin claims read failed", "error", err)
+		return
+	}
+	if l.config.Dynamic == nil {
+		return
+	}
+	applications, err := l.config.Dynamic.Resource(schema.GroupVersionResource{
+		Group:    api.Group,
+		Version:  v1beta1.Version,
+		Resource: "applications",
+	}).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		l.config.Logger.Error("application list failed", "error", err)
+		return
+	}
+	byUID := map[string]struct{ namespace, name string }{}
+	for index := range applications.Items {
+		object := &applications.Items[index]
+		byUID[string(object.GetUID())] = struct{ namespace, name string }{
+			namespace: object.GetNamespace(),
+			name:      object.GetName(),
+		}
+	}
+	for _, claim := range claims.Claims {
+		if claim.Binding == nil || claim.Binding.ApplicationUID == "" {
+			continue
+		}
+		target, ok := byUID[claim.Binding.ApplicationUID]
+		if !ok {
+			continue
+		}
+		observer.ObserveApplication(ctx, target.namespace, target.name, claim.Binding.ApplicationUID, routing)
 	}
 }
 

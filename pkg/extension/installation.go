@@ -1,6 +1,7 @@
 package extension
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/state"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 )
 
 // Component phases the install pipeline writes (C-28). The seven values keep
@@ -198,7 +200,7 @@ func Evaluate(requests []Request) Assessment {
 // deletion, the dependency fixpoint and class by class loading (C-16, C-17,
 // C-18, C-28). It touches no cluster.
 func EvaluateWith(requests []Request, frameworks []string) Assessment {
-	return EvaluateHeld(requests, frameworks, nil)
+	return EvaluateWithOptions(context.Background(), requests, frameworks, nil, EvaluationOptions{})
 }
 
 // EvaluateHeld evaluates the install requests with the registered contribution
@@ -208,6 +210,29 @@ func EvaluateWith(requests []Request, frameworks []string) Assessment {
 // its own package is unavailable. A nil or empty inventory evaluates every
 // component from its package.
 func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loaded) Assessment {
+	return EvaluateWithOptions(context.Background(), requests, frameworks, held, EvaluationOptions{})
+}
+
+// EvaluationOptions carries the deployment facts the install evaluation needs
+// besides the requests.
+type EvaluationOptions struct {
+	// ConsoleOrigin is the validated KOSD_CONSOLE_ORIGIN of this deployment; an
+	// empty value means unconfigured and no App contribution activates
+	// (KOSD-C-130).
+	ConsoleOrigin string
+	// EnforceAppOrigins applies the KOSD-C-130 activation and uniqueness rules.
+	// Evaluation without a deployment (package tests and install preflights)
+	// keeps the earlier declaration-only projection.
+	EnforceAppOrigins bool
+	// Claims is the authoritative origin claim registry (KOSD-C-130). When set,
+	// App contributions are reconciled against it with CAS before activation,
+	// and a registry that cannot be read activates no App contribution.
+	Claims windowrouting.ClaimStore
+}
+
+// EvaluateWithOptions evaluates the install requests with the deployment facts
+// KOSD-C-130 adds to the install rules.
+func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []string, held map[string]Loaded, options EvaluationOptions) Assessment {
 	ordered := append([]Request(nil), requests...)
 	sort.SliceStable(ordered, func(left, right int) bool {
 		if !ordered[left].Created.Equal(ordered[right].Created) {
@@ -376,6 +401,14 @@ func EvaluateHeld(requests []Request, frameworks []string, held map[string]Loade
 	}
 
 	registry, effective, conflicts := buildRegistry(active)
+	var rejectedApps map[string]bool
+	registry.appOrigins, registry.appBackendOrigins, registry.appInstances, rejectedApps = applyAppOrigins(active, effective, conflicts, options.ConsoleOrigin, options.EnforceAppOrigins)
+	if options.EnforceAppOrigins && options.Claims != nil {
+		registry.appOrigins, registry.appBackendOrigins, registry.appInstances = reconcileAppClaims(
+			ctx, options.Claims, active, effective, conflicts,
+			registry.appOrigins, registry.appBackendOrigins, registry.appInstances, rejectedApps,
+		)
+	}
 	for _, component := range active {
 		result := outcomes[component.name]
 		result.HasEvaluatedDependencies = true
