@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -35,6 +36,7 @@ func runWriteExecutor(args []string) error {
 	namespace := set.String("namespace", api.SystemNamespace, "namespace the installation wrote")
 	packages := set.String("packages", install.PackageDirectory, "directory the installed components' packages are read from")
 	database := set.String("database", install.DatabasePath, "path of the control-plane database this executor reads read-only")
+	outcomeStore := set.String("outcome-store", "", "file retaining executor write outcomes across replacements; defaults next to the database")
 	callerAccount := set.String("caller-account", "", "the only identity admitted as the caller")
 	var applications repeatedFlag
 	set.Var(&applications, "application", "application namespace approved for extension writes; repeatable")
@@ -61,6 +63,14 @@ func runWriteExecutor(args []string) error {
 		return fmt.Errorf("open the control-plane database read-only: %w", err)
 	}
 	defer store.Close()
+	outcomePath := *outcomeStore
+	if outcomePath == "" {
+		outcomePath = filepath.Join(filepath.Dir(*database), "write-outcomes.json")
+	}
+	outcomes, err := writeexec.NewFileOutcomeStore(outcomePath)
+	if err != nil {
+		return fmt.Errorf("open the executor outcome store: %w", err)
+	}
 	artifacts := extension.DirectoryArtifacts{Root: *packages}
 	namespaces := append([]string{*namespace}, applications...)
 	executor := &writeexec.Server{
@@ -72,6 +82,7 @@ func runWriteExecutor(args []string) error {
 		Caller:        tokenReviewer{client: kubeClient},
 		CallerAccount: *callerAccount,
 		Namespaces:    namespaces,
+		Outcomes:      outcomes,
 		Log:           slog.Default(),
 	}
 	mux := http.NewServeMux()

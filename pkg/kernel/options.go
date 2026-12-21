@@ -47,6 +47,9 @@ const (
 	// catalogueSyncInterval bounds how often an installable entry's definition
 	// is written (KOSD-C-24, KOSD-C-03).
 	catalogueSyncInterval = 10 * time.Second
+	// legacyRemovalInterval drives the cutover gate and accepted legacy
+	// removals while the process runs (KOSD-C-128, KOSD-C-138).
+	legacyRemovalInterval = 5 * time.Second
 	// sweepInterval is how often the process lists the kernel objects again.
 	// The kernel has no watch source yet, so a sweep is what hands a new object
 	// to its reconciler; a settled object keeps its own bounded requeue

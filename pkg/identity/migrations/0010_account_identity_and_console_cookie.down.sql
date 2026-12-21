@@ -1,0 +1,12 @@
+DROP INDEX IF EXISTS audit_object_uid;
+ALTER TABLE audit DROP COLUMN object_name;
+ALTER TABLE audit DROP COLUMN object_namespace;
+ALTER TABLE audit DROP COLUMN object_resource;
+ALTER TABLE audit DROP COLUMN object_group;
+ALTER TABLE audit DROP COLUMN object_uid;
+ALTER TABLE audit DROP COLUMN actor_account_id;
+ALTER TABLE audit DROP COLUMN executor;
+DROP INDEX IF EXISTS sessions_cookie_hash;
+ALTER TABLE sessions DROP COLUMN cookie_hash;
+DROP INDEX IF EXISTS users_account_id;
+ALTER TABLE users DROP COLUMN account_id;

@@ -1,0 +1,8 @@
+DROP INDEX legacy_removal_admitted_writes_request_key;
+DROP INDEX legacy_removal_admitted_writes_result_id;
+
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN result_id;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN account_id;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN session_hash;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN request_key;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN create_mode;

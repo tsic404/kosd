@@ -278,6 +278,9 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 		controlplane.WriteError(w, failureFor(err))
 		return
 	}
+	if login.Cookie != "" {
+		SetConsoleSessionCookie(w, login.Cookie)
+	}
 	writeJSON(w, http.StatusOK, loginResponse{Token: login.Token, sessionResponse: sessionOf(login.Session)})
 }
 
@@ -343,6 +346,9 @@ func (a *API) logout(w http.ResponseWriter, r *http.Request) {
 	if err := a.service.Logout(r.Context(), token); err != nil {
 		controlplane.WriteError(w, failureFor(err))
 		return
+	}
+	if a.service.ConsoleSessions() {
+		ClearConsoleSessionCookie(w)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -612,7 +618,10 @@ func (a Authorizer) Decide(ctx context.Context, request controlplane.Request) (c
 		return controlplane.Grant{}, ErrUnauthenticated
 	}
 	if a.Policy == nil {
-		grant := controlplane.Grant{Actor: session.Username}
+		grant := controlplane.Grant{
+			Actor: session.Username, AccountID: session.AccountID,
+			Role: string(session.Role), SessionHash: session.TokenHash(),
+		}
 		switch request.Verb {
 		case controlplane.VerbRead, controlplane.VerbPlan:
 			return grant, nil
@@ -623,6 +632,9 @@ func (a Authorizer) Decide(ctx context.Context, request controlplane.Request) (c
 		return grant, nil
 	}
 	grant, err := a.Policy.Decide(ctx, access.Session{Username: session.Username, Role: session.Role}, request)
+	grant.AccountID = session.AccountID
+	grant.Role = string(session.Role)
+	grant.SessionHash = session.TokenHash()
 	switch {
 	case err == nil:
 		return grant, nil

@@ -3,18 +3,23 @@ package controlplane
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 
 	notification "github.com/tsic404/kos-notification/pkg/notification"
@@ -90,6 +95,16 @@ type Grant struct {
 	// Actor is the local username behind the request; empty when the surface
 	// carries no account identity.
 	Actor string
+	// AccountID is the immutable local account identity behind the actor
+	// (KOSD-C-139).
+	AccountID string
+	// Role is the session role the executor re-verifies for an admitted write
+	// (KOSD-C-104).
+	Role string
+	// SessionHash is the stored digest of the original session token, retained
+	// with the admitted write so recovery after a process replacement can
+	// replay the same stage through the executor (KOSD-C-104, KOSD-C-128).
+	SessionHash string
 	// Owner is the value spec.owner must carry after the write (C-60). Empty
 	// leaves the submitted value alone.
 	Owner string
@@ -170,6 +185,13 @@ type Config struct {
 	// pre-ADR path, which only a read-only or test assembly may use: the
 	// production assembly always wires the executor (KOSD-C-103).
 	ExtensionWriter ExtensionWriter
+	// Ownership records confirmed formal DesktopEntry ownership evidence
+	// (KOSD-C-139); nil records nothing.
+	Ownership OwnershipRecorder
+	// UserWriteAdmission pauses new DesktopEntry user creates, updates and
+	// deletes while the namespace's cutover fence is closed (KOSD-C-128); nil
+	// admits every write.
+	UserWriteAdmission UserWriteAdmission
 	// Controllers projects the status of extension objects whose controller is
 	// unavailable (C-20); nil shows every stored status as observed.
 	Controllers ControllerAvailability
@@ -256,6 +278,9 @@ type Server struct {
 	extensionWriter    ExtensionWriter
 	channelCredentials ChannelCredentialStore
 	channelWrites      keyedMutex
+	ownership          OwnershipRecorder
+	userWriteAdmission UserWriteAdmission
+	userWriteInFlight  sync.Map
 	controllers        ControllerAvailability
 	discoveries        DiscoverySources
 	authorizer         Authorizer
@@ -294,6 +319,8 @@ func New(config Config) (*Server, error) {
 		extensions:         config.Extensions,
 		extensionInstalls:  config.ExtensionInstalls,
 		extensionWriter:    config.ExtensionWriter,
+		ownership:          config.Ownership,
+		userWriteAdmission: config.UserWriteAdmission,
 		controllers:        config.Controllers,
 		discoveries:        config.Discoveries,
 		authorizer:         config.Authorizer,
@@ -360,6 +387,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/resources/{kind}/{name}", s.handleDelete)
 	s.mux.HandleFunc("POST /api/v1/plan-requests", s.handlePlan)
 	s.mux.HandleFunc("POST /api/v1/apply-requests", s.handleApply)
+	s.mux.HandleFunc("GET /api/v1/desktop-entry-write-results/{resultId}", s.handleDesktopEntryWriteResult)
 	s.mux.HandleFunc("POST /api/v1/action-requests", s.handleAction)
 	s.mux.HandleFunc("GET /api/v1/diagnostics/{namespace}/{name}", s.handleDiagnosticsChain)
 	s.mux.HandleFunc("GET /api/v1/diagnostics/{namespace}/{name}/bundle", s.handleDiagnosticsBundle)
@@ -632,19 +660,98 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure)
 		return
 	}
-	grant, failure := s.authorize(r.Context(), VerbCreate, object.Ref, object.Object.Object, nil)
-	if failure != nil {
-		writeError(w, failure)
-		return
-	}
 	// The executor re-verifies the original session, so this context must keep
 	// the request's values; a background parent would drop the token and the
 	// write would be refused as unauthenticated (KOSD-C-104).
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
+	isDesktop := object.Type.Group == DesktopEntryEvidenceGroup && object.Type.Kind == DesktopEntryEvidenceKind
+	createMode := ""
+	direct := false
+	if isDesktop {
+		var modeFailure *Error
+		createMode, direct, modeFailure = desktopEntryCreateMode(r)
+		if modeFailure != nil {
+			writeError(w, modeFailure)
+			return
+		}
+	}
+	requestKey := ""
+	bindingKey := ""
+	if isDesktop && s.userWriteAdmission != nil {
+		sessionGrant, sessionFailure := s.desktopEntrySessionGrant(ctx)
+		if sessionFailure != nil {
+			writeError(w, sessionFailure)
+			return
+		}
+		sessionGrant.Extension = firstNonEmpty(sessionGrant.Extension, s.installFor(object.Type).Identifier)
+		var keyFailure *Error
+		requestKey, bindingKey, keyFailure = s.desktopEntryRequestKeys("create", object.Type, object.Ref, sessionGrant, "", raw, createMode)
+		if keyFailure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "create", keyFailure))
+			return
+		}
+		if record, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, requestKey); failure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "create", failure))
+			return
+		} else if found {
+			s.resumeAdmittedDesktopEntryWrite(ctx, record)
+			record = s.reloadAdmittedRecord(ctx, record)
+			if failure := s.ensureAdmittedCreatesReadable(ctx, []UserWriteRecord{record}); failure != nil {
+				writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "create", failure))
+				return
+			}
+			s.audit(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "create", ResultAccepted)
+			writeJSON(w, http.StatusAccepted, admittedDesktopEntryResponse(record))
+			return
+		}
+		otherMode := "direct"
+		if direct {
+			otherMode = ""
+		}
+		otherKey, otherFailure := s.desktopEntryRequestKey("create", object.Type, object.Ref, sessionGrant, "", raw, otherMode)
+		if otherFailure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "create", otherFailure))
+			return
+		}
+		if _, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, otherKey); failure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "create", failure))
+			return
+		} else if found {
+			changed := &Error{
+				Code:               CodeConflict,
+				Message:            "同一创建请求的创建方式与已受理记录不同，请以原输入查回",
+				Stage:              StageApply,
+				Retryable:          false,
+				RequiresUserAction: true,
+				SideEffects:        SideEffectsNone,
+			}
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "create", changed))
+			return
+		}
+	}
+	grant, failure := s.authorize(ctx, VerbCreate, object.Ref, object.Object.Object, nil)
+	if failure != nil {
+		writeError(w, failure)
+		return
+	}
 	current, err := s.source.Get(ctx, object.Type, object.Ref.Namespace, object.Ref.Name)
 	switch {
 	case err == nil:
+		if direct {
+			// A direct create never adopts an occupied name: the same-path
+			// retry was resolved above, so this is a new request that lost a
+			// synchronous name race (KOSD-C-13, KOSD-C-105).
+			actor := s.actorOfGrant(ctx, grant)
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", (&Error{
+				Code:               CodeObjectExists,
+				Message:            "对象 " + object.Ref.String() + " 已存在，直接创建不能复用或覆盖同名对象",
+				Stage:              StageValidate,
+				RequiresUserAction: true,
+				SideEffects:        SideEffectsNone,
+			}).about(object.Ref)))
+			return
+		}
 		// A repeat of the same create is not a conflict, and this path never
 		// rewrites the object, so the comparison keeps the markers and the
 		// fields the first write materialized (C-02, C-12, C-32, C-67). The
@@ -756,11 +863,158 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
 		return
 	}
-	if failure := s.create(ctx, object); failure != nil {
+	identity := planIdentity([]desiredObject{object})
+	if direct {
+		descriptor, resultID, prepareFailure := s.prepareDesktopEntryAdmission(ctx, object.Type, object.Ref, "create",
+			grant, identity, object.Object.Object, "", "", "", false, createMode, nil)
+		if prepareFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", prepareFailure))
+			return
+		}
+		descriptor.RequestKey = requestKey
+		descriptor.BindingKey = bindingKey
+		lease, failure := s.admitDesktopEntryWriteDescriptor(ctx, object.Type, object.Ref, descriptor)
+		if failure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+			return
+		}
+		if lease == nil {
+			// A surface without the admission seam keeps the direct write
+			// synchronous and has no result record.
+			uid, created, createFailure := s.createTracked(ctx, object)
+			if createFailure != nil {
+				writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", createFailure))
+				return
+			}
+			s.audit(ctx, actor, grant.Extension, object.Ref, "create", ResultAccepted)
+			if created {
+				s.recordDesktopEntryOwnership(ctx, actor, grant, object, string(uid))
+			}
+			writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref)})
+			return
+		}
+		if record, found, readErr := lease.Current(ctx); readErr == nil && found && record.ResultID != "" {
+			resultID = record.ResultID
+		}
+		// The public acceptance is written after the admission and first plan
+		// are durable; the formal storage call runs on the operation context so
+		// the answer can return while that call is still pending (KOSD-C-105).
+		opCtx, opCancel := s.operationContext(r.Context())
+		stageCtx := withUserWriteLease(withUserWriteStageMeta(opCtx, stageMetaForGrant(identity, grant)), lease)
+		s.audit(ctx, actor, grant.Extension, object.Ref, "create", ResultAccepted)
+		writeJSON(w, http.StatusAccepted, writeResponse{
+			Accepted:   true,
+			Ref:        new(object.Ref),
+			ResultPath: desktopEntryResultPath(resultID),
+		})
+		go func() {
+			defer opCancel()
+			current, found, readErr := lease.Current(stageCtx)
+			if readErr == nil && found && (current.FinishedAt != nil || current.Stage == UserWriteStageFailedConfirmed ||
+				current.Stage == UserWriteStageFormalizationConfirmed || current.Stage == UserWriteStageOwnershipConfirmed) {
+				return
+			}
+			if failure := s.judgeReferences(stageCtx, object.Object, nil); failure != nil {
+				s.failDispatchStage(stageCtx, lease, object, "", "", failure)
+				s.audit(stageCtx, actor, grant.Extension, object.Ref, "create", ResultFailed)
+				return
+			}
+			uid, _, createFailure := s.createTracked(stageCtx, object)
+			if createFailure != nil {
+				s.failDispatchStage(stageCtx, lease, object, "", "", createFailure)
+				s.audit(stageCtx, actor, grant.Extension, object.Ref, "create", ResultFailed)
+				return
+			}
+			if _, err := s.settleSuccessfulUserWrite(stageCtx, lease, string(uid)); err != nil {
+				s.log.Error("settle admitted direct create", "object", object.Ref.String(), "error", err)
+			}
+			s.audit(stageCtx, actor, grant.Extension, object.Ref, "create", ResultAccepted)
+		}()
+		return
+	}
+	recovery := &UserWriteRecoveryPlan{
+		PlanIdentity: identity,
+		Object:       object.Object.Object,
+		Actor:        actor,
+		AccountID:    grant.AccountID,
+		Role:         grant.Role,
+		SessionHash:  grant.SessionHash,
+		Extension:    grant.Extension,
+	}
+	placeholder := s.placeholderFor(object, identity)
+	descriptor, _, prepareFailure := s.prepareDesktopEntryAdmission(ctx, object.Type, object.Ref, "create",
+		grant, identity, placeholder.Object, "", "", "", true, "", recovery)
+	if prepareFailure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", prepareFailure))
+		return
+	}
+	descriptor.RequestKey = requestKey
+	descriptor.BindingKey = bindingKey
+	lease, failure := s.admitDesktopEntryWriteDescriptor(ctx, object.Type, object.Ref, descriptor)
+	if failure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+		return
+	}
+	if lease != nil {
+		ctx = withUserWriteLease(ctx, lease)
+		ctx = withUserWriteStageMeta(ctx, stageMetaForGrant(identity, grant))
+		record, found, readErr := lease.Current(ctx)
+		if readErr == nil && found && (record.Stage != UserWriteStagePlaceholderIntent || record.FinishedAt != nil) {
+			// A concurrent admission of the same request already owns this
+			// write: do not stage or formalize the shared record a second time
+			// (KOSD-C-12, KOSD-C-105).
+			s.resumeAdmittedDesktopEntryWrite(ctx, record)
+			record = s.reloadAdmittedRecord(ctx, record)
+			if failure := s.ensureAdmittedCreatesReadable(ctx, []UserWriteRecord{record}); failure != nil {
+				writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+				return
+			}
+			writeJSON(w, http.StatusAccepted, admittedDesktopEntryResponse(record))
+			return
+		}
+		uid, failure := s.stagePlaceholder(ctx, object, identity)
+		if failure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
+			return
+		}
+		// The placeholder is verified readable, so the public acceptance can be
+		// returned before the formalization call (KOSD-C-13, KOSD-C-105).
+		opCtx, opCancel := s.operationContext(r.Context())
+		stageCtx := withUserWriteLease(withUserWriteStageMeta(opCtx, stageMetaForGrant(identity, grant)), lease)
+		s.audit(ctx, actor, grant.Extension, object.Ref, "create", ResultAccepted)
+		writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref)})
+		go func(placeholderUID types.UID) {
+			defer opCancel()
+			current, found, readErr := lease.Current(stageCtx)
+			if readErr == nil && found && (current.FinishedAt != nil || current.Stage == UserWriteStageFailedConfirmed) {
+				return
+			}
+			if failure := s.judgeReferences(stageCtx, object.Object, nil); failure != nil {
+				s.failCreateAtPlaceholder(stageCtx, lease, object, failure)
+				s.audit(stageCtx, actor, grant.Extension, object.Ref, "create", ResultFailed)
+				return
+			}
+			formalUID, _, formalizeFailure := s.materializePlaceholderTracked(stageCtx, object, placeholderUID)
+			if formalizeFailure != nil {
+				s.audit(stageCtx, actor, grant.Extension, object.Ref, "create", ResultFailed)
+				return
+			}
+			if _, err := s.settleSuccessfulUserWrite(stageCtx, lease, string(formalUID)); err != nil {
+				s.log.Error("settle admitted create ownership evidence", "object", object.Ref.String(), "error", err)
+			}
+			s.audit(stageCtx, actor, grant.Extension, object.Ref, "create", ResultAccepted)
+		}(uid)
+		return
+	}
+	uid, created, failure := s.createTracked(ctx, object)
+	if failure != nil {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "create", failure))
 		return
 	}
 	s.audit(ctx, actor, grant.Extension, object.Ref, "create", ResultAccepted)
+	if created {
+		s.recordDesktopEntryOwnership(ctx, actor, grant, object, string(uid))
+	}
 	writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref)})
 }
 
@@ -805,6 +1059,37 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// the request's values (KOSD-C-104).
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
+	precondition := r.Header.Get("If-Match")
+	if precondition == "" {
+		precondition = nestedText(raw, "metadata", "resourceVersion")
+	}
+	requestKey := ""
+	bindingKey := ""
+	preLookedUp := false
+	if object.Type.Group == DesktopEntryEvidenceGroup && object.Type.Kind == DesktopEntryEvidenceKind && s.userWriteAdmission != nil {
+		sessionGrant, sessionFailure := s.desktopEntrySessionGrant(ctx)
+		if sessionFailure != nil {
+			writeError(w, sessionFailure)
+			return
+		}
+		sessionGrant.Extension = firstNonEmpty(sessionGrant.Extension, s.installFor(object.Type).Identifier)
+		key, bound, keyFailure := s.desktopEntryRequestKeys("update", object.Type, object.Ref, sessionGrant, precondition, raw, "")
+		if keyFailure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "update", keyFailure))
+			return
+		}
+		requestKey, bindingKey = key, bound
+		preLookedUp = true
+		if record, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, requestKey); failure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "update", failure))
+			return
+		} else if found {
+			s.resumeAdmittedDesktopEntryWrite(ctx, record)
+			s.audit(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, object.Ref, "update", ResultAccepted)
+			writeJSON(w, http.StatusAccepted, admittedDesktopEntryResponse(record))
+			return
+		}
+	}
 
 	current, err := s.source.Get(ctx, object.Type, namespace, name)
 	if err != nil {
@@ -852,14 +1137,51 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	object = normalized
-	if len(changes(current.Object, object.Object.Object)) == 0 {
-		s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
-		writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref), Idempotent: true})
-		return
+	if object.Type.Group == DesktopEntryEvidenceGroup && object.Type.Kind == DesktopEntryEvidenceKind {
+		key, bound, keyFailure := s.desktopEntryRequestKeys("update", object.Type, object.Ref, grant, precondition, raw, "")
+		if keyFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", keyFailure))
+			return
+		}
+		if !preLookedUp || key != requestKey {
+			if record, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, key); failure != nil {
+				writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
+				return
+			} else if found {
+				s.resumeAdmittedDesktopEntryWrite(ctx, record)
+				record = s.reloadAdmittedRecord(ctx, record)
+				s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
+				writeJSON(w, http.StatusAccepted, admittedDesktopEntryResponse(record))
+				return
+			}
+		}
+		requestKey, bindingKey = key, bound
 	}
-	precondition := r.Header.Get("If-Match")
-	if precondition == "" {
-		precondition = nestedText(raw, "metadata", "resourceVersion")
+	if len(changes(current.Object, object.Object.Object)) == 0 {
+		resultID, idFailure := newResultID()
+		if idFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", &Error{
+				Code: CodeWriteFailed, Message: "分配写入结果引用失败", Stage: StageApply, Retryable: true, SideEffects: SideEffectsNone,
+			}))
+			return
+		}
+		lease, admissionFailure := s.admitDesktopEntryWriteDescriptor(ctx, object.Type, object.Ref, UserWriteDescriptor{
+			Operation: "update", Type: object.Type, Ref: object.Ref, Namespace: object.Ref.Namespace,
+			ResultID: resultID, AccountID: grant.AccountID, SessionHash: grant.SessionHash,
+			RequestKey: requestKey, BindingKey: bindingKey,
+		})
+		if admissionFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", admissionFailure))
+			return
+		}
+		resultPath, finishFailure := s.finishIdempotentDesktopEntryWrite(ctx, lease, resultID)
+		if finishFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", finishFailure))
+			return
+		}
+		s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
+		writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref), Idempotent: true, ResultPath: resultPath})
+		return
 	}
 	if precondition == "" {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update",
@@ -880,12 +1202,61 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
 		return
 	}
-	if failure := s.update(ctx, object, precondition); failure != nil {
+	identity := planIdentity([]desiredObject{object})
+	updated := applyDesired(&unstructured.Unstructured{Object: current.Object}, object.Object)
+	updated.SetResourceVersion(precondition)
+	descriptor, resultID, prepareFailure := s.prepareDesktopEntryAdmission(ctx, object.Type, object.Ref, "update",
+		grant, identity, updated.Object, precondition, string(current.GetUID()), current.GetResourceVersion(), false, "", nil)
+	if prepareFailure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", prepareFailure))
+		return
+	}
+	descriptor.RequestKey = requestKey
+	descriptor.BindingKey = bindingKey
+	lease, failure := s.admitDesktopEntryWriteDescriptor(ctx, object.Type, object.Ref, descriptor)
+	if failure != nil {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
 		return
 	}
+	resultPath := ""
+	if lease != nil {
+		record, found, readErr := lease.Current(ctx)
+		if readErr == nil && found && record.ResultID != "" {
+			resultID = record.ResultID
+		}
+		resultPath = desktopEntryResultPath(resultID)
+		if readErr == nil && found && (record.FinishedAt != nil || record.Stage == UserWriteStageFailedConfirmed) {
+			s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
+			writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref), ResultPath: resultPath})
+			return
+		}
+		ctx = withUserWriteLease(ctx, lease)
+		meta := stageMetaForGrant(identity, grant)
+		meta.AnchorUID = string(current.GetUID())
+		meta.AnchorResourceVersion = current.GetResourceVersion()
+		ctx = withUserWriteStageMeta(ctx, meta)
+	}
+	if failure := s.update(ctx, object, precondition); failure != nil {
+		if lease != nil {
+			if failure.SideEffects != SideEffectsUnknown {
+				s.failDispatchStage(ctx, lease, object, current.GetUID(), current.GetResourceVersion(), failure)
+				s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultFailed)
+			} else {
+				s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
+			}
+			writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref), ResultPath: resultPath})
+			return
+		}
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, object.Ref, "update", failure))
+		return
+	}
+	if lease != nil {
+		if _, err := s.settleSuccessfulUserWrite(ctx, lease, string(current.GetUID())); err != nil {
+			s.log.Error("settle admitted update", "object", object.Ref.String(), "error", err)
+		}
+	}
 	s.audit(ctx, actor, grant.Extension, object.Ref, "update", ResultAccepted)
-	writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref)})
+	writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(object.Ref), ResultPath: resultPath})
 }
 
 // handleDelete removes one object behind a version precondition.
@@ -910,6 +1281,34 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	// the request's values (KOSD-C-104).
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
+	precondition := r.Header.Get("If-Match")
+	requestKey := ""
+	bindingKey := ""
+	preLookedUp := false
+	if objectType.Group == DesktopEntryEvidenceGroup && objectType.Kind == DesktopEntryEvidenceKind && s.userWriteAdmission != nil {
+		sessionGrant, sessionFailure := s.desktopEntrySessionGrant(ctx)
+		if sessionFailure != nil {
+			writeError(w, sessionFailure)
+			return
+		}
+		sessionGrant.Extension = firstNonEmpty(sessionGrant.Extension, s.installFor(objectType).Identifier)
+		key, bound, keyFailure := s.desktopEntryRequestKeys("delete", objectType, ref, sessionGrant, precondition, nil, "")
+		if keyFailure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, ref, "delete", keyFailure))
+			return
+		}
+		requestKey, bindingKey = key, bound
+		preLookedUp = true
+		if record, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, requestKey); failure != nil {
+			writeError(w, s.auditFailure(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, ref, "delete", failure))
+			return
+		} else if found {
+			s.resumeAdmittedDesktopEntryWrite(ctx, record)
+			s.audit(ctx, s.actorOfGrant(ctx, sessionGrant), sessionGrant.Extension, ref, "delete", ResultAccepted)
+			writeJSON(w, http.StatusAccepted, admittedDesktopEntryResponse(record))
+			return
+		}
+	}
 	current, err := s.source.Get(ctx, objectType, namespace, name)
 	var stored map[string]any
 	if err == nil {
@@ -926,12 +1325,52 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := s.actorOfGrant(r.Context(), grant)
+	if objectType.Group == DesktopEntryEvidenceGroup && objectType.Kind == DesktopEntryEvidenceKind {
+		key, bound, keyFailure := s.desktopEntryRequestKeys("delete", objectType, ref, grant, precondition, nil, "")
+		if keyFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", keyFailure))
+			return
+		}
+		if !preLookedUp || key != requestKey {
+			if record, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, key); failure != nil {
+				writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", failure))
+				return
+			} else if found {
+				s.resumeAdmittedDesktopEntryWrite(ctx, record)
+				record = s.reloadAdmittedRecord(ctx, record)
+				s.audit(ctx, actor, grant.Extension, ref, "delete", ResultAccepted)
+				writeJSON(w, http.StatusAccepted, admittedDesktopEntryResponse(record))
+				return
+			}
+		}
+		requestKey, bindingKey = key, bound
+	}
 	if err != nil {
+		resultID, idFailure := newResultID()
+		if idFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", &Error{
+				Code: CodeWriteFailed, Message: "分配写入结果引用失败", Stage: StageApply, Retryable: true, SideEffects: SideEffectsNone,
+			}))
+			return
+		}
+		lease, admissionFailure := s.admitDesktopEntryWriteDescriptor(ctx, objectType, ref, UserWriteDescriptor{
+			Operation: "delete", Type: objectType, Ref: ref, Namespace: namespace,
+			ResultID: resultID, AccountID: grant.AccountID, SessionHash: grant.SessionHash,
+			RequestKey: requestKey, BindingKey: bindingKey,
+		})
+		if admissionFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", admissionFailure))
+			return
+		}
+		resultPath, finishFailure := s.finishIdempotentDesktopEntryWrite(ctx, lease, resultID)
+		if finishFailure != nil {
+			writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", finishFailure))
+			return
+		}
 		s.audit(ctx, actor, grant.Extension, ref, "delete", ResultAccepted)
-		writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(ref), Idempotent: true})
+		writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(ref), Idempotent: true, ResultPath: resultPath})
 		return
 	}
-	precondition := r.Header.Get("If-Match")
 	if precondition == "" {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete",
 			invalidField("删除必须带 If-Match 的 resourceVersion").about(ref)))
@@ -943,12 +1382,59 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 				"对象 "+ref.String()+" 已被其他写入修改，请重新读取后再删除", current.Object)))
 		return
 	}
-	if failure := s.delete(ctx, objectType, ref, precondition); failure != nil {
+	identity := planIdentity([]desiredObject{})
+	descriptor, resultID, prepareFailure := s.prepareDesktopEntryAdmission(ctx, objectType, ref, "delete",
+		grant, identity, nil, precondition, string(current.GetUID()), current.GetResourceVersion(), false, "", nil)
+	if prepareFailure != nil {
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", prepareFailure))
+		return
+	}
+	descriptor.RequestKey = requestKey
+	descriptor.BindingKey = bindingKey
+	lease, failure := s.admitDesktopEntryWriteDescriptor(ctx, objectType, ref, descriptor)
+	if failure != nil {
 		writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", failure))
 		return
 	}
+	resultPath := ""
+	if lease != nil {
+		record, found, readErr := lease.Current(ctx)
+		if readErr == nil && found && record.ResultID != "" {
+			resultID = record.ResultID
+		}
+		resultPath = desktopEntryResultPath(resultID)
+		if readErr == nil && found && (record.FinishedAt != nil || record.Stage == UserWriteStageFailedConfirmed) {
+			s.audit(ctx, actor, grant.Extension, ref, "delete", ResultAccepted)
+			writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(ref), ResultPath: resultPath})
+			return
+		}
+		ctx = withUserWriteLease(ctx, lease)
+		meta := stageMetaForGrant(identity, grant)
+		meta.AnchorUID = string(current.GetUID())
+		meta.AnchorResourceVersion = current.GetResourceVersion()
+		ctx = withUserWriteStageMeta(ctx, meta)
+	}
+	if failure := s.delete(ctx, objectType, ref, precondition); failure != nil {
+		if lease != nil {
+			if failure.SideEffects != SideEffectsUnknown {
+				s.failDispatchStage(ctx, lease, desiredObject{Ref: ref, Type: objectType}, current.GetUID(), current.GetResourceVersion(), failure)
+				s.audit(ctx, actor, grant.Extension, ref, "delete", ResultFailed)
+			} else {
+				s.audit(ctx, actor, grant.Extension, ref, "delete", ResultAccepted)
+			}
+			writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(ref), ResultPath: resultPath})
+			return
+		}
+		writeError(w, s.auditFailure(ctx, actor, grant.Extension, ref, "delete", failure))
+		return
+	}
+	if lease != nil {
+		if _, err := s.settleSuccessfulUserWrite(ctx, lease, string(current.GetUID())); err != nil {
+			s.log.Error("settle admitted delete", "object", ref.String(), "error", err)
+		}
+	}
 	s.audit(ctx, actor, grant.Extension, ref, "delete", ResultAccepted)
-	writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(ref)})
+	writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Ref: new(ref), ResultPath: resultPath})
 }
 
 // handlePlan answers the three deviation classes without writing anything
@@ -983,22 +1469,876 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	// reads run on the operation context so a client that disconnects before the
 	// answer is accepted cannot stop the work (C-12, C-59).
 	ctx, cancel := s.operationContext(r.Context())
-	plan, desired, grants, failure := s.buildPlan(ctx, r.Context(), VerbApply, request)
+	preResumed := make(map[string]UserWriteRecord)
+	filtered := request
+	var sessionGrant Grant
+	batchKey := ""
+	if s.userWriteAdmission != nil {
+		desktopType, hasDesktop := desktopEntryRequestType(s.extensions, request.Objects)
+		if !hasDesktop && request.Scope != nil {
+			candidate := ObjectType{
+				Group: DesktopEntryEvidenceGroup, Version: "v1",
+				Kind: DesktopEntryEvidenceKind, Resource: DesktopEntryEvidenceResource,
+				Namespaced: true,
+			}
+			if s.installFor(candidate).UID != "" {
+				desktopType, hasDesktop = candidate, true
+			}
+		}
+		if hasDesktop {
+			var sessionFailure *Error
+			sessionGrant, sessionFailure = s.desktopEntrySessionGrant(ctx)
+			if sessionFailure != nil {
+				cancel()
+				writeError(w, sessionFailure)
+				return
+			}
+			sessionGrant.Extension = firstNonEmpty(sessionGrant.Extension, s.installFor(desktopType).Identifier)
+			var keyFailure *Error
+			batchKey, keyFailure = s.desktopEntryBatchKey(s.installFor(desktopType).UID, sessionGrant, request)
+			if keyFailure != nil {
+				cancel()
+				writeError(w, keyFailure)
+				return
+			}
+			if lookup, ok := s.userWriteAdmission.(UserWriteBatchLookup); ok {
+				response, handled, failure := s.respondPersistedBatch(ctx, lookup, batchKey, sessionGrant)
+				if failure != nil {
+					cancel()
+					writeError(w, failure)
+					return
+				}
+				if handled {
+					cancel()
+					writeJSON(w, http.StatusAccepted, response)
+					return
+				}
+			}
+		}
+		kept := make([]map[string]any, 0, len(request.Objects))
+		for _, raw := range request.Objects {
+			kind := text(raw["kind"])
+			if kind == "" {
+				kept = append(kept, raw)
+				continue
+			}
+			objectType, typeFailure := resolveType(kind, text(raw["apiVersion"]), s.extensions)
+			if typeFailure != nil || objectType.Group != DesktopEntryEvidenceGroup ||
+				objectType.Kind != DesktopEntryEvidenceKind {
+				kept = append(kept, raw)
+				continue
+			}
+			// A batch resolves retries only through its own persisted batch
+			// record (KOSD-C-105, KOSD-C-109). An item that also matches a
+			// single-object admission is not part of this batch and must not
+			// be borrowed into it.
+			kept = append(kept, raw)
+		}
+		if len(preResumed) > 0 {
+			filtered.Objects = kept
+		}
+	}
+	plan, desired, grants, failure := s.buildPlanWith(ctx, r.Context(), VerbApply, filtered, len(preResumed) > 0 && len(filtered.Objects) == 0)
 	if failure != nil {
 		cancel()
 		writeError(w, failure)
 		return
 	}
+	operations := make(map[string]string, len(plan.Create)+len(plan.Update)+len(plan.Delete))
+	for _, planned := range plan.Create {
+		operations[planned.Ref.String()] = "create"
+	}
+	for _, planned := range plan.Update {
+		operations[planned.Ref.String()] = "update"
+	}
+	for _, planned := range plan.Delete {
+		operations[planned.Ref.String()] = "delete"
+	}
+	identity := planIdentity(desired)
+	rawByRef := make(map[string]map[string]any, len(desired))
+	for index, object := range desired {
+		if index < len(filtered.Objects) {
+			rawByRef[object.Ref.String()] = filtered.Objects[index]
+		}
+	}
+	leases := make([]UserWriteLease, 0, len(desired)+len(plan.Delete))
+	leasesByRef := make(map[string]UserWriteLease, len(desired)+len(plan.Delete))
+	resumed := make([]UserWriteRecord, 0)
+	resumedRefs := make(map[string]bool, len(desired)+len(plan.Delete))
+	resumedByRef := make(map[string]UserWriteRecord, len(desired)+len(plan.Delete))
+	releaseLeases := func() {
+		for _, lease := range leases {
+			s.abandonUnplannedUserWrite(ctx, lease)
+		}
+	}
 	if failure := s.refuseFullStorageSet(ctx, desired); failure != nil {
+		releaseLeases()
 		cancel()
 		writeError(w, failure)
 		return
 	}
+	type pendingAdmission struct {
+		objectType ObjectType
+		ref        ObjectRef
+		installUID string
+		item       UserWriteBatchItem
+	}
+	pending := make([]pendingAdmission, 0, len(desired)+len(plan.Delete))
+	resultPaths := make(map[string]string, len(desired)+len(plan.Delete))
+	resume := func(record UserWriteRecord) {
+		resumed = append(resumed, record)
+		resumedRefs[record.Ref.String()] = true
+		resumedByRef[record.Ref.String()] = record
+		if record.ResultID != "" {
+			resultPaths[record.Ref.String()] = desktopEntryResultPath(record.ResultID)
+		}
+	}
+	for _, record := range preResumed {
+		s.resumeAdmittedDesktopEntryWrite(ctx, record)
+		resume(record)
+	}
+	queue := func(objectType ObjectType, ref ObjectRef, operation string, grant Grant, descriptor UserWriteDescriptor, resultID string) *Error {
+		installUID := s.installFor(objectType).UID
+		if installUID == "" {
+			return unavailableWriteError("桌面写入执行路径不可用，请稍后重试")
+		}
+		if batchKey != "" {
+			descriptor.BatchKey = batchKey
+		}
+		if resultID != "" {
+			resultPaths[ref.String()] = desktopEntryResultPath(resultID)
+		}
+		pending = append(pending, pendingAdmission{
+			objectType: objectType,
+			ref:        ref,
+			installUID: installUID,
+			item:       UserWriteBatchItem{Namespace: ref.Namespace, Descriptor: descriptor},
+		})
+		return nil
+	}
+	for _, object := range desired {
+		if s.userWriteAdmission == nil || object.Type.Group != DesktopEntryEvidenceGroup ||
+			object.Type.Kind != DesktopEntryEvidenceKind {
+			continue
+		}
+		operation := operations[object.Ref.String()]
+		grant := grants[object.Ref.String()]
+		raw := rawByRef[object.Ref.String()]
+		precondition := nestedText(raw, "metadata", "resourceVersion")
+		likely := []string{"create", "update"}
+		if operation == "update" {
+			likely = []string{"update", "create"}
+		}
+		if batchKey == "" {
+			if record, found, failure := s.desktopEntryLookupRetry(ctx, object.Type, object.Ref, grant, precondition, raw, "", likely...); failure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, failure)
+				return
+			} else if found {
+				s.resumeAdmittedDesktopEntryWrite(ctx, record)
+				resume(record)
+				continue
+			}
+		}
+		if operation == "" {
+			// The desired object is already in the requested state; it is not
+			// part of this plan's writes and takes no admission or result
+			// reference (KOSD-C-105).
+			continue
+		}
+		switch operation {
+		case "create":
+			recovery := &UserWriteRecoveryPlan{
+				PlanIdentity: identity,
+				Object:       object.Object.Object,
+				Actor:        s.actorOfGrant(ctx, grant),
+				AccountID:    grant.AccountID,
+				Role:         grant.Role,
+				SessionHash:  grant.SessionHash,
+				Extension:    grant.Extension,
+			}
+			placeholder := s.placeholderFor(object, identity)
+			descriptor, resultID, prepareFailure := s.prepareDesktopEntryAdmission(ctx, object.Type, object.Ref, "create",
+				grant, identity, placeholder.Object, "", "", "", true, "", recovery)
+			if prepareFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, prepareFailure)
+				return
+			}
+			requestKey, bindingKey, keyFailure := s.desktopEntryRequestKeys("create", object.Type, object.Ref, grant, precondition, raw, "")
+			if keyFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, keyFailure)
+				return
+			}
+			requestKey, bindingKey = desktopEntryBatchBinding(requestKey, bindingKey, batchKey)
+			descriptor.RequestKey = requestKey
+			descriptor.BindingKey = bindingKey
+			if queueFailure := queue(object.Type, object.Ref, "create", grant, descriptor, resultID); queueFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, queueFailure)
+				return
+			}
+		case "update":
+			if object.stored == nil {
+				continue
+			}
+			updated := applyDesired(object.stored, object.Object)
+			updated.SetResourceVersion(object.stored.GetResourceVersion())
+			descriptor, resultID, prepareFailure := s.prepareDesktopEntryAdmission(ctx, object.Type, object.Ref, "update",
+				grant, identity, updated.Object, object.stored.GetResourceVersion(),
+				string(object.stored.GetUID()), object.stored.GetResourceVersion(), false, "", nil)
+			if prepareFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, prepareFailure)
+				return
+			}
+			requestKey, bindingKey, keyFailure := s.desktopEntryRequestKeys("update", object.Type, object.Ref, grant, precondition, raw, "")
+			if keyFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, keyFailure)
+				return
+			}
+			requestKey, bindingKey = desktopEntryBatchBinding(requestKey, bindingKey, batchKey)
+			descriptor.RequestKey = requestKey
+			descriptor.BindingKey = bindingKey
+			if queueFailure := queue(object.Type, object.Ref, "update", grant, descriptor, resultID); queueFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, queueFailure)
+				return
+			}
+		}
+	}
+	for _, planned := range plan.Delete {
+		if s.userWriteAdmission == nil || planned.objectType.Group != DesktopEntryEvidenceGroup ||
+			planned.objectType.Kind != DesktopEntryEvidenceKind {
+			continue
+		}
+		grant := grants[planned.Ref.String()]
+		if batchKey == "" {
+			if record, found, failure := s.desktopEntryLookupRetry(ctx, planned.objectType, planned.Ref, grant, "", nil, "", "delete"); failure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, failure)
+				return
+			} else if found {
+				s.resumeAdmittedDesktopEntryWrite(ctx, record)
+				resume(record)
+				continue
+			}
+		}
+		current, err := s.authoritativeGet(ctx, planned.objectType, planned.Ref)
+		if err != nil && !apierrors.IsNotFound(err) {
+			releaseLeases()
+			cancel()
+			writeError(w, s.readFailure(err, planned.Ref))
+			return
+		}
+		if err == nil {
+			descriptor, resultID, prepareFailure := s.prepareDesktopEntryAdmission(ctx, planned.objectType, planned.Ref, "delete",
+				grant, identity, nil, current.GetResourceVersion(),
+				string(current.GetUID()), current.GetResourceVersion(), false, "", nil)
+			if prepareFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, prepareFailure)
+				return
+			}
+			requestKey, bindingKey, keyFailure := s.desktopEntryRequestKeys("delete", planned.objectType, planned.Ref, grant, "", nil, "")
+			if keyFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, keyFailure)
+				return
+			}
+			requestKey, bindingKey = desktopEntryBatchBinding(requestKey, bindingKey, batchKey)
+			descriptor.RequestKey = requestKey
+			descriptor.BindingKey = bindingKey
+			if queueFailure := queue(planned.objectType, planned.Ref, "delete", grant, descriptor, resultID); queueFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, queueFailure)
+				return
+			}
+		} else {
+			resultID, idFailure := newResultID()
+			if idFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, &Error{Code: CodeWriteFailed, Message: "分配写入结果引用失败", Stage: StageApply, Retryable: true, SideEffects: SideEffectsNone})
+				return
+			}
+			requestKey, bindingKey, keyFailure := s.desktopEntryRequestKeys("delete", planned.objectType, planned.Ref, grant, "", nil, "")
+			if keyFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, keyFailure)
+				return
+			}
+			requestKey, bindingKey = desktopEntryBatchBinding(requestKey, bindingKey, batchKey)
+			if queueFailure := queue(planned.objectType, planned.Ref, "delete", grant, UserWriteDescriptor{
+				Operation: "delete", Type: planned.objectType, Ref: planned.Ref,
+				Namespace: planned.Ref.Namespace, ResultID: resultID,
+				AccountID: grant.AccountID, SessionHash: grant.SessionHash,
+				RequestKey: requestKey, BindingKey: bindingKey,
+			}, resultID); queueFailure != nil {
+				releaseLeases()
+				cancel()
+				writeError(w, queueFailure)
+				return
+			}
+		}
+	}
+	reconcileResumedPlan(plan, resumedByRef)
+	for index := range plan.Create {
+		plan.Create[index].ResultPath = resultPaths[plan.Create[index].Ref.String()]
+	}
+	for index := range plan.Update {
+		plan.Update[index].ResultPath = resultPaths[plan.Update[index].Ref.String()]
+	}
+	for index := range plan.Delete {
+		plan.Delete[index].ResultPath = resultPaths[plan.Delete[index].Ref.String()]
+	}
+	encodedPlan, planFailure := encodeSetPlan(plan)
+	if planFailure != nil {
+		releaseLeases()
+		cancel()
+		writeError(w, planFailure)
+		return
+	}
+	if len(pending) > 0 {
+		byInstall := make(map[string][]pendingAdmission)
+		installOrder := make([]string, 0)
+		for _, item := range pending {
+			if _, seen := byInstall[item.installUID]; !seen {
+				installOrder = append(installOrder, item.installUID)
+			}
+			byInstall[item.installUID] = append(byInstall[item.installUID], item)
+		}
+		if batch, ok := s.userWriteAdmission.(UserWriteBatchPlanAdmission); ok && batchKey != "" && len(installOrder) == 1 {
+			group := byInstall[installOrder[0]]
+			items := make([]UserWriteBatchItem, 0, len(group))
+			for _, item := range group {
+				items = append(items, item.item)
+			}
+			admitted, ok, err := batch.BeginUserWriteBatch(ctx, UserWriteBatchDescriptor{
+				Key: batchKey, InstallationUID: installOrder[0],
+				AccountID: sessionGrant.AccountID, SessionHash: sessionGrant.SessionHash,
+				Plan: encodedPlan, Items: items,
+			})
+			if err != nil {
+				if errors.Is(err, ErrUserWriteModeConflict) {
+					cancel()
+					writeError(w, (&Error{
+						Code:               CodeConflict,
+						Message:            "同一创建请求已受理为另一种创建方式，请以原输入查回",
+						Stage:              StageApply,
+						Retryable:          false,
+						RequiresUserAction: true,
+						SideEffects:        SideEffectsNone,
+					}).about(group[0].ref))
+					return
+				}
+				if errors.Is(err, ErrUserWriteAlreadyAdmitted) {
+					if lookup, supported := s.userWriteAdmission.(UserWriteBatchLookup); supported {
+						if response, handled, failure := s.respondPersistedBatch(ctx, lookup, batchKey, sessionGrant); failure != nil {
+							cancel()
+							writeError(w, failure)
+							return
+						} else if handled {
+							cancel()
+							writeJSON(w, http.StatusAccepted, response)
+							return
+						}
+					}
+					cancel()
+					writeError(w, pendingWriteError("桌面写入受理结果尚未确认，请以原请求查回"))
+					return
+				}
+				recovered := make([]UserWriteRecord, 0, len(group))
+				missing := 0
+				var lookupFailure *Error
+				for _, item := range group {
+					if item.item.Descriptor.RequestKey == "" {
+						lookupFailure = pendingWriteError("桌面写入受理结果尚未确认，请以原请求查回")
+						break
+					}
+					record, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, item.item.Descriptor.RequestKey)
+					if failure != nil {
+						lookupFailure = failure
+						break
+					}
+					if !found {
+						missing++
+						continue
+					}
+					recovered = append(recovered, record)
+				}
+				if lookupFailure != nil {
+					cancel()
+					writeError(w, lookupFailure)
+					return
+				}
+				if len(recovered) == len(group) {
+					for _, record := range recovered {
+						s.resumeAdmittedDesktopEntryWrite(ctx, record)
+						resume(record)
+					}
+				} else if missing == len(group) {
+					cancel()
+					writeError(w, unavailableWriteError("桌面写入执行路径不可用，请稍后重试"))
+					return
+				} else {
+					cancel()
+					writeError(w, pendingWriteError("桌面写入受理结果尚未确认，请以原请求查回"))
+					return
+				}
+			} else if !ok {
+				cancel()
+				writeError(w, &Error{
+					Code: CodeDesktopEntryCutoverPending, Message: "桌面条目切换门尚未通过，暂不受理新的写入",
+					Stage: StageApply, Retryable: true, RequiresUserAction: false, SideEffects: SideEffectsNone,
+				})
+				return
+			} else {
+				for index, lease := range admitted {
+					if index >= len(group) || lease == nil {
+						continue
+					}
+					leases = append(leases, lease)
+					leasesByRef[group[index].ref.String()] = lease
+				}
+			}
+		} else if batch, ok := s.userWriteAdmission.(UserWriteBatchAdmission); ok {
+			for _, installUID := range installOrder {
+				group := byInstall[installUID]
+				items := make([]UserWriteBatchItem, 0, len(group))
+				for _, item := range group {
+					items = append(items, item.item)
+				}
+				admitted, ok, err := batch.BeginUserWrites(ctx, installUID, items)
+				if err != nil {
+					recovered := make([]UserWriteRecord, 0, len(group))
+					missing := 0
+					var lookupFailure *Error
+					for _, item := range group {
+						if item.item.Descriptor.RequestKey == "" {
+							lookupFailure = pendingWriteError("桌面写入受理结果尚未确认，请以原请求查回")
+							break
+						}
+						record, found, failure := s.lookupAdmittedDesktopEntryWrite(ctx, item.item.Descriptor.RequestKey)
+						if failure != nil {
+							lookupFailure = failure
+							break
+						}
+						if !found {
+							missing++
+							continue
+						}
+						recovered = append(recovered, record)
+					}
+					if lookupFailure != nil {
+						releaseLeases()
+						cancel()
+						writeError(w, lookupFailure)
+						return
+					}
+					if len(recovered) == len(group) {
+						for _, record := range recovered {
+							s.resumeAdmittedDesktopEntryWrite(ctx, record)
+							resume(record)
+						}
+						continue
+					}
+					if missing == len(group) {
+						releaseLeases()
+						cancel()
+						writeError(w, unavailableWriteError("桌面写入执行路径不可用，请稍后重试"))
+						return
+					}
+					releaseLeases()
+					cancel()
+					writeError(w, pendingWriteError("桌面写入受理结果尚未确认，请以原请求查回"))
+					return
+				}
+				if !ok {
+					releaseLeases()
+					cancel()
+					writeError(w, &Error{
+						Code: CodeDesktopEntryCutoverPending, Message: "桌面条目切换门尚未通过，暂不受理新的写入",
+						Stage: StageApply, Retryable: true, RequiresUserAction: false, SideEffects: SideEffectsNone,
+					})
+					return
+				}
+				for index, lease := range admitted {
+					if index >= len(group) || lease == nil {
+						continue
+					}
+					leases = append(leases, lease)
+					leasesByRef[group[index].ref.String()] = lease
+				}
+			}
+		} else {
+			for _, item := range pending {
+				lease, failure := s.admitDesktopEntryWriteDescriptor(ctx, item.objectType, item.ref, item.item.Descriptor)
+				if failure != nil {
+					releaseLeases()
+					cancel()
+					writeError(w, failure)
+					return
+				}
+				if lease != nil {
+					leases = append(leases, lease)
+					leasesByRef[item.ref.String()] = lease
+				}
+			}
+		}
+	}
+	// Every admitted create's original placeholder must be authoritatively
+	// readable before the batch answer claims it was accepted (KOSD-C-105).
+	// A batch publishes its whole admission only after its prepare phase
+	// proves every required placeholder exists (KOSD-C-104).
+	if batchKey != "" {
+		if len(leases) > 0 {
+			if failure := s.prepareReservedBatch(ctx, batchKey, plan, desired, grants, leasesByRef, identity); failure != nil {
+				cancel()
+				writeError(w, failure)
+				return
+			}
+		}
+	} else if failure := s.stageAdmittedBatchPlaceholders(ctx, plan, desired, grants, leasesByRef, identity); failure != nil {
+		if failure.SideEffects == SideEffectsUnknown {
+			cancel()
+			writeError(w, failure)
+			return
+		}
+		for _, lease := range leases {
+			record, found, readErr := lease.Current(ctx)
+			if readErr != nil || !found || record.FinishedAt != nil {
+				continue
+			}
+			s.failUserWriteStage(ctx, lease, record.Stage, record.WriteID, failure,
+				desiredObject{Ref: record.Ref, Type: record.Type}, types.UID(record.PlaceholderUID), record.PlaceholderResourceVersion)
+		}
+		cancel()
+		writeError(w, failure)
+		return
+	}
+	if failure := s.ensureAdmittedCreatesReadable(ctx, resumed); failure != nil {
+		cancel()
+		writeError(w, failure)
+		return
+	}
+	execPlan := &Plan{}
+	for _, item := range plan.Create {
+		if !resumedRefs[item.Ref.String()] {
+			execPlan.Create = append(execPlan.Create, item)
+		}
+	}
+	for _, item := range plan.Update {
+		if !resumedRefs[item.Ref.String()] {
+			execPlan.Update = append(execPlan.Update, item)
+		}
+	}
+	for _, item := range plan.Delete {
+		if !resumedRefs[item.Ref.String()] {
+			execPlan.Delete = append(execPlan.Delete, item)
+		}
+	}
 	go func() {
 		defer cancel()
-		s.execute(ctx, plan, desired, grants)
+		defer releaseLeases()
+		s.execute(ctx, execPlan, desired, grants, leasesByRef)
 	}()
 	writeJSON(w, http.StatusAccepted, writeResponse{Accepted: true, Plan: plan})
+}
+
+// stageAdmittedBatchPlaceholders stages every admitted batch create and
+// verifies its original placeholder is authoritatively readable before the
+// public acceptance (KOSD-C-105). A create that is already confirmed is only
+// verified, never dispatched again.
+func (s *Server) stageAdmittedBatchPlaceholders(ctx context.Context, plan *Plan, desired []desiredObject, grants map[string]Grant, leasesByRef map[string]UserWriteLease, identity string) *Error {
+	byRef := make(map[string]desiredObject, len(desired))
+	for _, object := range desired {
+		byRef[object.Ref.String()] = object
+	}
+	for _, planned := range plan.Create {
+		key := planned.Ref.String()
+		object, ok := byRef[key]
+		if !ok || object.Type.IsKernel() {
+			continue
+		}
+		lease := leasesByRef[key]
+		if lease == nil {
+			continue
+		}
+		record, found, err := lease.Current(ctx)
+		if err != nil || !found {
+			return pendingWriteError("读取原占位阶段失败")
+		}
+		if record.FinishedAt != nil || record.Stage != UserWriteStagePlaceholderIntent {
+			if !s.admittedCreateReadable(ctx, record) {
+				return pendingWriteError("原占位尚未权威可读，请以原请求查回")
+			}
+			continue
+		}
+		stageCtx := withUserWriteLease(ctx, lease)
+		if grant, ok := grants[key]; ok {
+			stageCtx = withUserWriteStageMeta(stageCtx, stageMetaForGrant(identity, grant))
+		}
+		if _, failure := s.stagePlaceholder(stageCtx, object, identity); failure != nil {
+			return failure
+		}
+	}
+	return nil
+}
+
+// desktopEntryRequestType reports whether a set request names the ordinary
+// DesktopEntry class and returns its resolved type.
+func desktopEntryRequestType(extensions ExtensionKinds, objects []map[string]any) (ObjectType, bool) {
+	for _, raw := range objects {
+		kind := text(raw["kind"])
+		if kind == "" {
+			continue
+		}
+		objectType, failure := resolveType(kind, text(raw["apiVersion"]), extensions)
+		if failure != nil || objectType.Group != DesktopEntryEvidenceGroup || objectType.Kind != DesktopEntryEvidenceKind {
+			continue
+		}
+		return objectType, true
+	}
+	return ObjectType{}, false
+}
+
+// desktopEntryBatchKey names one original apply request so a retry reads the
+// persisted whole-batch plan instead of re-planning per object (KOSD-C-105).
+func (s *Server) desktopEntryBatchKey(installUID string, grant Grant, request SetRequest) (string, *Error) {
+	parts := make([]string, 0, len(request.Objects))
+	for _, raw := range request.Objects {
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return "", &Error{
+				Code: CodeWriteFailed, Message: "计算桌面批量绑定失败",
+				Stage: StageApply, Retryable: true, SideEffects: SideEffectsNone,
+			}
+		}
+		parts = append(parts, string(encoded))
+	}
+	sort.Strings(parts)
+	scope := ""
+	if request.Scope != nil {
+		scope = request.Scope.OwnerUID
+	}
+	binding := struct {
+		InstallationUID string   `json:"installationUid"`
+		AccountID       string   `json:"accountId"`
+		Actor           string   `json:"actor"`
+		SessionHash     string   `json:"sessionHash"`
+		Scope           string   `json:"scope,omitempty"`
+		Objects         []string `json:"objects"`
+	}{installUID, grant.AccountID, grant.Actor, grant.SessionHash, scope, parts}
+	encoded, err := json.Marshal(binding)
+	if err != nil {
+		return "", &Error{
+			Code: CodeWriteFailed, Message: "计算桌面批量绑定失败",
+			Stage: StageApply, Retryable: true, SideEffects: SideEffectsNone,
+		}
+	}
+	sum := sha256.Sum256(encoded)
+	return "desktop-entry-batch:" + hex.EncodeToString(sum[:]), nil
+}
+
+// encodeSetPlan serializes one accepted plan for the persisted batch record.
+func encodeSetPlan(plan *Plan) (string, *Error) {
+	encoded, err := json.Marshal(plan)
+	if err != nil {
+		return "", &Error{
+			Code: CodeWriteFailed, Message: "记录原批次计划失败",
+			Stage: StageApply, Retryable: true, SideEffects: SideEffectsNone,
+		}
+	}
+	return string(encoded), nil
+}
+
+// respondPersistedBatch returns the original plan and references of one
+// admitted apply batch, advancing only the original admitted writes
+// (KOSD-C-12, KOSD-C-105).
+func (s *Server) respondPersistedBatch(ctx context.Context, lookup UserWriteBatchLookup, batchKey string, grant Grant) (writeResponse, bool, *Error) {
+	batch, found, err := lookup.UserWriteBatch(ctx, batchKey)
+	if err != nil {
+		return writeResponse{}, false, pendingWriteError("原批次受理记录暂不可读，请以原请求查回")
+	}
+	if !found {
+		return writeResponse{}, false, nil
+	}
+	if batch.InstallationUID == "" || batch.AccountID != grant.AccountID || batch.SessionHash != grant.SessionHash {
+		return writeResponse{}, false, nil
+	}
+	records, err := lookup.UserWriteBatchWrites(ctx, batchKey)
+	if err != nil {
+		return writeResponse{}, false, pendingWriteError("原批次写入记录暂不可读，请以原请求查回")
+	}
+	switch batch.State {
+	case "", UserWriteBatchAccepted:
+		response, acceptedFailure := s.acceptedBatchResponse(ctx, batch, records)
+		if acceptedFailure != nil {
+			return writeResponse{}, true, acceptedFailure
+		}
+		return response, true, nil
+	case UserWriteBatchPrepareFailed:
+		failure := s.failBatchAndCleanup(ctx, batchKey, nil)
+		if failure != nil {
+			return writeResponse{}, true, failure
+		}
+		// Another replica published the batch; answer from the committed record.
+		refreshed, found, readErr := s.readUserWriteBatch(ctx, batchKey)
+		if readErr != nil || !found {
+			return writeResponse{}, true, pendingWriteError("原批次受理记录暂不可读，请以原请求查回")
+		}
+		writes, writeErr := lookup.UserWriteBatchWrites(ctx, batchKey)
+		if writeErr != nil {
+			return writeResponse{}, true, pendingWriteError("原批次写入记录暂不可读，请以原请求查回")
+		}
+		response, acceptedFailure := s.acceptedBatchResponse(ctx, refreshed, writes)
+		if acceptedFailure != nil {
+			return writeResponse{}, true, acceptedFailure
+		}
+		s.launchBatchResume(ctx, batchKey)
+		return response, true, nil
+	case UserWriteBatchPreparing:
+		published, failure := s.drivePersistedBatchPrepare(ctx, batch, records)
+		if failure != nil {
+			return writeResponse{}, true, failure
+		}
+		if !published {
+			return writeResponse{}, true, pendingWriteError("原批次受理尚未确认，请以原请求查回")
+		}
+		refreshed, found, readErr := s.readUserWriteBatch(ctx, batchKey)
+		if readErr != nil || !found {
+			return writeResponse{}, true, pendingWriteError("原批次受理记录暂不可读，请以原请求查回")
+		}
+		writes, writeErr := lookup.UserWriteBatchWrites(ctx, batchKey)
+		if writeErr != nil {
+			return writeResponse{}, true, pendingWriteError("原批次写入记录暂不可读，请以原请求查回")
+		}
+		response, acceptedFailure := s.acceptedBatchResponse(ctx, refreshed, writes)
+		if acceptedFailure != nil {
+			return writeResponse{}, true, acceptedFailure
+		}
+		s.launchBatchResume(ctx, batchKey)
+		return response, true, nil
+	default:
+		return writeResponse{}, false, nil
+	}
+}
+
+// acceptedBatchResponse renders the original accepted plan and its original
+// per-item references after advancing only the original admitted writes
+// (KOSD-C-105).
+func (s *Server) acceptedBatchResponse(ctx context.Context, batch UserWriteBatchRecord, records []UserWriteRecord) (writeResponse, *Error) {
+	var plan Plan
+	if err := json.Unmarshal([]byte(batch.Plan), &plan); err != nil {
+		return writeResponse{}, pendingWriteError("原批次计划不可读，请以原请求查回")
+	}
+	refreshed := make([]UserWriteRecord, 0, len(records))
+	for _, record := range records {
+		s.resumeAdmittedDesktopEntryWrite(ctx, record)
+		refreshed = append(refreshed, s.reloadAdmittedRecord(ctx, record))
+	}
+	if failure := s.ensureAdmittedCreatesReadable(ctx, refreshed); failure != nil {
+		return writeResponse{}, failure
+	}
+	paths := make(map[string]string, len(refreshed))
+	for _, record := range refreshed {
+		if record.ResultID != "" {
+			paths[record.Ref.String()] = desktopEntryResultPath(record.ResultID)
+		}
+	}
+	for index := range plan.Create {
+		if path, ok := paths[plan.Create[index].Ref.String()]; ok {
+			plan.Create[index].ResultPath = path
+		}
+	}
+	for index := range plan.Update {
+		if path, ok := paths[plan.Update[index].Ref.String()]; ok {
+			plan.Update[index].ResultPath = path
+		}
+	}
+	for index := range plan.Delete {
+		if path, ok := paths[plan.Delete[index].Ref.String()]; ok {
+			plan.Delete[index].ResultPath = path
+		}
+	}
+	return writeResponse{Accepted: true, Plan: &plan}, nil
+}
+
+// launchBatchResume drives the original accepted batch writes in the
+// background with a fresh operation context, so a retry that publishes does
+// not wait for a background tick to finish the formal writes (KOSD-C-105).
+func (s *Server) launchBatchResume(ctx context.Context, batchKey string) {
+	lookup, ok := s.userWriteAdmission.(UserWriteBatchLookup)
+	if !ok {
+		return
+	}
+	go func() {
+		runCtx, cancel := s.operationContext(ctx)
+		defer cancel()
+		writes, err := lookup.UserWriteBatchWrites(runCtx, batchKey)
+		if err != nil {
+			return
+		}
+		for _, record := range writes {
+			if _, err := s.RecoverAdmittedWrite(runCtx, record); err != nil {
+				continue
+			}
+		}
+	}()
+}
+
+// reconcileResumedPlan restores the original plan entries for retried items
+// that already carry an admission, so a retry reads the original references
+// instead of re-planning against current objects (KOSD-C-12, KOSD-C-13).
+func reconcileResumedPlan(plan *Plan, resumed map[string]UserWriteRecord) {
+	if len(resumed) == 0 {
+		return
+	}
+	create := make([]PlannedObject, 0, len(plan.Create)+len(resumed))
+	for _, item := range plan.Create {
+		if _, ok := resumed[item.Ref.String()]; !ok {
+			create = append(create, item)
+		}
+	}
+	update := make([]PlannedUpdate, 0, len(plan.Update)+len(resumed))
+	for _, item := range plan.Update {
+		if _, ok := resumed[item.Ref.String()]; !ok {
+			update = append(update, item)
+		}
+	}
+	deleteList := make([]PlannedObject, 0, len(plan.Delete)+len(resumed))
+	for _, item := range plan.Delete {
+		if _, ok := resumed[item.Ref.String()]; !ok {
+			deleteList = append(deleteList, item)
+		}
+	}
+	for _, record := range resumed {
+		switch record.Operation {
+		case "create":
+			create = append(create, PlannedObject{Ref: record.Ref, objectType: record.Type})
+		case "update":
+			update = append(update, PlannedUpdate{Ref: record.Ref})
+		case "delete":
+			deleteList = append(deleteList, PlannedObject{Ref: record.Ref, objectType: record.Type})
+		}
+	}
+	plan.Create, plan.Update, plan.Delete = create, update, deleteList
+	plan.sort()
 }
 
 // operationContext derives the context one accepted write runs on. It keeps the
@@ -1020,49 +2360,61 @@ func (s *Server) operationContext(parent context.Context) (context.Context, cont
 func (s *Server) create(ctx context.Context, object desiredObject) (failure *Error) {
 	unlock := s.lockChannelWrite(object.Type, object.Ref)
 	defer unlock()
+	_, _, failure = s.createLocked(ctx, object)
+	return failure
+}
+
+// createTracked writes one object under the channel-write lock and reports its
+// UID and whether this call created it (as opposed to an idempotent repeat).
+func (s *Server) createTracked(ctx context.Context, object desiredObject) (createdUID types.UID, isNew bool, failure *Error) {
+	unlock := s.lockChannelWrite(object.Type, object.Ref)
+	defer unlock()
 	return s.createLocked(ctx, object)
 }
 
-func (s *Server) createLocked(ctx context.Context, object desiredObject) (failure *Error) {
+// createLocked writes one object and reports its UID and whether this call
+// created it (as opposed to an idempotent repeat).
+func (s *Server) createLocked(ctx context.Context, object desiredObject) (createdUID types.UID, isNew bool, failure *Error) {
 	revision, restore, failure := s.commitChannelCredential(ctx, object, true)
 	if failure != nil {
-		return failure
+		return "", false, failure
 	}
 	if channelClass(object.Type) {
 		projected, projectFailure := projectChannelCredentialRevision(object, revision)
 		if projectFailure != nil {
-			return s.settleChannelProjectionFailure(ctx, object, nil, revision, restore, projectFailure)
+			return "", false, s.settleChannelProjectionFailure(ctx, object, nil, revision, restore, projectFailure)
 		}
 		object = projected
 	}
-	if _, handled, failure := s.submitExtension(ctx, VerbCreate, object.Type, object.Ref, object.Object.Object, "", "", ""); handled {
+	if uid, handled, failure := s.submitExtension(ctx, VerbCreate, object.Type, object.Ref, object.Object.Object, "", "", "", true); handled {
 		if failure != nil {
-			return s.settleChannelProjectionFailure(ctx, object, object.Object, revision, restore, failure)
+			return "", false, s.settleChannelProjectionFailure(ctx, object, object.Object, revision, restore, failure)
 		}
-		return nil
+		return uid, true, nil
 	}
 	resource := resourceOf(s.dynamic, object.Type, object.Ref.Namespace)
-	if _, err := resource.Create(ctx, object.Object, metav1.CreateOptions{}); err != nil {
+	createdObj, err := resource.Create(ctx, object.Object, metav1.CreateOptions{})
+	if err != nil {
 		if !apierrors.IsAlreadyExists(err) {
-			return s.settleChannelProjectionFailure(ctx, object, object.Object, revision, restore,
+			return "", false, s.settleChannelProjectionFailure(ctx, object, object.Object, revision, restore,
 				s.writeFailure(ctx, object.Type, err, object.Ref))
 		}
 		current, readErr := s.awaitObject(ctx, object.Type, object.Ref)
 		if readErr != nil {
 			if channelClass(object.Type) && object.HasCredential {
-				return channelProjectionUnknown(object.Ref, "对象 "+object.Ref.String()+" 已存在，但渠道凭据投影结果未能确认，请重试")
+				return "", false, channelProjectionUnknown(object.Ref, "对象 "+object.Ref.String()+" 已存在，但渠道凭据投影结果未能确认，请重试")
 			}
 			// The identity already exists, which is what the request asked for; a
 			// cached source that has not caught up must not turn a repeat into a
 			// failure (C-12).
 			s.log.Warn("created object not yet readable; accepting", "object", object.Ref.String(), "error", readErr)
-			return nil
+			return "", false, nil
 		}
 		if len(changes(current.Object, object.Object.Object)) == 0 {
 			if channelClass(object.Type) && !s.channelProjectionLanded(ctx, object, revision) {
-				return channelProjectionUnknown(object.Ref, "对象 "+object.Ref.String()+" 已存在且与期望一致，但渠道凭据修订未能确认，请重试")
+				return "", false, channelProjectionUnknown(object.Ref, "对象 "+object.Ref.String()+" 已存在且与期望一致，但渠道凭据修订未能确认，请重试")
 			}
-			return nil
+			return "", false, nil
 		}
 		existing := (&Error{
 			Code:               CodeObjectExists,
@@ -1076,12 +2428,31 @@ func (s *Server) createLocked(ctx context.Context, object desiredObject) (failur
 				copied := *existing
 				copied.SideEffects = SideEffectsUnknown
 				copied.Message = "对象 " + object.Ref.String() + " 已存在，渠道凭据回滚结果未能确认，请重试"
-				return &copied
+				return "", false, &copied
 			}
 		}
-		return existing
+		return "", false, existing
 	}
-	return nil
+	if createdObj == nil {
+		return "", true, nil
+	}
+	return createdObj.GetUID(), true, nil
+}
+
+// DesktopEntry ownership evidence constants (KOSD-C-139).
+const (
+	DesktopEntryEvidenceGroup    = "desktop.kos.tsic.top"
+	DesktopEntryEvidenceKind     = "DesktopEntry"
+	DesktopEntryEvidenceResource = "desktopentries"
+)
+
+// recordDesktopEntryOwnership appends the ownership evidence of one confirmed
+// formal DesktopEntry create. Only a successful first create whose effective
+// spec.owner equals the actor carries evidence.
+func (s *Server) recordDesktopEntryOwnership(ctx context.Context, actor string, grant Grant, object desiredObject, uid string) {
+	if err := s.ensureOwnershipEvidence(ctx, actor, grant.AccountID, grant.Extension, object.Type, object.Ref, object.Object.Object, uid); err != nil {
+		s.log.Error("record desktop entry ownership evidence", "object", object.Ref.String(), "error", err)
+	}
 }
 
 // update rewrites the client-owned fields of an object. When the caller named a
@@ -1136,7 +2507,7 @@ func (s *Server) updateAt(ctx context.Context, object desiredObject, current *un
 	if expected != "" {
 		updated.SetResourceVersion(expected)
 	}
-	if _, handled, failure := s.submitExtension(ctx, VerbUpdate, object.Type, object.Ref, updated.Object, expected, "", ""); handled {
+	if _, handled, failure := s.submitExtension(ctx, VerbUpdate, object.Type, object.Ref, updated.Object, expected, "", "", true); handled {
 		if failure != nil {
 			return false, s.settleChannelProjectionFailure(ctx, object, updated, revision, restore, failure)
 		}
@@ -1174,7 +2545,7 @@ func (s *Server) delete(ctx context.Context, object ObjectType, ref ObjectRef, e
 			expected = textIn(current.Object, "metadata", "resourceVersion")
 		}
 	}
-	if _, handled, failure := s.submitExtension(ctx, VerbDelete, object, ref, nil, expected, "", ""); handled {
+	if _, handled, failure := s.submitExtension(ctx, VerbDelete, object, ref, nil, expected, "", "", true); handled {
 		return failure
 	}
 	resource := resourceOf(s.dynamic, object, ref.Namespace)
@@ -1494,6 +2865,9 @@ type writeResponse struct {
 	Idempotent bool `json:"idempotent,omitempty"`
 	// Plan is the diff an apply request accepted (C-62).
 	Plan *Plan `json:"plan,omitempty"`
+	// ResultPath is the opaque readback reference of a placeholder-free write
+	// (KOSD-C-105).
+	ResultPath string `json:"resultPath,omitempty"`
 }
 
 // planResponse is the answer to a plan request (C-62).

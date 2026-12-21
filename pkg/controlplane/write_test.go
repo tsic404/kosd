@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,6 +22,7 @@ import (
 // answers with one canned error.
 type writeRecorder struct {
 	dynamic.Interface
+	mu        sync.Mutex
 	current   *unstructured.Unstructured
 	createErr error
 	writeErr  error
@@ -46,6 +48,8 @@ func (r *recordedResource) Namespace(string) dynamic.ResourceInterface { return 
 
 // Get implements dynamic.ResourceInterface.
 func (r *recordedResource) Get(_ context.Context, name string, _ metav1.GetOptions, _ ...string) (*unstructured.Unstructured, error) {
+	r.recorder.mu.Lock()
+	defer r.recorder.mu.Unlock()
 	if r.recorder.current == nil {
 		return nil, apierrors.NewNotFound(schema.GroupResource{Group: api.Group, Resource: "systemcomponents"}, name)
 	}
@@ -54,12 +58,16 @@ func (r *recordedResource) Get(_ context.Context, name string, _ metav1.GetOptio
 
 // Create implements dynamic.ResourceInterface.
 func (r *recordedResource) Create(_ context.Context, object *unstructured.Unstructured, _ metav1.CreateOptions, _ ...string) (*unstructured.Unstructured, error) {
+	r.recorder.mu.Lock()
+	defer r.recorder.mu.Unlock()
 	r.recorder.created = append(r.recorder.created, object.DeepCopy())
 	return nil, r.recorder.createErr
 }
 
 // Update implements dynamic.ResourceInterface.
 func (r *recordedResource) Update(_ context.Context, object *unstructured.Unstructured, _ metav1.UpdateOptions, _ ...string) (*unstructured.Unstructured, error) {
+	r.recorder.mu.Lock()
+	defer r.recorder.mu.Unlock()
 	r.recorder.submitted = object.DeepCopy()
 	if r.recorder.writeErr != nil {
 		return nil, r.recorder.writeErr
@@ -69,8 +77,20 @@ func (r *recordedResource) Update(_ context.Context, object *unstructured.Unstru
 
 // Delete implements dynamic.ResourceInterface.
 func (r *recordedResource) Delete(_ context.Context, _ string, options metav1.DeleteOptions, _ ...string) error {
+	r.recorder.mu.Lock()
+	defer r.recorder.mu.Unlock()
 	r.recorder.deleted = &options
 	return r.recorder.writeErr
+}
+
+func (r *writeRecorder) setCurrent(object *unstructured.Unstructured) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if object == nil {
+		r.current = nil
+		return
+	}
+	r.current = object.DeepCopy()
 }
 
 // currentObject is one stored object with a resource version.
