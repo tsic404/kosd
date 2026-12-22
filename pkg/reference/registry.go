@@ -13,13 +13,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/util/retry"
+
+	"github.com/tsic404/kosd/api"
 )
 
 // RegistryConfigMap is the collection the pending writes live in. The object is
 // cluster state, not a process file: a restarted process reads the same records
 // (C-101).
 const (
-	RegistryNamespace = "kos-system"
+	RegistryNamespace = api.SystemNamespace
 	RegistryName      = "kos-reference-pending"
 	RegistryKey       = "pending"
 )

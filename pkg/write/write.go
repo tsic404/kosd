@@ -90,6 +90,10 @@ const (
 
 // ClassOf classifies a reference against the declared extension scope.
 func ClassOf(ref Ref, scope Scope) Class {
+	systemNamespace := scope.SystemNamespace
+	if systemNamespace == "" {
+		systemNamespace = api.SystemNamespace
+	}
 	switch {
 	case ref.Group == api.Group:
 		return ClassKernel
@@ -99,7 +103,7 @@ func ClassOf(ref Ref, scope Scope) Class {
 		return ClassPVC
 	case ref.Group == "" && ref.Kind == "Node":
 		return ClassNode
-	case ref.Namespace == api.SystemNamespace:
+	case ref.Namespace == systemNamespace:
 		return ClassSystem
 	// The route objects C-43 maps the endpoint shapes to are native, not an
 	// extension class, even though one of them lives outside the core group.
@@ -146,6 +150,9 @@ type Scope struct {
 	Groups     map[string]bool
 	Namespaces map[string]bool
 	Kinds      map[schema.GroupKind]bool
+	// SystemNamespace is the installation namespace whose objects classify as
+	// the system class (C-04). Empty selects api.SystemNamespace.
+	SystemNamespace string
 }
 
 // Claim is the C-04 row a claim write belongs to: a bound claim of a volume, or

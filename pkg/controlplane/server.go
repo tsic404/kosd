@@ -154,6 +154,9 @@ type DiscoverySources interface {
 type Config struct {
 	// Dynamic writes kernel objects; required.
 	Dynamic dynamic.Interface
+	// Namespace is the installation namespace holding action and release
+	// records (KOSD-C-102); empty selects api.SystemNamespace.
+	Namespace string
 	// Source reads projections; defaults to a live source over Dynamic.
 	Source ObjectSource
 	// Extensions resolves the object classes active extension components
@@ -245,6 +248,7 @@ type Config struct {
 // one to a caller (C-13, F9).
 type Server struct {
 	dynamic            dynamic.Interface
+	namespace          string
 	source             ObjectSource
 	readSource         ObjectSource
 	extensions         ExtensionKinds
@@ -285,6 +289,7 @@ func New(config Config) (*Server, error) {
 	}
 	server := &Server{
 		dynamic:            config.Dynamic,
+		namespace:          config.Namespace,
 		source:             config.Source,
 		extensions:         config.Extensions,
 		extensionInstalls:  config.ExtensionInstalls,

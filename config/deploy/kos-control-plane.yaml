@@ -258,6 +258,8 @@ spec:
       - args:
         - -packages
         - /var/lib/kosd/packages
+        - -namespace
+        - kos-system
         - -webhook-address
         - :9443
         - -webhook-service

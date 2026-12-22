@@ -219,6 +219,9 @@ func markUnavailableProviders(comparison *CapabilityResult, unavailable []string
 
 // Options configures a Controller.
 type Options struct {
+	// Namespace is the installation namespace holding action records and
+	// abandonment manifests; empty selects api.SystemNamespace.
+	Namespace string
 	// Capabilities supplies the registered capabilities; nil registers none.
 	Capabilities CapabilitySource
 	// Volumes answers the volume facts the upgrade preflight reads; nil reads
@@ -249,6 +252,7 @@ type Options struct {
 // the declared namespace and drives the phase of C-33.
 type Controller struct {
 	store        Store
+	namespace    string
 	capabilities CapabilitySource
 	volumes      VolumeSource
 	providers    ProviderSource
@@ -263,6 +267,7 @@ type Controller struct {
 func NewController(store Store, options Options) *Controller {
 	controller := &Controller{
 		store:        store,
+		namespace:    options.Namespace,
 		capabilities: options.Capabilities,
 		volumes:      options.Volumes,
 		providers:    options.Providers,
@@ -290,7 +295,19 @@ func NewController(store Store, options Options) *Controller {
 	if controller.nodeGrace <= 0 {
 		controller.nodeGrace = nodehealth.DefaultGrace
 	}
+	if controller.namespace == "" {
+		controller.namespace = api.SystemNamespace
+	}
 	return controller
+}
+
+// systemNamespace is the installation namespace the reconciler keeps its own
+// records in.
+func (c *Controller) systemNamespace() string {
+	if c.namespace != "" {
+		return c.namespace
+	}
+	return api.SystemNamespace
 }
 
 // ReferencesInstalled reports whether the controller holds the gate an uninstall
@@ -871,8 +888,9 @@ func (c *Controller) blockUninstall(ctx context.Context, application *v1beta1.Ap
 // writing once leaves the manifest readable after the application object is
 // gone.
 func (c *Controller) writeAbandonment(ctx context.Context, application *v1beta1.Application) error {
+	systemNamespace := c.systemNamespace()
 	name := AbandonmentName(string(application.UID))
-	ref := write.Ref{Version: "v1", Kind: "ConfigMap", Namespace: api.SystemNamespace, Name: name}
+	ref := write.Ref{Version: "v1", Kind: "ConfigMap", Namespace: systemNamespace, Name: name}
 	if _, err := c.store.Get(ctx, ref); err == nil {
 		return nil
 	} else if !apierrors.IsNotFound(err) {
@@ -926,7 +944,7 @@ func (c *Controller) writeAbandonment(ctx context.Context, application *v1beta1.
 		"immutable":  true,
 		"metadata": map[string]any{
 			"name":      name,
-			"namespace": api.SystemNamespace,
+			"namespace": systemNamespace,
 			"labels": map[string]any{
 				markers.ManagedBy:      write.ManagedByValue,
 				write.AbandonmentLabel: string(application.UID),
@@ -978,7 +996,7 @@ func (c *Controller) pendingAction(ctx context.Context, application *v1beta1.App
 	if application.UID == "" {
 		return "", nil, nil
 	}
-	records, err := c.store.List(ctx, configMapResource, api.SystemNamespace, ActionOwnerLabel+"="+string(application.UID))
+	records, err := c.store.List(ctx, configMapResource, c.systemNamespace(), ActionOwnerLabel+"="+string(application.UID))
 	if apierrors.IsNotFound(err) {
 		return "", nil, nil
 	}
@@ -1016,7 +1034,7 @@ func (c *Controller) deleteRecord(ctx context.Context, record *unstructured.Unst
 		return nil
 	}
 	ref := write.RefOf(record)
-	err := c.store.Delete(ctx, api.SystemNamespace, ref)
+	err := c.store.Delete(ctx, c.systemNamespace(), ref)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}

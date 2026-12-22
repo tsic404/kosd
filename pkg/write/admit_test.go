@@ -1230,6 +1230,26 @@ func TestClassOfClaimBeforeNamespace(t *testing.T) {
 	}
 }
 
+// TestClassOfSystemNamespaceFollowsTheScope covers C-04's system row for a
+// non-default installation: the installation namespace classifies as system
+// only when the scope names it, and kos-system stops being system for it.
+func TestClassOfSystemNamespaceFollowsTheScope(t *testing.T) {
+	nonDefault := Ref{Version: "v1", Kind: "ConfigMap", Namespace: "ops-system", Name: "record"}
+	if got := ClassOf(nonDefault, Scope{SystemNamespace: "ops-system"}); got != ClassSystem {
+		t.Fatalf("a record in the installation namespace is %q, want %q", got, ClassSystem)
+	}
+	if got := ClassOf(nonDefault, Scope{}); got == ClassSystem {
+		t.Fatalf("a record outside the default system namespace is %q, want it not to be system", got)
+	}
+	legacy := Ref{Version: "v1", Kind: "ConfigMap", Namespace: api.SystemNamespace, Name: "record"}
+	if got := ClassOf(legacy, Scope{SystemNamespace: "ops-system"}); got == ClassSystem {
+		t.Fatalf("kos-system is still classified as %q for an ops-system installation", got)
+	}
+	if got := ClassOf(legacy, Scope{}); got != ClassSystem {
+		t.Fatalf("kos-system without a configured namespace is %q, want %q", got, ClassSystem)
+	}
+}
+
 // TestEndpointRouteAllocation covers C-04's route row the way C-43 fixes it: the
 // endpoint reconciler writes the two route kinds in one entry's namespace and
 // nothing else, whatever the scope claims.

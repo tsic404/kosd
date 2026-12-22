@@ -46,15 +46,27 @@ func routeRef(kind, namespace, name string) write.Ref {
 // subject cannot widen the row into another downstream kind.
 func (r *Reconciler) routeWriter(namespace string) *write.Writer {
 	scoped := *r.writer
-	scoped.Scope = write.Scope{Namespaces: map[string]bool{namespace: true}}
+	scoped.Scope = write.Scope{
+		Namespaces:      map[string]bool{namespace: true},
+		SystemNamespace: r.writer.Scope.SystemNamespace,
+	}
 	return &scoped
+}
+
+// systemNamespace is the installation namespace the endpoint reconciler keeps
+// routes out of (C-04).
+func (r *Reconciler) systemNamespace() string {
+	if namespace := r.writer.Scope.SystemNamespace; namespace != "" {
+		return namespace
+	}
+	return api.SystemNamespace
 }
 
 // syncRoute makes the endpoint's downstream object match its admission (C-43).
 // An admitted entry owns exactly the kind its shape maps to and nothing else; an
 // unadmitted entry, mdns and a deleted entry own no route object.
 func (r *Reconciler) syncRoute(ctx context.Context, endpoint *unstructured.Unstructured, entry Entry, admitted bool) error {
-	if entry.Ref.Namespace == api.SystemNamespace {
+	if entry.Ref.Namespace == r.systemNamespace() {
 		return errRouteNamespace
 	}
 	writer := r.routeWriter(entry.Ref.Namespace)

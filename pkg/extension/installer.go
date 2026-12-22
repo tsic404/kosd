@@ -37,6 +37,10 @@ const UnmanagedComponentMessage = "系统组件未带 managed-by 归属标记，
 type Installer struct {
 	// Dynamic reads the system components.
 	Dynamic dynamic.Interface
+	// Namespace is the installation namespace holding the contribution
+	// inventories and release records (KOSD-C-116). Empty selects
+	// api.SystemNamespace.
+	Namespace string
 	// Resources maps a kernel kind to its served resource name.
 	Resources map[schema.GroupKind]string
 	// Artifacts resolves a package reference to its bytes.
@@ -82,6 +86,14 @@ type Installer struct {
 	Readiness ControllerReadiness
 	// Log records preference bookkeeping failures; nil discards them.
 	Log *slog.Logger
+}
+
+// systemNamespace is the namespace the installation keeps its own records in.
+func (i *Installer) systemNamespace() string {
+	if i.Namespace != "" {
+		return i.Namespace
+	}
+	return api.SystemNamespace
 }
 
 // ControllerReadiness computes the ControllerReady condition for one
@@ -215,6 +227,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 		Artifacts:  i.Artifacts,
 		References: i.References,
 		Serving:    serving,
+		Namespace:  i.systemNamespace(),
 	}
 	blocked, releases, err := gate.Reconcile(ctx)
 	if err != nil {
@@ -1076,7 +1089,7 @@ func (i *Installer) readInventories(ctx context.Context, requests []Request) (ma
 	previous := make(map[string]inventoryBefore, len(requests))
 	failures := make(map[string]error)
 	for _, request := range requests {
-		registered, found, err := readRegistered(ctx, i.Dynamic, types.UID(request.UID))
+		registered, found, err := readRegistered(ctx, i.Dynamic, i.systemNamespace(), types.UID(request.UID))
 		if err != nil {
 			// Without the standing record this pass could not restore what it
 			// overwrote, so the component stays out of service this round.
@@ -1092,11 +1105,11 @@ func (i *Installer) readInventories(ctx context.Context, requests []Request) (ma
 // the pass. It bypasses the rule that keeps a served record from being
 // downgraded, because the point here is to take back a served fact the round
 // wrote for a component it did not publish (C-102).
-func restoreRegistered(ctx context.Context, writer *write.Writer, uid types.UID, registered Registered) error {
+func restoreRegistered(ctx context.Context, writer *write.Writer, namespace string, uid types.UID, registered Registered) error {
 	if writer == nil || uid == "" {
 		return nil
 	}
-	stored, current, found, err := readRegisteredObject(ctx, writer.Dynamic, uid)
+	stored, current, found, err := readRegisteredObject(ctx, writer.Dynamic, namespace, uid)
 	if err != nil {
 		return err
 	}
@@ -1117,7 +1130,7 @@ func restoreRegistered(ctx context.Context, writer *write.Writer, uid types.UID,
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
 			"name":      ContributionName(uid),
-			"namespace": api.SystemNamespace,
+			"namespace": namespace,
 			"labels":    map[string]any{ContributionLabel: string(uid)},
 		},
 		"data": map[string]any{ContributionKey: string(encoded)},
@@ -1169,22 +1182,22 @@ func (i *Installer) rollbackUnpublished(ctx context.Context, previous map[string
 			// projection serves: another projection's handover of its classes is
 			// not what it serves now, and an older inventory is not either
 			// (C-102).
-			current, found, err := readRegistered(ctx, i.Dynamic, before.uid)
+			current, found, err := readRegistered(ctx, i.Dynamic, i.systemNamespace(), before.uid)
 			if err == nil && found && sameRegisteredFacts(current, want) {
 				continue
 			}
-			if err := writeRegistered(ctx, i.Status, before.uid, want); err != nil {
+			if err := writeRegistered(ctx, i.Status, i.systemNamespace(), before.uid, want); err != nil {
 				failures = append(failures, fmt.Errorf("rewrite the contribution inventory of %s: %w", name, err))
 			}
 			continue
 		}
 		if before.found {
-			if err := restoreRegistered(ctx, i.Status, before.uid, before.registered); err != nil && !errors.Is(err, errInventoryUnmanaged) {
+			if err := restoreRegistered(ctx, i.Status, i.systemNamespace(), before.uid, before.registered); err != nil && !errors.Is(err, errInventoryUnmanaged) {
 				failures = append(failures, fmt.Errorf("restore the contribution inventory of %s: %w", name, err))
 			}
 			continue
 		}
-		if err := clearRegistered(ctx, i.Dynamic, i.Status, before.uid); err != nil {
+		if err := clearRegistered(ctx, i.Dynamic, i.Status, i.systemNamespace(), before.uid); err != nil {
 			failures = append(failures, fmt.Errorf("drop the unpublished inventory of %s: %w", name, err))
 		}
 	}
@@ -1433,7 +1446,7 @@ func (i *Installer) recordServedFacts(ctx context.Context, object *unstructured.
 		Served:        true,
 		Digest:        result.Digest,
 	}
-	return writeRegistered(ctx, i.Status, object.GetUID(), registered)
+	return writeRegistered(ctx, i.Status, i.systemNamespace(), object.GetUID(), registered)
 }
 
 // recordInstallations writes the pre-registration of every package that
@@ -1446,7 +1459,7 @@ func (i *Installer) recordInstallations(ctx context.Context, requests []Request)
 	// The epoch is the first moment this kernel recorded installations before
 	// serving them. A component created before it has no provable history, so a
 	// missing served record cannot prove it never served (C-102).
-	if _, _, err := ensureInstallationEpoch(ctx, i.Status); err != nil {
+	if _, _, err := ensureInstallationEpoch(ctx, i.Status, i.systemNamespace()); err != nil {
 		i.logger().Error("record the installation epoch", "error", err)
 	}
 	failures := make(map[string]error)
@@ -1470,7 +1483,7 @@ func (i *Installer) recordInstallations(ctx context.Context, requests []Request)
 			Retention:     loaded.Retention,
 			Digest:        artifact.Digest,
 		}
-		if err := writeRegistered(ctx, i.Status, types.UID(request.UID), registered); err != nil {
+		if err := writeRegistered(ctx, i.Status, i.systemNamespace(), types.UID(request.UID), registered); err != nil {
 			// A record that cannot carry this round's facts keeps the component
 			// out of service instead of serving under a record naming something
 			// else; a record that already matches is not a failure (C-02, C-102).

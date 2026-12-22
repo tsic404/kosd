@@ -1,10 +1,13 @@
 package kernel
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/install"
 )
 
@@ -20,6 +23,7 @@ func TestParseOptions__defaults_are_the_documented_deployment(t *testing.T) {
 	}
 	cases := map[string]struct{ got, want string }{
 		"address":                  {options.Address, defaultAddress},
+		"namespace":                {options.Namespace, api.SystemNamespace},
 		"database":                 {options.DatabasePath, install.DatabasePath},
 		"packages":                 {options.PackagesPath, install.PackageDirectory},
 		"token table directory":    {options.TokenTableDir, install.TokenTableDirectory},
@@ -54,6 +58,7 @@ func TestParseOptions__reads_every_flag_the_deployment_passes(t *testing.T) {
 		"-address=127.0.0.1:9090",
 		"-kubeconfig=/etc/kos/kubeconfig",
 		"-database=/var/lib/kosd/state/kos.db",
+		"-namespace=ops-system",
 		"-packages=/var/lib/kosd/packages",
 		"-token-table-dir=/var/lib/kosd/tokens",
 		"-memory-limit=536870912",
@@ -75,6 +80,7 @@ func TestParseOptions__reads_every_flag_the_deployment_passes(t *testing.T) {
 	}
 	checks := map[string]struct{ got, want string }{
 		"address":               {options.Address, "127.0.0.1:9090"},
+		"namespace":             {options.Namespace, "ops-system"},
 		"kubeconfig":            {options.Kubeconfig, "/etc/kos/kubeconfig"},
 		"database":              {options.DatabasePath, "/var/lib/kosd/state/kos.db"},
 		"packages":              {options.PackagesPath, "/var/lib/kosd/packages"},
@@ -128,5 +134,47 @@ func TestParseOptions__refuses_a_malformed_value(t *testing.T) {
 	_, err := ParseOptions([]string{"-memory-limit=half-a-gigabyte"})
 	if err == nil || !strings.Contains(err.Error(), "memory-limit") {
 		t.Fatalf("a non-numeric memory limit = %v, want the flag named", err)
+	}
+}
+
+// TestParseOptions__resolvesTheInstallationNamespaceFromTheServiceAccount
+// covers KOSD-C-116 and ADM-C-54: an explicit -namespace still wins, an
+// omitted one reads the pod's mounted ServiceAccount namespace so a control
+// plane the installer starts without the flag keeps the installation's
+// namespace, and a missing or blank file keeps the historical kos-system
+// default.
+func TestParseOptions__resolvesTheInstallationNamespaceFromTheServiceAccount(t *testing.T) {
+	directory := t.TempDir()
+	mounted := filepath.Join(directory, "namespace")
+	if err := os.WriteFile(mounted, []byte("ops-system\n"), 0o600); err != nil {
+		t.Fatalf("write the mounted namespace: %v", err)
+	}
+	blank := filepath.Join(directory, "blank")
+	if err := os.WriteFile(blank, []byte("\n"), 0o600); err != nil {
+		t.Fatalf("write the blank namespace: %v", err)
+	}
+	missing := filepath.Join(directory, "missing")
+
+	cases := []struct {
+		name string
+		args []string
+		file string
+		want string
+	}{
+		{name: "explicit flag overrides the service account", args: []string{"-namespace=install-a"}, file: mounted, want: "install-a"},
+		{name: "omitted flag reads the service account", file: mounted, want: "ops-system"},
+		{name: "missing file keeps the default", file: missing, want: api.SystemNamespace},
+		{name: "blank file keeps the default", file: blank, want: api.SystemNamespace},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			options, err := parseOptions(test.args, test.file)
+			if err != nil {
+				t.Fatalf("parse arguments: %v", err)
+			}
+			if options.Namespace != test.want {
+				t.Fatalf("namespace = %q, want %q", options.Namespace, test.want)
+			}
+		})
 	}
 }

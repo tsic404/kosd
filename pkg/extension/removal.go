@@ -157,7 +157,10 @@ func coversClass(entry Retention, classes []ObjectClass) bool {
 // C-03 allocates for extension objects.
 func deleteClassName(ctx context.Context, writer *write.Writer, class ObjectClass, object *unstructured.Unstructured) error {
 	scoped := *writer
-	scoped.Scope = write.Scope{Groups: map[string]bool{class.Group: true}}
+	scoped.Scope = write.Scope{
+		Groups:          map[string]bool{class.Group: true},
+		SystemNamespace: writer.Scope.SystemNamespace,
+	}
 	resources := make(map[schema.GroupKind]string, len(writer.Resources)+1)
 	for key, plural := range writer.Resources {
 		resources[key] = plural
@@ -177,18 +180,18 @@ func deleteClassName(ctx context.Context, writer *write.Writer, class ObjectClas
 // writeResiduals records the uninstall manifest once. A second write is a
 // no-op: the manifest is immutable. An uninstall whose data set is empty keeps
 // its old shape and writes nothing.
-func writeResiduals(ctx context.Context, writer *write.Writer, uid types.UID, entries []Residual) error {
+func writeResiduals(ctx context.Context, writer *write.Writer, namespace string, uid types.UID, entries []Residual) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	return writeResidualManifest(ctx, writer, uid, entries)
+	return writeResidualManifest(ctx, writer, namespace, uid, entries)
 }
 
 // writeResidualManifest records the uninstall manifest whether or not it has
 // entries. A release under an unreadable declaration always leaves a readable
 // final record, even when no data could be attributed to the component
 // (C-102).
-func writeResidualManifest(ctx context.Context, writer *write.Writer, uid types.UID, entries []Residual) error {
+func writeResidualManifest(ctx context.Context, writer *write.Writer, namespace string, uid types.UID, entries []Residual) error {
 	encoded, err := EncodeResiduals(entries)
 	if err != nil {
 		return err
@@ -199,7 +202,7 @@ func writeResidualManifest(ctx context.Context, writer *write.Writer, uid types.
 		"immutable":  true,
 		"metadata": map[string]any{
 			"name":      ResidualName(uid),
-			"namespace": api.SystemNamespace,
+			"namespace": namespace,
 			"labels": map[string]any{
 				markers.ManagedBy: write.ManagedByValue,
 				ResidualLabel:     string(uid),

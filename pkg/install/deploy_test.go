@@ -64,6 +64,9 @@ func TestDeployManifestMatchesRenderer(t *testing.T) {
 func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 	plans := map[string]Plan{
 		"existing-cluster": {Mode: ModeExisting, Owner: "owner"},
+		"non-default-namespace": {
+			Mode: ModeExisting, Owner: "owner", Namespace: "ops-system",
+		},
 		"external-control-plane": {
 			Mode: ModeExternal, Owner: "owner",
 			Managed: ManagedEndpoint{Server: "https://managed.example"},
@@ -81,10 +84,11 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 		}
 		container, _ := containers[0].(map[string]any)
 		if args, _ := container["args"].([]any); !hasArgument(args, "-packages", PackageDirectory) ||
+			!hasArgument(args, "-namespace", normalized.Namespace) ||
 			!hasArgument(args, "-token-table-dir", TokenTableDirectory) ||
 			!hasArgument(args, "-database", DatabasePath) {
-			t.Fatalf("%s: args = %v, want -packages %s, -token-table-dir %s and -database %s",
-				name, container["args"], PackageDirectory, TokenTableDirectory, DatabasePath)
+			t.Fatalf("%s: args = %v, want -packages %s, -namespace %s, -token-table-dir %s and -database %s",
+				name, container["args"], PackageDirectory, normalized.Namespace, TokenTableDirectory, DatabasePath)
 		}
 		mounts, _ := container["volumeMounts"].([]any)
 		if !hasPackageMount(mounts) {

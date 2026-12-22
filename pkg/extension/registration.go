@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 
-	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -103,7 +102,7 @@ func ContributionName(uid types.UID) string {
 // writeRegistered records the inventory a readable declaration established. A
 // component without a verified package never overwrites it: an unreadable
 // package is the case this record exists for.
-func writeRegistered(ctx context.Context, writer *write.Writer, uid types.UID, registered Registered) error {
+func writeRegistered(ctx context.Context, writer *write.Writer, namespace string, uid types.UID, registered Registered) error {
 	if writer == nil || uid == "" {
 		return nil
 	}
@@ -111,7 +110,7 @@ func writeRegistered(ctx context.Context, writer *write.Writer, uid types.UID, r
 	// meaningful, so a reader can tell this record's shape from the older ones.
 	registered.EdgesRecorded = true
 	registered.ServedKnown = true
-	stored, current, found, err := readRegisteredObject(ctx, writer.Dynamic, uid)
+	stored, current, found, err := readRegisteredObject(ctx, writer.Dynamic, namespace, uid)
 	if err != nil {
 		return err
 	}
@@ -134,7 +133,7 @@ func writeRegistered(ctx context.Context, writer *write.Writer, uid types.UID, r
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
 			"name":      ContributionName(uid),
-			"namespace": api.SystemNamespace,
+			"namespace": namespace,
 			"labels":    map[string]any{ContributionLabel: string(uid)},
 		},
 		"data": map[string]any{ContributionKey: string(encoded)},
@@ -209,19 +208,19 @@ func attributionOf(object *unstructured.Unstructured) markers.Attribution {
 
 // readRegistered reads one component's inventory. A component without one
 // returns false and no error: the release then judges what it can see.
-func readRegistered(ctx context.Context, client dynamic.Interface, uid types.UID) (Registered, bool, error) {
-	_, registered, found, err := readRegisteredObject(ctx, client, uid)
+func readRegistered(ctx context.Context, client dynamic.Interface, namespace string, uid types.UID) (Registered, bool, error) {
+	_, registered, found, err := readRegisteredObject(ctx, client, namespace, uid)
 	return registered, found, err
 }
 
 // readRegisteredObject reads one component's inventory together with the stored
 // object, so a writer can tell how it was attributed before writing it again.
-func readRegisteredObject(ctx context.Context, client dynamic.Interface, uid types.UID) (*unstructured.Unstructured, Registered, bool, error) {
+func readRegisteredObject(ctx context.Context, client dynamic.Interface, namespace string, uid types.UID) (*unstructured.Unstructured, Registered, bool, error) {
 	if client == nil || uid == "" {
 		return nil, Registered{}, false, nil
 	}
 	object, err := client.Resource(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}).
-		Namespace(api.SystemNamespace).Get(ctx, ContributionName(uid), metav1.GetOptions{})
+		Namespace(namespace).Get(ctx, ContributionName(uid), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, Registered{}, false, nil
 	}
@@ -244,13 +243,13 @@ func readRegisteredObject(ctx context.Context, client dynamic.Interface, uid typ
 
 // clearRegistered drops one component's inventory once its uninstall wrote the
 // abandonment manifest that carries the same facts in their final shape.
-func clearRegistered(ctx context.Context, client dynamic.Interface, writer *write.Writer, uid types.UID) error {
+func clearRegistered(ctx context.Context, client dynamic.Interface, writer *write.Writer, namespace string, uid types.UID) error {
 	if client == nil || writer == nil || uid == "" {
 		return nil
 	}
-	ref := write.Ref{Version: "v1", Kind: "ConfigMap", Namespace: api.SystemNamespace, Name: ContributionName(uid)}
+	ref := write.Ref{Version: "v1", Kind: "ConfigMap", Namespace: namespace, Name: ContributionName(uid)}
 	if err := writer.Delete(ctx, write.SubjectInstaller, write.Session{}, ref); err != nil && !apierrors.IsNotFound(err) {
-		if object, _, found, readErr := readRegisteredObject(ctx, client, uid); readErr == nil && found && attributionOf(object) != markers.AttributionManaged {
+		if object, _, found, readErr := readRegisteredObject(ctx, client, namespace, uid); readErr == nil && found && attributionOf(object) != markers.AttributionManaged {
 			// A record an earlier kernel wrote without the marker is not the
 			// installer's to delete; the manifest written just before it already
 			// carries the same facts (C-102).
@@ -289,11 +288,11 @@ const (
 // ensureInstallationEpoch records the boundary and returns it. An existing
 // record is authoritative: only the earliest kernel that recorded installations
 // fixes the boundary, so a restart never moves it.
-func ensureInstallationEpoch(ctx context.Context, writer *write.Writer) (time.Time, bool, error) {
+func ensureInstallationEpoch(ctx context.Context, writer *write.Writer, namespace string) (time.Time, bool, error) {
 	if writer == nil || writer.Dynamic == nil {
 		return time.Time{}, false, nil
 	}
-	if epoch, found, err := readInstallationEpoch(ctx, writer.Dynamic); err != nil || found {
+	if epoch, found, err := readInstallationEpoch(ctx, writer.Dynamic, namespace); err != nil || found {
 		return epoch, found, err
 	}
 	epoch := time.Now().UTC()
@@ -302,7 +301,7 @@ func ensureInstallationEpoch(ctx context.Context, writer *write.Writer) (time.Ti
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
 			"name":      installationEpochName,
-			"namespace": api.SystemNamespace,
+			"namespace": namespace,
 		},
 		"data": map[string]any{installationEpochKey: epoch.Format(time.RFC3339)},
 	}}
@@ -314,11 +313,11 @@ func ensureInstallationEpoch(ctx context.Context, writer *write.Writer) (time.Ti
 
 // readInstallationEpoch reads the boundary. A missing record leaves the
 // boundary unknown, which a reader must treat conservatively.
-func readInstallationEpoch(ctx context.Context, client dynamic.Interface) (time.Time, bool, error) {
+func readInstallationEpoch(ctx context.Context, client dynamic.Interface, namespace string) (time.Time, bool, error) {
 	if client == nil {
 		return time.Time{}, false, nil
 	}
-	object, err := client.Resource(configMapResource).Namespace(api.SystemNamespace).
+	object, err := client.Resource(configMapResource).Namespace(namespace).
 		Get(ctx, installationEpochName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return time.Time{}, false, nil
