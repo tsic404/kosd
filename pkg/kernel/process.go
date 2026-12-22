@@ -73,6 +73,10 @@ func Start(ctx context.Context, options Options) (*Process, error) {
 
 func start(ctx context.Context, options Options, logger *slog.Logger) (*Process, error) {
 	slog.SetDefault(logger)
+	namespace := options.Namespace
+	if namespace == "" {
+		namespace = api.SystemNamespace
+	}
 
 	restConfig, err := clusterConfig(options.Kubeconfig)
 	if err != nil {
@@ -157,6 +161,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// keeps its readiness out of this installation-owned seam.
 	runtimeManager := NewRuntimeManager(RuntimeManagerOptions{
 		Kube:        kubeClient,
+		Namespace:   namespace,
 		Dynamic:     dynamicClient,
 		Definitions: extension.ClusterDefinitions{Client: dynamicClient},
 		Resources:   resources,
@@ -169,7 +174,11 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		controllerReadiness = runtimeManager
 		controllerSource = runtimeManager.Dispatch
 	}
-	kernelWriter := &write.Writer{Dynamic: dynamicClient, Resources: resources}
+	kernelWriter := &write.Writer{
+		Dynamic:   dynamicClient,
+		Resources: resources,
+		Scope:     write.Scope{SystemNamespace: namespace},
+	}
 	endpoint, certificate, err := webhookEndpoint(options.WebhookAddress, options.WebhookURL, options.WebhookService)
 	if err != nil {
 		store.Close()
@@ -181,7 +190,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		ordering = reference.NewService(&reference.Service{
 			Dynamic:  dynamicClient,
 			Resolver: referenceResolver{projection: projection},
-			Registry: &reference.ConfigMapRegistry{Dynamic: dynamicClient, Namespace: api.SystemNamespace},
+			Registry: &reference.ConfigMapRegistry{Dynamic: dynamicClient, Namespace: namespace},
 			Terminal: reference.AuditTerminal{Path: options.AuditLogPath},
 			Endpoint: endpoint,
 			Ready:    webhookUp.Load,
@@ -201,6 +210,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// source belongs there (ADR-046).
 	componentInstaller := &extension.Installer{
 		Dynamic:   dynamicClient,
+		Namespace: namespace,
 		Resources: resources,
 		Artifacts: artifacts,
 		Status:    kernelWriter,
@@ -232,6 +242,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	owner := firstOwnerName(ctx, store)
 	loops, err := newKernelLoops(loopConfig{
 		Dynamic:             dynamicClient,
+		Namespace:           namespace,
 		Resources:           resources,
 		Writer:              kernelWriter,
 		Projection:          projection,
@@ -288,6 +299,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	}
 	domain, err := controlplane.New(controlplane.Config{
 		Dynamic:           dynamicClient,
+		Namespace:         namespace,
 		Extensions:        projection,
 		ExtensionInstalls: projection,
 		ExtensionWriter:   extensionWriter,
@@ -301,6 +313,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 			Resources: resources,
 			Status:    kernelWriter,
 			Artifacts: artifacts,
+			Namespace: namespace,
 			// The release judge consults the projection this process publishes,
 			// so a substitute is judged against what is served now rather than a
 			// record of what it once registered (C-28, C-101).
@@ -316,7 +329,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Logs:        controlplane.NewClusterLogs(kubeClient),
 		// Channel credentials are the control plane's own Secret: the executor
 		// identity never sees them (KOSD-C-14, NOTIFY-C-5).
-		ChannelCredentials: credential.ClusterCredentials{Kube: kubeClient, Namespace: api.SystemNamespace},
+		ChannelCredentials: credential.ClusterCredentials{Kube: kubeClient, Namespace: namespace},
 		Terminal: controlplane.TerminalConfig{
 			Console:     identity.TerminalSessions{Service: accounts, Store: store},
 			Audit:       identity.TerminalAuditTrail{Store: store},
@@ -346,7 +359,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Members:      memberSource{store: store},
 		Terminal:     domain,
 		NotificationSecrets: credential.SecretSource{Channels: credential.ClusterChannels{
-			Dynamic: dynamicClient, Kube: kubeClient, Namespace: api.SystemNamespace,
+			Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace,
 		}},
 	})
 	appsService := apps.New(projection)
@@ -434,9 +447,9 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// every delivery without an input, so its failure reaches the process exit
 	// path instead of staying a log line.
 	credentialFailure := startCredentialEntry(ctx, options, &credential.Handler{
-		Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: api.SystemNamespace},
-		Channels: credential.ClusterChannels{Dynamic: dynamicClient, Kube: kubeClient, Namespace: api.SystemNamespace},
-		Ledger:   credential.SecretLedger{Kube: kubeClient, Namespace: api.SystemNamespace},
+		Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: namespace},
+		Channels: credential.ClusterChannels{Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace},
+		Ledger:   credential.SecretLedger{Kube: kubeClient, Namespace: namespace},
 		Log:      logger,
 	}, logger)
 	go func() {

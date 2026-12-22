@@ -10,7 +10,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -143,12 +142,13 @@ func (s *Server) writeComponentReleaseRecord(ctx context.Context, component map[
 	if err != nil || uid == "" {
 		return nil, false, internal(StageRead, "读取系统组件 UID 失败")
 	}
+	namespace := s.systemNamespace()
 	record := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
 			"name":      write.ComponentReleaseRecord(types.UID(uid)),
-			"namespace": api.SystemNamespace,
+			"namespace": namespace,
 			"labels": map[string]any{
 				markers.ManagedBy:       write.ManagedByValue,
 				write.ActionRecordLabel: write.ComponentReleaseAction,
@@ -157,7 +157,7 @@ func (s *Server) writeComponentReleaseRecord(ctx context.Context, component map[
 		},
 		"data": map[string]any{write.ComponentReleaseDataKey: name},
 	}}
-	resource := s.dynamic.Resource(configMapType.GVR()).Namespace(api.SystemNamespace)
+	resource := s.dynamic.Resource(configMapType.GVR()).Namespace(namespace)
 	created, err := resource.Create(ctx, record, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {

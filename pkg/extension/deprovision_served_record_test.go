@@ -92,13 +92,13 @@ func setInstallationEpoch(t *testing.T, client *dynamicfake.FakeDynamicClient, v
 // writer, so a case can show what a later pass reads back.
 func rewriteInventory(t *testing.T, client *dynamicfake.FakeDynamicClient, uid types.UID, change func(*Registered)) {
 	t.Helper()
-	registered, found, err := readRegistered(context.Background(), client, uid)
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, uid)
 	if err != nil || !found {
 		t.Fatalf("read the inventory of %s: found %v err %v", uid, found, err)
 	}
 	change(&registered)
 	resources := gateResources()
-	if err := writeRegistered(context.Background(), &write.Writer{Dynamic: client, Resources: resources}, uid, registered); err != nil {
+	if err := writeRegistered(context.Background(), &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, uid, registered); err != nil {
 		t.Fatalf("rewrite the inventory of %s: %v", uid, err)
 	}
 }
@@ -194,7 +194,7 @@ func TestInstall__a_failed_served_record_does_not_release_the_target(t *testing.
 	}
 	// The pass wrote no served fact and nothing stood before it, so the record
 	// this round tried to write is gone rather than left claiming service.
-	registered, found, err := readRegistered(context.Background(), client, "uid-alt")
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, "uid-alt")
 	if err != nil {
 		t.Fatalf("read the alt inventory: %v", err)
 	}
@@ -364,7 +364,7 @@ func TestInstall__a_baseline_inventory_keeps_serving_while_the_release_is_held(t
 			t.Fatalf("pass %d wrote a manifest for a held deletion: %+v", pass, residuals)
 		}
 	}
-	registered, found, err := readRegistered(context.Background(), client, uid)
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, uid)
 	if err != nil || !found {
 		t.Fatalf("read the upgraded inventory: found %v err %v", found, err)
 	}
@@ -522,7 +522,7 @@ func packDeclaration(t *testing.T, artifacts MemoryArtifacts, reference string, 
 // does not describe a served installation.
 func servedRecord(t *testing.T, client *dynamicfake.FakeDynamicClient, uid types.UID, digest string) Registered {
 	t.Helper()
-	registered, found, err := readRegistered(context.Background(), client, uid)
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, uid)
 	if err != nil || !found {
 		t.Fatalf("read the inventory of %s: found %v err %v", uid, found, err)
 	}
@@ -1008,7 +1008,7 @@ func TestInstall__a_transitive_dependency_failure_leaves_every_dependent_unrecor
 	// No component in the chain may be recorded as served: the failure is two
 	// hops away from the top one.
 	for name, uid := range map[string]string{"base": "uid-base", "middle": "uid-middle", "top": "uid-top"} {
-		registered, found, err := readRegistered(context.Background(), client, types.UID(uid))
+		registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, types.UID(uid))
 		if err != nil {
 			t.Fatalf("read the inventory of %s: %v", name, err)
 		}
@@ -1048,7 +1048,7 @@ func TestInstall__a_held_terminating_component_without_activation_is_not_recorde
 	if !deletionBlocked(t, client, "target") {
 		t.Fatal("the target was released although its dependent names it")
 	}
-	registered, found, err := readRegistered(context.Background(), client, "uid-target")
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, "uid-target")
 	if err != nil {
 		t.Fatalf("read the target inventory: %v", err)
 	}
@@ -1256,7 +1256,7 @@ func TestInstall__a_held_instance_takes_the_identifier_back_from_a_live_candidat
 	}
 	// The live candidate lost the identifier, so this round gave it no service
 	// to record and it publishes nothing.
-	registered, found, err := readRegistered(context.Background(), client, "uid-desktop-new")
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, "uid-desktop-new")
 	if err != nil {
 		t.Fatalf("read the candidate inventory: %v", err)
 	}
@@ -1344,7 +1344,7 @@ func TestInstall__a_failed_satisfying_capability_provider_holds_its_dependents(t
 	}
 	// The healthy pass records the consumer as served: the v2 provider met its
 	// requirement.
-	healthyRecord, healthyFound, err := readRegistered(context.Background(), healthy, "uid-policy-consumer")
+	healthyRecord, healthyFound, err := readRegistered(context.Background(), healthy, api.SystemNamespace, "uid-policy-consumer")
 	if err != nil || !healthyFound || !healthyRecord.ServedFacts() {
 		t.Fatalf("consumer inventory = %+v found %v err %v, want a served record before the fault", healthyRecord, healthyFound, err)
 	}
@@ -1368,14 +1368,14 @@ func TestInstall__a_failed_satisfying_capability_provider_holds_its_dependents(t
 	}
 	// The satisfying provider could not record its service, and the consumer has
 	// no served fact either.
-	providerRecord, providerFound, err := readRegistered(context.Background(), client, "uid-policy-new")
+	providerRecord, providerFound, err := readRegistered(context.Background(), client, api.SystemNamespace, "uid-policy-new")
 	if err == nil && providerFound && providerRecord.ServedFacts() {
 		t.Fatalf("provider inventory = %+v, want no served fact after its write failed", providerRecord)
 	}
 	if phase := componentPhase(t, client, "aaa-consumer"); phase == PhaseReady || phase == PhaseInstalled {
 		t.Fatalf("consumer phase = %q, want it out of service on a capability version its requirement excludes", phase)
 	}
-	registered, found, err := readRegistered(context.Background(), client, "uid-policy-consumer")
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, "uid-policy-consumer")
 	if err != nil {
 		t.Fatalf("read the consumer inventory: %v", err)
 	}
@@ -1646,7 +1646,7 @@ func TestInstall__a_missing_root_provider_writes_no_waiting_component(t *testing
 		t.Fatalf("the pass after the root recovered: %v", err)
 	}
 	for name, uid := range map[string]string{"root": "uid-root", "x": "uid-x", "y": "uid-y"} {
-		registered, found, err := readRegistered(context.Background(), client, types.UID(uid))
+		registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, types.UID(uid))
 		if err != nil || !found || !registered.ServedFacts() {
 			t.Fatalf("%s inventory = %+v found %v err %v, want a served record", name, registered, found, err)
 		}
@@ -1692,7 +1692,7 @@ func releaseHandover(t *testing.T) (*dynamicfake.FakeDynamicClient, *Gate, map[s
 		}}},
 		Served: true, Digest: oldDigest,
 	}
-	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, types.UID("uid-old"), previous); err != nil {
+	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, types.UID("uid-old"), previous); err != nil {
 		t.Fatalf("write the standing inventory: %v", err)
 	}
 	return client, gate, resources, artifacts, previous
@@ -1749,14 +1749,14 @@ func TestInstall__a_late_refusal_keeps_the_inventory_with_the_returned_projectio
 	if installation.Registry().IsServing(gateReferrerGroup, "Gadget") {
 		t.Fatal("the candidate's class was published although it lost the identifier")
 	}
-	held, found, err := readRegistered(ctx, client, types.UID("uid-old"))
+	held, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-old"))
 	if err != nil || !found {
 		t.Fatalf("read the held inventory: found %v err %v", found, err)
 	}
 	if !sameRegisteredFacts(held, previous) {
 		t.Fatalf("inventory = %+v, want the record that stood before the pass %+v", held, previous)
 	}
-	candidate, found, err := readRegistered(ctx, client, types.UID("uid-new"))
+	candidate, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-new"))
 	if err != nil {
 		t.Fatalf("read the candidate inventory: %v", err)
 	}
@@ -1790,14 +1790,14 @@ func TestInstall__an_unjudged_release_leaves_no_released_fact(t *testing.T) {
 	if published != nil {
 		t.Fatal("an unjudged release published a projection")
 	}
-	stored, found, err := readRegistered(ctx, client, types.UID("uid-old"))
+	stored, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-old"))
 	if err != nil || !found {
 		t.Fatalf("read the released inventory: found %v err %v", found, err)
 	}
 	if !sameRegisteredFacts(stored, previous) {
 		t.Fatalf("inventory = %+v, want the record that stood before the pass %+v", stored, previous)
 	}
-	if candidate, found, err := readRegistered(ctx, client, types.UID("uid-new")); err != nil {
+	if candidate, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-new")); err != nil {
 		t.Fatalf("read the candidate inventory: %v", err)
 	} else if found && candidate.Served {
 		t.Fatalf("inventory = %+v, want no served fact without a published projection", candidate)
@@ -1849,12 +1849,12 @@ func TestGateDeclarations__an_unholdable_history_does_not_claim_the_identifier(t
 				gateComponent("base-b", "uid-new", "test://base-next", nextDigest, false),
 			)
 			resources := gateResources()
-			if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, types.UID("uid-old"), testCase.registered); err != nil {
+			if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, types.UID("uid-old"), testCase.registered); err != nil {
 				t.Fatalf("write the standing inventory: %v", err)
 			}
 			// The candidate's own record proves it serves this round; only the
 			// old instance's claim can keep it out of service.
-			if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, types.UID("uid-new"), Registered{
+			if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, types.UID("uid-new"), Registered{
 				Identifier: "example.base", Served: true, ServedKnown: true, Digest: nextDigest,
 				Contributions: Contributions{ObjectClasses: []ObjectClass{{
 					Group: gateReferrerGroup, Kind: "Gadget", Resource: "gadgets",
@@ -1901,7 +1901,7 @@ func TestInstall__a_refusal_whose_reclaim_fails_reports_the_error(t *testing.T) 
 	client, gate, resources, artifacts, _ := releaseHandover(t)
 	// The candidate's edge set is recorded, so the gate judges the old instance
 	// as a release instead of blocking it on an unresolved peer.
-	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, types.UID("uid-new"), Registered{
+	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, types.UID("uid-new"), Registered{
 		Identifier: "example.base", Served: true, ServedKnown: true, EdgesRecorded: true,
 		Contributions: Contributions{ObjectClasses: []ObjectClass{{
 			Group: gateReferrerGroup, Kind: "Gadget", Resource: "gadgets",
@@ -1978,7 +1978,7 @@ func TestRollbackUnpublished__drops_a_fact_the_released_projection_lacks(t *test
 	writer := &write.Writer{Dynamic: client, Resources: resources}
 	// The retained pass recorded the component; the released projection does
 	// not serve it, so the record may not survive the release.
-	if err := writeRegistered(ctx, writer, types.UID("uid-new"), Registered{
+	if err := writeRegistered(ctx, writer, api.SystemNamespace, types.UID("uid-new"), Registered{
 		Identifier: "example.base", Served: true, ServedKnown: true, Digest: nextDigest,
 		Contributions: Contributions{ObjectClasses: []ObjectClass{{
 			Group: gateReferrerGroup, Kind: "Gadget", Resource: "gadgets",
@@ -1992,7 +1992,7 @@ func TestRollbackUnpublished__drops_a_fact_the_released_projection_lacks(t *test
 	if err := installer.rollbackUnpublished(ctx, previous, Assessment{}); err != nil {
 		t.Fatalf("roll back the unpublished fact: %v", err)
 	}
-	if record, found, err := readRegistered(ctx, client, types.UID("uid-new")); err != nil {
+	if record, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-new")); err != nil {
 		t.Fatalf("read the reclaimed inventory: %v", err)
 	} else if found && record.ServedFacts() {
 		t.Fatalf("inventory = %+v, want the fact taken back", record)
@@ -2015,7 +2015,7 @@ func TestInstall__a_readable_deleting_instance_without_the_finalizer_gives_the_i
 	)
 	installProviderCreateReactor(client)
 	resources := gateResources()
-	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, types.UID("uid-new"), Registered{
+	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, types.UID("uid-new"), Registered{
 		Identifier: "example.base", Served: true, ServedKnown: true, Digest: nextDigest, EdgesRecorded: true,
 		Contributions: Contributions{ObjectClasses: []ObjectClass{{
 			Group: gateReferrerGroup, Kind: "Gadget", Resource: "gadgets",
@@ -2080,7 +2080,7 @@ func TestInstall__a_release_drops_a_component_whose_record_it_cannot_read(t *tes
 		if err != nil {
 			t.Fatalf("install pass: %v", err)
 		}
-		record, found, err := readRegistered(ctx, client, types.UID("uid-c"))
+		record, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-c"))
 		if err != nil {
 			t.Fatalf("read the extra inventory: %v", err)
 		}
@@ -2152,7 +2152,7 @@ func TestInstall__a_release_that_fails_after_publishing_keeps_the_projection(t *
 	if served == nil || !served.IsServing(gateReferrerGroup, "Gadget") {
 		t.Fatal("the published projection does not serve the component the release made eligible")
 	}
-	record, found, err := readRegistered(ctx, client, types.UID("uid-new"))
+	record, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-new"))
 	if err != nil || !found {
 		t.Fatalf("read the published inventory: found %v err %v", found, err)
 	}
@@ -2194,7 +2194,7 @@ func TestInstall__an_unjudged_release_restores_a_blocked_deleting_instance(t *te
 	written := false
 	refs := &gateReferenceGate{releaseErr: errors.New("injected judgement failure")}
 	refs.onEnter = func() {
-		record, found, err := readRegistered(ctx, client, types.UID("uid-holder"))
+		record, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-holder"))
 		if err != nil {
 			t.Errorf("read the holder inventory at the gate: %v", err)
 			return
@@ -2229,12 +2229,12 @@ func TestInstall__an_unjudged_release_restores_a_blocked_deleting_instance(t *te
 	if !written {
 		t.Fatal("the gate was reached before the blocked instance was recorded")
 	}
-	if record, found, err := readRegistered(ctx, client, types.UID("uid-holder")); err != nil {
+	if record, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-holder")); err != nil {
 		t.Fatalf("read the restored holder inventory: %v", err)
 	} else if found && record.ServedFacts() {
 		t.Fatalf("holder inventory = %+v, want the state that stood before the pass", record)
 	}
-	if record, found, err := readRegistered(ctx, client, types.UID("uid-new")); err != nil {
+	if record, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-new")); err != nil {
 		t.Fatalf("read the candidate inventory: %v", err)
 	} else if found && record.ServedFacts() {
 		t.Fatalf("candidate inventory = %+v, want no fact the pass did not publish", record)
@@ -2270,7 +2270,7 @@ func TestGateDeclarations__a_readable_unholdable_instance_does_not_keep_the_iden
 		gateComponent("base-b", "uid-new", "test://base-b", nextDigest, false),
 	)
 	resources := gateResources()
-	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, types.UID("uid-new"), Registered{
+	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, types.UID("uid-new"), Registered{
 		Identifier: "example.base", Served: true, ServedKnown: true, Digest: nextDigest, EdgesRecorded: true,
 		Contributions: Contributions{ObjectClasses: []ObjectClass{{
 			Group: gateReferrerGroup, Kind: "Gadget", Resource: "gadgets",
@@ -2307,7 +2307,7 @@ func TestGateDeclarations__a_serving_substitute_removes_the_consumer_edge(t *tes
 		gateComponent("consumer", "uid-consumer", "test://consumer", consumerDigest, false),
 	)
 	resources := gateResources()
-	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, types.UID("uid-substitute"), Registered{
+	if err := writeRegistered(ctx, &write.Writer{Dynamic: client, Resources: resources}, api.SystemNamespace, types.UID("uid-substitute"), Registered{
 		Identifier: "example.substitute", Served: true, ServedKnown: true, EdgesRecorded: true, Digest: substituteDigest,
 		Contributions: Contributions{Capabilities: CapabilityContributions{Items: []Capability{{
 			Name: "network.policy", Version: "v1", Scope: v1beta1.CapabilityScopeCluster,
@@ -2410,7 +2410,7 @@ func TestInstall__a_served_installation_survives_a_failed_record_and_an_unreadab
 	if _, err := installer.Install(ctx); err != nil {
 		t.Fatalf("install pass: %v", err)
 	}
-	if record, found, err := readRegistered(ctx, client, types.UID("uid-victim")); err != nil {
+	if record, found, err := readRegistered(ctx, client, api.SystemNamespace, types.UID("uid-victim")); err != nil {
 		t.Fatalf("read the inventory: %v", err)
 	} else if found && record.ServedFacts() {
 		t.Fatalf("inventory = %+v, want the failed write to leave no served fact", record)

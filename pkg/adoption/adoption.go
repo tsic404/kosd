@@ -164,6 +164,15 @@ func (a *Actions) Decline(ctx context.Context, session write.Session, ref write.
 	return declined, nil
 }
 
+// systemNamespace returns the installation namespace the adoption snapshots
+// live in (C-04).
+func (a *Actions) systemNamespace() string {
+	if a.Writer != nil && a.Writer.Scope.SystemNamespace != "" {
+		return a.Writer.Scope.SystemNamespace
+	}
+	return api.SystemNamespace
+}
+
 // SnapshotOf returns the pre-adoption snapshot of an object, newest first, so a
 // re-adoption after a release reads the adoption that is in force.
 func (a *Actions) SnapshotOf(ctx context.Context, ref write.Ref) (*Snapshot, error) {
@@ -173,7 +182,7 @@ func (a *Actions) SnapshotOf(ctx context.Context, ref write.Ref) (*Snapshot, err
 	}
 	resource := a.Writer.Dynamic.Resource(schema.GroupVersionResource{
 		Group: "", Version: "v1", Resource: "configmaps",
-	}).Namespace(api.SystemNamespace)
+	}).Namespace(a.systemNamespace())
 	list, err := resource.List(ctx, metav1.ListOptions{
 		LabelSelector: fmt.Sprintf("%s=%s", adoptedUIDKey, object.GetUID()),
 	})
@@ -259,7 +268,7 @@ func (a *Actions) createSnapshot(ctx context.Context, session write.Session, obj
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
 			"name":      snapshotName(object.GetUID(), adoptedAt),
-			"namespace": api.SystemNamespace,
+			"namespace": a.systemNamespace(),
 			"labels": map[string]any{
 				recordKey:     recordValue,
 				adoptedUIDKey: string(object.GetUID()),

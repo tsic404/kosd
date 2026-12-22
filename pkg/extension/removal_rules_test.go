@@ -157,7 +157,7 @@ func TestWriteResiduals__writes_the_manifest_once(t *testing.T) {
 	writer := &write.Writer{Dynamic: client}
 	ctx := context.Background()
 
-	if err := writeResiduals(ctx, writer, "uid-empty", nil); err != nil {
+	if err := writeResiduals(ctx, writer, api.SystemNamespace, "uid-empty", nil); err != nil {
 		t.Fatalf("empty manifest: %v", err)
 	}
 	if _, err := client.Resource(configMapResource).Namespace(api.SystemNamespace).
@@ -169,7 +169,7 @@ func TestWriteResiduals__writes_the_manifest_once(t *testing.T) {
 		Object:      v1beta1.ObjectRef{Group: retentionKeepGroup, Version: "v1", Kind: "Widget", Namespace: retentionDataNamespace, Name: "kept-one"},
 		Disposition: ResidualRetained,
 	}}
-	if err := writeResiduals(ctx, writer, "uid-one", entries); err != nil {
+	if err := writeResiduals(ctx, writer, api.SystemNamespace, "uid-one", entries); err != nil {
 		t.Fatalf("write the manifest: %v", err)
 	}
 	manifest, err := client.Resource(configMapResource).Namespace(api.SystemNamespace).
@@ -187,7 +187,7 @@ func TestWriteResiduals__writes_the_manifest_once(t *testing.T) {
 	}
 
 	// The second write is a no-op: the manifest never changes.
-	if err := writeResiduals(ctx, writer, "uid-one", nil); err != nil {
+	if err := writeResiduals(ctx, writer, api.SystemNamespace, "uid-one", nil); err != nil {
 		t.Fatalf("second manifest write: %v", err)
 	}
 	again, err := client.Resource(configMapResource).Namespace(api.SystemNamespace).
@@ -201,7 +201,7 @@ func TestWriteResiduals__writes_the_manifest_once(t *testing.T) {
 	}
 
 	// A release under an unreadable declaration writes an empty manifest too.
-	if err := writeResidualManifest(ctx, writer, "uid-release", nil); err != nil {
+	if err := writeResidualManifest(ctx, writer, api.SystemNamespace, "uid-release", nil); err != nil {
 		t.Fatalf("empty release manifest: %v", err)
 	}
 	empty, err := client.Resource(configMapResource).Namespace(api.SystemNamespace).

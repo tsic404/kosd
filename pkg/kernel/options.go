@@ -8,8 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"time"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/install"
 )
 
@@ -50,6 +53,9 @@ const (
 	sweepInterval = 10 * time.Second
 	// shutdownTimeout bounds the graceful drain after a signal.
 	shutdownTimeout = 30 * time.Second
+	// serviceAccountNamespaceFile is the namespace Kubernetes mounts into every
+	// pod that runs an installation identity.
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
 
 // Options is the deployment configuration one control-plane process starts
@@ -58,6 +64,10 @@ const (
 type Options struct {
 	// Address is the HTTP listen address.
 	Address string
+	// Namespace is the installation namespace KOS keeps for itself; empty
+	// selects this process's ServiceAccount namespace when readable, else
+	// api.SystemNamespace (KOSD-C-116, ADM-C-54).
+	Namespace string
 	// Kubeconfig is the path to a kubeconfig; empty uses the in-cluster
 	// configuration.
 	Kubeconfig string
@@ -145,10 +155,19 @@ const ControllerRuntimeExternal = "external"
 // args are the same arguments, so a case can parse the manifest and start the
 // process exactly as the cluster does.
 func ParseOptions(args []string) (Options, error) {
+	return parseOptions(args, serviceAccountNamespaceFile)
+}
+
+// parseOptions reads the process arguments, resolving the installation
+// namespace from the pod's mounted ServiceAccount namespace when the deployment
+// passes none. An installer that renders this process without a namespace flag
+// still shares the namespace its control plane and its other identities run in.
+func parseOptions(args []string, namespaceFile string) (Options, error) {
 	options := Options{}
 	flags := flag.NewFlagSet("kos-control-plane", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&options.Address, "address", defaultAddress, "HTTP listen address")
+	flags.StringVar(&options.Namespace, "namespace", "", "namespace the installation keeps its own objects in; empty reads the pod's ServiceAccount namespace, then kos-system")
 	flags.StringVar(&options.Kubeconfig, "kubeconfig", "", "path to the kubeconfig; empty uses the in-cluster configuration")
 	flags.StringVar(&options.DatabasePath, "database", DefaultDatabasePath, "path to the control-plane database")
 	flags.StringVar(&options.PackagesPath, "packages", install.PackageDirectory, "directory extension packages are read from")
@@ -173,5 +192,22 @@ func ParseOptions(args []string) (Options, error) {
 	if err := flags.Parse(args); err != nil {
 		return Options{}, fmt.Errorf("parse arguments: %w", err)
 	}
+	if options.Namespace == "" {
+		options.Namespace = installationNamespaceFromFile(namespaceFile)
+	}
 	return options, nil
+}
+
+// installationNamespaceFromFile returns the namespace recorded in the mounted
+// ServiceAccount namespace, falling back to api.SystemNamespace when the file
+// is absent or blank (for example outside a pod).
+func installationNamespaceFromFile(path string) string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return api.SystemNamespace
+	}
+	if namespace := strings.TrimSpace(string(content)); namespace != "" {
+		return namespace
+	}
+	return api.SystemNamespace
 }

@@ -42,6 +42,9 @@ import (
 type loopConfig struct {
 	// Dynamic reads and writes every kernel kind.
 	Dynamic dynamic.Interface
+	// Namespace is the installation namespace the loops keep their own records
+	// in; empty selects api.SystemNamespace.
+	Namespace string
 	// Resources maps a kind to the resource name discovery reported.
 	Resources map[schema.GroupKind]string
 	// Writer is the admitted write path every reconciler writes through.
@@ -103,6 +106,14 @@ type loopConfig struct {
 	Changes change.Recorder
 	// Logger records the loops' failures.
 	Logger *slog.Logger
+}
+
+// systemNamespace is the namespace the installation keeps its own records in.
+func (c loopConfig) systemNamespace() string {
+	if c.Namespace != "" {
+		return c.Namespace
+	}
+	return api.SystemNamespace
 }
 
 // kernelLoops runs every kernel reconcile subject and the two periodic jobs the
@@ -174,6 +185,7 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 		app.NewWriterStore(config.Writer),
 		app.Options{
 			Capabilities: capabilities,
+			Namespace:    config.systemNamespace(),
 			// The uninstall asks this gate before releasing its finalizer, so a
 			// served or pending reference keeps the application (C-19, C-98,
 			// C-101).
@@ -298,6 +310,7 @@ func (l *kernelLoops) run(ctx context.Context) {
 func (l *kernelLoops) installInstaller() *extension.Installer {
 	return &extension.Installer{
 		Dynamic:     l.config.Dynamic,
+		Namespace:   l.config.systemNamespace(),
 		Resources:   l.config.Resources,
 		Artifacts:   l.config.Artifacts,
 		Status:      l.config.Writer,
@@ -345,7 +358,7 @@ func (l *kernelLoops) installPass(ctx context.Context, installer *extension.Inst
 	if installation != nil {
 		// Publish the groups the served classes declare so the installation
 		// can grant the control-plane read access (KOSD-C-04, KOSD-C-79).
-		if readErr := extension.ReadGroups(passCtx, l.config.Kube, api.SystemNamespace, installation.ReadClasses()); readErr != nil {
+		if readErr := extension.ReadGroups(passCtx, l.config.Kube, l.config.systemNamespace(), installation.ReadClasses()); readErr != nil {
 			l.config.Logger.Error("control-plane extension read groups failed", "error", readErr)
 		}
 	}

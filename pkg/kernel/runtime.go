@@ -123,6 +123,9 @@ type ControllerReadGrant struct {
 type RuntimeManagerOptions struct {
 	// Kube reads the registration ConfigMap and client Secret.
 	Kube kubernetes.Interface
+	// Namespace is the installation namespace the registration seam lives in
+	// (KOSD-C-116). Empty selects api.SystemNamespace.
+	Namespace string
 	// Dynamic reads live core Events before a backend accepts a round
 	// (KOSD-C-79).
 	Dynamic dynamic.Interface
@@ -160,6 +163,7 @@ type RuntimeManagerOptions struct {
 // as a condition instead (KOSD-C-110).
 type RuntimeManager struct {
 	kube          kubernetes.Interface
+	namespace     string
 	dynamic       dynamic.Interface
 	definitions   extension.ObjectDefinitions
 	resources     map[schema.GroupKind]string
@@ -219,6 +223,7 @@ type controllerTrigger struct {
 func NewRuntimeManager(options RuntimeManagerOptions) *RuntimeManager {
 	manager := &RuntimeManager{
 		kube:        options.Kube,
+		namespace:   options.Namespace,
 		dynamic:     options.Dynamic,
 		definitions: options.Definitions,
 		resources:   options.Resources,
@@ -232,6 +237,9 @@ func NewRuntimeManager(options RuntimeManagerOptions) *RuntimeManager {
 	}
 	if manager.clock == nil {
 		manager.clock = time.Now
+	}
+	if manager.namespace == "" {
+		manager.namespace = api.SystemNamespace
 	}
 	return manager
 }
@@ -264,7 +272,7 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 		return
 	}
 	now := m.clock()
-	configMap, err := m.kube.CoreV1().ConfigMaps(api.SystemNamespace).Get(ctx, ControllerRuntimeConfigMap, metav1.GetOptions{})
+	configMap, err := m.kube.CoreV1().ConfigMaps(m.namespace).Get(ctx, ControllerRuntimeConfigMap, metav1.GetOptions{})
 	if err != nil {
 		m.mu.Lock()
 		if apierrors.IsNotFound(err) {
@@ -277,7 +285,7 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 			m.ledgerErr = nil
 			m.evidence = map[string]controllerEvidence{}
 		} else {
-			m.registrationErr = fmt.Errorf("read %s/%s: %w", api.SystemNamespace, ControllerRuntimeConfigMap, err)
+			m.registrationErr = fmt.Errorf("read %s/%s: %w", m.namespace, ControllerRuntimeConfigMap, err)
 		}
 		m.mu.Unlock()
 		return
@@ -286,7 +294,7 @@ func (m *RuntimeManager) Refresh(ctx context.Context) {
 	if raw := strings.TrimSpace(configMap.Data[ControllerRuntimeConfigKey]); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &registrations); err != nil {
 			m.mu.Lock()
-			m.registrationErr = fmt.Errorf("read %s/%s[%s]: %w", api.SystemNamespace, ControllerRuntimeConfigMap, ControllerRuntimeConfigKey, err)
+			m.registrationErr = fmt.Errorf("read %s/%s[%s]: %w", m.namespace, ControllerRuntimeConfigMap, ControllerRuntimeConfigKey, err)
 			m.mu.Unlock()
 			return
 		}
@@ -992,18 +1000,18 @@ func (m *RuntimeManager) clientCertificate(ctx context.Context) (*tls.Certificat
 	if m.httpClient != nil {
 		return nil, nil
 	}
-	secret, err := m.kube.CoreV1().Secrets(api.SystemNamespace).Get(ctx, ControllerRuntimeClientSecret, metav1.GetOptions{})
+	secret, err := m.kube.CoreV1().Secrets(m.namespace).Get(ctx, ControllerRuntimeClientSecret, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("read %s/%s: %w", api.SystemNamespace, ControllerRuntimeClientSecret, err)
+		return nil, fmt.Errorf("read %s/%s: %w", m.namespace, ControllerRuntimeClientSecret, err)
 	}
 	certificatePEM, hasCertificate := secret.Data["tls.crt"]
 	keyPEM, hasKey := secret.Data["tls.key"]
 	if !hasCertificate || !hasKey {
-		return nil, fmt.Errorf("%s/%s has no tls.crt/tls.key", api.SystemNamespace, ControllerRuntimeClientSecret)
+		return nil, fmt.Errorf("%s/%s has no tls.crt/tls.key", m.namespace, ControllerRuntimeClientSecret)
 	}
 	pair, err := tls.X509KeyPair(certificatePEM, keyPEM)
 	if err != nil {
-		return nil, fmt.Errorf("client certificate %s/%s: %w", api.SystemNamespace, ControllerRuntimeClientSecret, err)
+		return nil, fmt.Errorf("client certificate %s/%s: %w", m.namespace, ControllerRuntimeClientSecret, err)
 	}
 	return &pair, nil
 }

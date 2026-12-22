@@ -413,6 +413,7 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 		},
 		"args": []any{
 			"-packages", PackageDirectory,
+			"-namespace", plan.Namespace,
 			"-webhook-address", ":9443",
 			"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":9443",
 			"-audit-log", AuditLogPath,

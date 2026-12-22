@@ -424,6 +424,15 @@ func acceptAction(request actionRequest, application *v1beta1.Application) *Erro
 	return nil
 }
 
+// systemNamespace is the installation namespace the API process writes its
+// action records into (KOSD-C-102).
+func (s *Server) systemNamespace() string {
+	if s.namespace != "" {
+		return s.namespace
+	}
+	return api.SystemNamespace
+}
+
 // writeActionRecord writes the one-shot record of one action. A record already
 // in place makes the request idempotent (C-12). A confirmation also carries the
 // digest of the spec that was stored when the user submitted it, so the
@@ -452,12 +461,13 @@ func (s *Server) writeActionRecord(ctx context.Context, action string, applicati
 	case app.ActionRollback:
 		name = app.RollbackRecordName(uid, targetDigest, baselineDigest)
 	}
+	namespace := s.systemNamespace()
 	record := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
 			"name":      name,
-			"namespace": api.SystemNamespace,
+			"namespace": namespace,
 			"labels": map[string]any{
 				markers.ManagedBy:    write.ManagedByValue,
 				app.ActionLabel:      action,
@@ -466,7 +476,7 @@ func (s *Server) writeActionRecord(ctx context.Context, action string, applicati
 		},
 		"data": data,
 	}}
-	resource := s.dynamic.Resource(configMapType.GVR()).Namespace(api.SystemNamespace)
+	resource := s.dynamic.Resource(configMapType.GVR()).Namespace(namespace)
 	created, err := resource.Create(ctx, record, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {

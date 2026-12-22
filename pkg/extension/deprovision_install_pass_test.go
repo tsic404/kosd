@@ -375,7 +375,7 @@ func TestInstall__an_old_inventory_without_edges_holds_the_target(t *testing.T) 
 	if deletionBlocked(t, client, "base") {
 		t.Fatal("the readable declaration did not release the target")
 	}
-	registered, found, err := readRegistered(context.Background(), client, "uid-dep")
+	registered, found, err := readRegistered(context.Background(), client, api.SystemNamespace, "uid-dep")
 	if err != nil || !found {
 		t.Fatalf("read the rewritten record: found %v err %v", found, err)
 	}

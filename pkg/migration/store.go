@@ -172,8 +172,9 @@ func (s *WriterStore) RecordEvent(ctx context.Context, involved *unstructured.Un
 func (s *WriterStore) scoped(namespace string) *write.Writer {
 	scoped := *s.writer
 	scoped.Scope = write.Scope{
-		Groups:     s.writer.Scope.Groups,
-		Namespaces: map[string]bool{namespace: true},
+		Groups:          s.writer.Scope.Groups,
+		Namespaces:      map[string]bool{namespace: true},
+		SystemNamespace: s.writer.Scope.SystemNamespace,
 	}
 	return &scoped
 }

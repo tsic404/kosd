@@ -69,6 +69,10 @@ const (
 type Gate struct {
 	// Dynamic reads the components and the objects that depend on them.
 	Dynamic dynamic.Interface
+	// Namespace is the installation namespace holding the release records,
+	// inventories and residual manifests (KOSD-C-102, KOSD-C-116). Empty selects
+	// api.SystemNamespace.
+	Namespace string
 	// Resources maps a kernel kind to its served resource name.
 	Resources map[schema.GroupKind]string
 	// Status writes the component condition, finalizers and the residual
@@ -94,6 +98,14 @@ type Gate struct {
 	// substitute for a capability this round (C-28, C-102). The control plane
 	// leaves it nil and the gate reads the recorded facts instead.
 	Serving map[string]bool
+}
+
+// systemNamespace is the namespace the installation keeps its own records in.
+func (g *Gate) systemNamespace() string {
+	if g.Namespace != "" {
+		return g.Namespace
+	}
+	return api.SystemNamespace
 }
 
 // ReferenceRelease settles the pending writes of one component and runs its
@@ -193,7 +205,7 @@ func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, []Release, error) {
 			// restored from its served record (C-102).
 			var held *Loaded
 			if _, broken := declarationSet.unreadable[component.GetName()]; broken {
-				registered, hasInventory, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+				registered, hasInventory, err := readRegistered(ctx, g.Dynamic, g.systemNamespace(), component.GetUID())
 				if err != nil {
 					return nil, nil, err
 				}
@@ -214,7 +226,7 @@ func (g *Gate) Reconcile(ctx context.Context) ([]Blocked, []Release, error) {
 			// known dependent still blocks the release (C-102). Only a record
 			// that recorded served facts keeps the component's contributions in
 			// service while the gate holds it.
-			registered, hasInventory, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+			registered, hasInventory, err := readRegistered(ctx, g.Dynamic, g.systemNamespace(), component.GetUID())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -356,7 +368,7 @@ func (g *Gate) releaseRecord(ctx context.Context, component *unstructured.Unstru
 	if g.Dynamic == nil {
 		return nil, nil
 	}
-	resource := g.Dynamic.Resource(configMapResource).Namespace(api.SystemNamespace)
+	resource := g.Dynamic.Resource(configMapResource).Namespace(g.systemNamespace())
 	record, err := resource.Get(ctx, write.ComponentReleaseRecord(component.GetUID()), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, nil
@@ -417,7 +429,7 @@ func (g *Gate) FinishRelease(ctx context.Context, component *unstructured.Unstru
 	if err := clearRegistration(ctx, g.Dynamic, g.Resources, g.Status, component.GetName(), component.GetUID()); err != nil {
 		return err
 	}
-	registered, found, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+	registered, found, err := readRegistered(ctx, g.Dynamic, g.systemNamespace(), component.GetUID())
 	if err != nil {
 		return err
 	}
@@ -431,14 +443,14 @@ func (g *Gate) FinishRelease(ctx context.Context, component *unstructured.Unstru
 			return err
 		}
 	}
-	if err := writeResidualManifest(ctx, g.Status, component.GetUID(), residuals); err != nil {
+	if err := writeResidualManifest(ctx, g.Status, g.systemNamespace(), component.GetUID(), residuals); err != nil {
 		return err
 	}
 	if err := g.releaseFinalizer(ctx, component); err != nil {
 		return err
 	}
 	if found {
-		if err := clearRegistered(ctx, g.Dynamic, g.Status, component.GetUID()); err != nil {
+		if err := clearRegistered(ctx, g.Dynamic, g.Status, g.systemNamespace(), component.GetUID()); err != nil {
 			return err
 		}
 	}
@@ -491,7 +503,7 @@ func (g *Gate) JudgeRelease(ctx context.Context, name string) (controlplane.Comp
 	if err != nil {
 		return controlplane.ComponentReleaseVerdict{}, err
 	}
-	registered, hasInventory, err := readRegistered(ctx, g.Dynamic, target.GetUID())
+	registered, hasInventory, err := readRegistered(ctx, g.Dynamic, g.systemNamespace(), target.GetUID())
 	if err != nil {
 		return controlplane.ComponentReleaseVerdict{}, err
 	}
@@ -573,12 +585,12 @@ func (d declarationSet) unresolvedExcept(name string) []string {
 // blind (C-28). A deleting component contributes no such peer, because it is
 // leaving the install set and its own uninstall is judged in its own branch
 // (C-29).
-func (s declarationSet) recordUnreadable(ctx context.Context, client dynamic.Interface, component *unstructured.Unstructured, cause error) {
+func (s declarationSet) recordUnreadable(ctx context.Context, client dynamic.Interface, namespace string, component *unstructured.Unstructured, cause error) {
 	s.unreadable[component.GetName()] = cause
 	if component.GetDeletionTimestamp() != nil {
 		return
 	}
-	registered, found, err := readRegistered(ctx, client, component.GetUID())
+	registered, found, err := readRegistered(ctx, client, namespace, component.GetUID())
 	if err != nil || !found || !registered.EdgesRecorded {
 		// An inventory written before edges were recorded cannot tell "no edge"
 		// from "not recorded", so the component stays unresolved (C-28).
@@ -598,7 +610,7 @@ func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unst
 	// An unreadable or malformed epoch leaves the boundary unknown for every
 	// component: the deletion stays closed with the missing-record reason while
 	// the rest of the round proceeds (C-28, C-102).
-	epoch, epochKnown, _ := readInstallationEpoch(ctx, g.Dynamic)
+	epoch, epochKnown, _ := readInstallationEpoch(ctx, g.Dynamic, g.systemNamespace())
 	set := declarationSet{
 		readable:   make(map[string]Loaded, len(components)),
 		unreadable: make(map[string]error),
@@ -625,7 +637,7 @@ func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unst
 		}
 		reference, _, err := unstructured.NestedString(component.Object, "spec", "package", "reference")
 		if err != nil {
-			set.recordUnreadable(ctx, g.Dynamic, component, fmt.Errorf("read spec.package.reference: %w", err))
+			set.recordUnreadable(ctx, g.Dynamic, g.systemNamespace(), component, fmt.Errorf("read spec.package.reference: %w", err))
 			continue
 		}
 		if reference == "" {
@@ -637,12 +649,12 @@ func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unst
 			// withheld every other component's status for as long as one bad
 			// reference existed (C-28). Its deletion shows the cause and waits
 			// for the one-shot release of KOSD-C-102.
-			set.recordUnreadable(ctx, g.Dynamic, component, fmt.Errorf("read package %q: %w", reference, err))
+			set.recordUnreadable(ctx, g.Dynamic, g.systemNamespace(), component, fmt.Errorf("read package %q: %w", reference, err))
 			continue
 		}
 		declared, _, err := unstructured.NestedString(component.Object, "spec", "package", "digest")
 		if err != nil {
-			set.recordUnreadable(ctx, g.Dynamic, component, fmt.Errorf("read spec.package.digest: %w", err))
+			set.recordUnreadable(ctx, g.Dynamic, g.systemNamespace(), component, fmt.Errorf("read spec.package.digest: %w", err))
 			continue
 		}
 		// The bytes on disk must be the package the spec names: a record that
@@ -650,12 +662,12 @@ func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unst
 		// what it would serve now (C-28, C-102).
 		artifact, err := Package{Reference: reference, Digest: declared, Content: content}.Verify()
 		if err != nil {
-			set.recordUnreadable(ctx, g.Dynamic, component, err)
+			set.recordUnreadable(ctx, g.Dynamic, g.systemNamespace(), component, err)
 			continue
 		}
 		loaded, err := artifact.Declaration.Load()
 		if err != nil {
-			set.recordUnreadable(ctx, g.Dynamic, component, err)
+			set.recordUnreadable(ctx, g.Dynamic, g.systemNamespace(), component, err)
 			continue
 		}
 		set.readable[component.GetName()] = loaded
@@ -687,7 +699,7 @@ func (g *Gate) declarations(ctx context.Context, components []*unstructured.Unst
 				// its history does not keep a live candidate out of service (C-48).
 				continue
 			}
-			registered, found, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+			registered, found, err := readRegistered(ctx, g.Dynamic, g.systemNamespace(), component.GetUID())
 			if err != nil || !found || !registered.ServedFacts() {
 				// A pre-registration is not a history of service: it does not keep
 				// the identifier once a real substitute serves it (C-102).
@@ -746,7 +758,7 @@ func (g *Gate) serves(ctx context.Context, component *unstructured.Unstructured,
 	if err != nil || declared == "" {
 		return false
 	}
-	registered, found, err := readRegistered(ctx, g.Dynamic, component.GetUID())
+	registered, found, err := readRegistered(ctx, g.Dynamic, g.systemNamespace(), component.GetUID())
 	if err != nil || !found {
 		return false
 	}
@@ -843,7 +855,7 @@ func (g *Gate) uninstall(ctx context.Context, component *unstructured.Unstructur
 		if err != nil {
 			return err
 		}
-		if err := writeResiduals(ctx, g.Status, component.GetUID(), residuals); err != nil {
+		if err := writeResiduals(ctx, g.Status, g.systemNamespace(), component.GetUID(), residuals); err != nil {
 			return err
 		}
 	}
@@ -852,7 +864,7 @@ func (g *Gate) uninstall(ctx context.Context, component *unstructured.Unstructur
 	}
 	// The manifest now carries the facts the inventory kept, so the inventory
 	// goes with the component (C-102).
-	if err := clearRegistered(ctx, g.Dynamic, g.Status, component.GetUID()); err != nil {
+	if err := clearRegistered(ctx, g.Dynamic, g.Status, g.systemNamespace(), component.GetUID()); err != nil {
 		return err
 	}
 	return g.releaseFinalizer(ctx, component)
