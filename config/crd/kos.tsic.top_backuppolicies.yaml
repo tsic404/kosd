@@ -373,6 +373,131 @@ spec:
                 required:
                 - kind
                 type: object
+              runs:
+                description: |-
+                  Runs is the retained run history in chronological order, so a failure
+                  stays visible without hiding an earlier successful restore point
+                  (C-41, C-42).
+                items:
+                  description: |-
+                    BackupRecord is one backup run (C-41). A run a hook or a drill failed is
+                    recorded with Succeeded false and the reason; it is never reported as a
+                    success.
+                  properties:
+                    baseline:
+                      description: Baseline is the four items recorded at backup time
+                        (C-42).
+                      properties:
+                        bytes:
+                          description: Bytes is the total size of those files (C-42).
+                          format: int64
+                          type: integer
+                        checksum:
+                          description: Checksum is the content checksum of every row
+                            and file (C-42).
+                          type: string
+                        engines:
+                          description: |-
+                            Engines names the table engines the table entries cover, or "none" when
+                            no recognized database was found: an empty table list is then not
+                            mistaken for a measured empty schema (C-42).
+                          type: string
+                        files:
+                          description: Files is the number of regular files across
+                            the covered volumes (C-42).
+                          format: int64
+                          type: integer
+                        order:
+                          description: |-
+                            Order records the sorting and digest rules the checksum was computed
+                            with (C-42).
+                          type: string
+                        tables:
+                          description: Tables carries one entry per table (C-42).
+                          items:
+                            description: TableBaseline is one table's row count and
+                              row checksum (C-42).
+                            properties:
+                              checksum:
+                                description: Checksum is the row checksum, computed
+                                  in primary-key order (C-42).
+                                type: string
+                              database:
+                                description: Database is the database file path inside
+                                  the volume.
+                                type: string
+                              name:
+                                description: Name is the table name.
+                                type: string
+                              rows:
+                                description: Rows is the table's row count (C-42).
+                                format: int64
+                                type: integer
+                              volume:
+                                description: Volume is the volume the database file
+                                  lives in.
+                                type: string
+                            required:
+                            - name
+                            - rows
+                            type: object
+                          type: array
+                      required:
+                      - bytes
+                      - checksum
+                      - files
+                      type: object
+                    completedAt:
+                      description: CompletedAt is when the run settled.
+                      format: date-time
+                      type: string
+                    consistency:
+                      description: Consistency is the level the run reached (C-41).
+                      type: string
+                    diffs:
+                      description: Diffs lists the drill differences that failed the
+                        run (C-42).
+                      items:
+                        description: BackupDiff is one item a restore found different
+                          from the baseline (C-42).
+                        properties:
+                          baseline:
+                            description: Baseline is the recorded value.
+                            type: string
+                          item:
+                            description: Item names the compared item.
+                            type: string
+                          observed:
+                            description: Observed is the value the restored data carried.
+                            type: string
+                        required:
+                        - item
+                        type: object
+                      type: array
+                    path:
+                      description: Path is the run directory the copies were written
+                        to.
+                      type: string
+                    reason:
+                      description: |-
+                        Reason explains a failure; it points at the drill when the drill found
+                        the restored data inconsistent (C-42).
+                      type: string
+                    scheduledAt:
+                      description: ScheduledAt is the schedule instant the run answers
+                        (C-41).
+                      format: date-time
+                      type: string
+                    startedAt:
+                      description: StartedAt is when the run began.
+                      format: date-time
+                      type: string
+                    succeeded:
+                      description: Succeeded reports whether the run and its drill
+                        passed (C-41, C-42).
+                      type: boolean
+                  type: object
+                type: array
             type: object
         type: object
     served: true
@@ -738,6 +863,131 @@ spec:
                 required:
                 - kind
                 type: object
+              runs:
+                description: |-
+                  Runs is the retained run history in chronological order, so a failure
+                  stays visible without hiding an earlier successful restore point
+                  (C-41, C-42).
+                items:
+                  description: |-
+                    BackupRecord is one backup run (C-41). A run a hook or a drill failed is
+                    recorded with Succeeded false and the reason; it is never reported as a
+                    success.
+                  properties:
+                    baseline:
+                      description: Baseline is the four items recorded at backup time
+                        (C-42).
+                      properties:
+                        bytes:
+                          description: Bytes is the total size of those files (C-42).
+                          format: int64
+                          type: integer
+                        checksum:
+                          description: Checksum is the content checksum of every row
+                            and file (C-42).
+                          type: string
+                        engines:
+                          description: |-
+                            Engines names the table engines the table entries cover, or "none" when
+                            no recognized database was found: an empty table list is then not
+                            mistaken for a measured empty schema (C-42).
+                          type: string
+                        files:
+                          description: Files is the number of regular files across
+                            the covered volumes (C-42).
+                          format: int64
+                          type: integer
+                        order:
+                          description: |-
+                            Order records the sorting and digest rules the checksum was computed
+                            with (C-42).
+                          type: string
+                        tables:
+                          description: Tables carries one entry per table (C-42).
+                          items:
+                            description: TableBaseline is one table's row count and
+                              row checksum (C-42).
+                            properties:
+                              checksum:
+                                description: Checksum is the row checksum, computed
+                                  in primary-key order (C-42).
+                                type: string
+                              database:
+                                description: Database is the database file path inside
+                                  the volume.
+                                type: string
+                              name:
+                                description: Name is the table name.
+                                type: string
+                              rows:
+                                description: Rows is the table's row count (C-42).
+                                format: int64
+                                type: integer
+                              volume:
+                                description: Volume is the volume the database file
+                                  lives in.
+                                type: string
+                            required:
+                            - name
+                            - rows
+                            type: object
+                          type: array
+                      required:
+                      - bytes
+                      - checksum
+                      - files
+                      type: object
+                    completedAt:
+                      description: CompletedAt is when the run settled.
+                      format: date-time
+                      type: string
+                    consistency:
+                      description: Consistency is the level the run reached (C-41).
+                      type: string
+                    diffs:
+                      description: Diffs lists the drill differences that failed the
+                        run (C-42).
+                      items:
+                        description: BackupDiff is one item a restore found different
+                          from the baseline (C-42).
+                        properties:
+                          baseline:
+                            description: Baseline is the recorded value.
+                            type: string
+                          item:
+                            description: Item names the compared item.
+                            type: string
+                          observed:
+                            description: Observed is the value the restored data carried.
+                            type: string
+                        required:
+                        - item
+                        type: object
+                      type: array
+                    path:
+                      description: Path is the run directory the copies were written
+                        to.
+                      type: string
+                    reason:
+                      description: |-
+                        Reason explains a failure; it points at the drill when the drill found
+                        the restored data inconsistent (C-42).
+                      type: string
+                    scheduledAt:
+                      description: ScheduledAt is the schedule instant the run answers
+                        (C-41).
+                      format: date-time
+                      type: string
+                    startedAt:
+                      description: StartedAt is when the run began.
+                      format: date-time
+                      type: string
+                    succeeded:
+                      description: Succeeded reports whether the run and its drill
+                        passed (C-41, C-42).
+                      type: boolean
+                  type: object
+                type: array
             type: object
         type: object
     served: true

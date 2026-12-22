@@ -93,6 +93,8 @@ func seededDynamic(t *testing.T, stored ...*unstructured.Unstructured) dynamic.I
 	lists := map[schema.GroupVersionResource]string{
 		kernelTypeOf(t, "Application").GVR():     "ApplicationList",
 		kernelTypeOf(t, "SystemComponent").GVR(): "SystemComponentList",
+		kernelTypeOf(t, "BackupPolicy").GVR():    "BackupPolicyList",
+		kernelTypeOf(t, "RestoreJob").GVR():      "RestoreJobList",
 		configMapType.GVR():                      "ConfigMapList",
 	}
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lists, objects...)

@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -53,6 +54,7 @@ var fakeKinds = map[schema.GroupVersionResource]string{
 	persistentResource:  "PersistentVolume",
 	cronJobResource:     "CronJob",
 	jobResource:         "Job",
+	restoreJobResource:  "RestoreJob",
 }
 
 // put stores one object.
@@ -71,6 +73,19 @@ func (s *fakeStore) lookup(kind, namespace, name string) (*unstructured.Unstruct
 		return nil, apierrors.NewNotFound(schema.GroupResource{Group: api.Group, Resource: strings.ToLower(kind)}, name)
 	}
 	return object.DeepCopy(), nil
+}
+
+// keys lists every stored object key so a case can assert a refusal created
+// nothing.
+func (s *fakeStore) keys() []string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	keys := make([]string, 0, len(s.objects))
+	for key := range s.objects {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Get implements Store.
@@ -321,7 +336,7 @@ func reconcilePolicy(t *testing.T, controller *Controller, worker *LocalWorker, 
 }
 
 // reconcileRestore runs one restore round and waits for the handed-off action.
-func reconcileRestore(t *testing.T, controller *RestoreController, worker *LocalWorker, namespace, name string) {
+func reconcileRestore(t *testing.T, controller *RestoreController, worker interface{ Wait() }, namespace, name string) {
 	t.Helper()
 	if _, err := controller.Reconcile(context.Background(), reconcile.Request{Kind: "RestoreJob", Namespace: namespace, Name: name}); err != nil {
 		t.Fatalf("reconcile restore job %s: %v", name, err)

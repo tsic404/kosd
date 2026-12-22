@@ -39,6 +39,12 @@ spec:
           spec:
             description: Spec is the desired state owned by the user (C-03).
             properties:
+              drill:
+                description: |-
+                  Drill marks a drill request triggered on demand: it verifies the run
+                  without creating an instance, and its phases are recorded on this job
+                  (KOSD-C-83).
+                type: boolean
               inPlace:
                 description: |-
                   InPlace restores over the source instance; it must be declared, and the
@@ -52,6 +58,11 @@ spec:
               policy:
                 description: Policy names the backup policy whose run is restored
                   (C-41).
+                type: string
+              run:
+                description: |-
+                  Run names the successful run to restore; empty reads the newest
+                  successful run of the policy (C-41, C-42).
                 type: string
               targetApplication:
                 description: |-
@@ -194,6 +205,20 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              created:
+                description: |-
+                  Created records the new instance a new-instance restore produced
+                  (C-41, KOSD-C-39).
+                properties:
+                  application:
+                    description: Application is the new application's name.
+                    type: string
+                  volumes:
+                    description: Volumes are the new volume names.
+                    items:
+                      type: string
+                    type: array
+                type: object
               diffs:
                 description: Diffs lists the differences that failed the verification
                   (C-42).
@@ -291,6 +316,9 @@ spec:
               phase:
                 description: Phase is the flow stage; it is orthogonal to health (C-07).
                 type: string
+              reason:
+                description: Reason keeps the failure reason readable (C-42).
+                type: string
               running:
                 description: |-
                   Running is the long action the restore component is executing and the
@@ -324,6 +352,27 @@ spec:
                     type: string
                 required:
                 - kind
+                type: object
+              source:
+                description: |-
+                  Source records the source objects the restore left in place (C-41,
+                  KOSD-C-39).
+                properties:
+                  application:
+                    description: Application is the source application's name.
+                    type: string
+                  pvc:
+                    description: PVC is the source volume's claim name.
+                    type: string
+                  retained:
+                    description: Retained reports that the source objects were left
+                      in place.
+                    type: boolean
+                  volumes:
+                    description: Volumes are the source volume names.
+                    items:
+                      type: string
+                    type: array
                 type: object
               startedAt:
                 description: StartedAt is when the preflight began.
@@ -368,6 +417,12 @@ spec:
           spec:
             description: Spec is the desired state owned by the user (C-03).
             properties:
+              drill:
+                description: |-
+                  Drill marks a drill request triggered on demand: it verifies the run
+                  without creating an instance, and its phases are recorded on this job
+                  (KOSD-C-83).
+                type: boolean
               inPlace:
                 description: |-
                   InPlace restores over the source instance; it must be declared, and the
@@ -381,6 +436,11 @@ spec:
               policy:
                 description: Policy names the backup policy whose run is restored
                   (C-41).
+                type: string
+              run:
+                description: |-
+                  Run names the successful run to restore; empty reads the newest
+                  successful run of the policy (C-41, C-42).
                 type: string
               targetApplication:
                 description: |-
@@ -523,6 +583,20 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              created:
+                description: |-
+                  Created records the new instance a new-instance restore produced
+                  (C-41, KOSD-C-39).
+                properties:
+                  application:
+                    description: Application is the new application's name.
+                    type: string
+                  volumes:
+                    description: Volumes are the new volume names.
+                    items:
+                      type: string
+                    type: array
+                type: object
               diffs:
                 description: Diffs lists the differences that failed the verification
                   (C-42).
@@ -620,6 +694,9 @@ spec:
               phase:
                 description: Phase is the flow stage; it is orthogonal to health (C-07).
                 type: string
+              reason:
+                description: Reason keeps the failure reason readable (C-42).
+                type: string
               running:
                 description: |-
                   Running is the long action the restore component is executing and the
@@ -653,6 +730,27 @@ spec:
                     type: string
                 required:
                 - kind
+                type: object
+              source:
+                description: |-
+                  Source records the source objects the restore left in place (C-41,
+                  KOSD-C-39).
+                properties:
+                  application:
+                    description: Application is the source application's name.
+                    type: string
+                  pvc:
+                    description: PVC is the source volume's claim name.
+                    type: string
+                  retained:
+                    description: Retained reports that the source objects were left
+                      in place.
+                    type: boolean
+                  volumes:
+                    description: Volumes are the source volume names.
+                    items:
+                      type: string
+                    type: array
                 type: object
               startedAt:
                 description: StartedAt is when the preflight began.

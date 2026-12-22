@@ -18,6 +18,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/backup/drill"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/reconcile"
 	"github.com/tsic404/kosd/pkg/state"
@@ -118,11 +119,11 @@ func (c *RestoreController) preflight(ctx context.Context, job *v1beta1.RestoreJ
 		return c.fail(ctx, job, status, ConditionPreflightFailed,
 			fmt.Sprintf("备份策略属于 %q，恢复作业属于 %q：跨所有者的恢复需要全局 Owner", policy.Spec.Owner, job.Spec.Owner))
 	}
-	last := policy.Status.LastBackup
-	if last == nil || !last.Succeeded || last.Path == "" {
-		return c.fail(ctx, job, status, ConditionPreflightFailed, "备份策略没有成功的备份可恢复")
+	record, problem := selectRestoreRun(policy, job.Spec.Run)
+	if problem != "" {
+		return c.fail(ctx, job, status, ConditionPreflightFailed, problem)
 	}
-	run := last.Path
+	run := record.Path
 	if !withinDirectory(policyTarget(policy, c.defaultTarget), run) {
 		return c.fail(ctx, job, status, ConditionPreflightFailed, "备份运行不在策略的备份目标之下，拒绝读取")
 	}
@@ -149,7 +150,11 @@ func (c *RestoreController) preflight(ctx context.Context, job *v1beta1.RestoreJ
 			}
 		}
 	}
-	if job.Spec.InPlace {
+	switch {
+	case job.Spec.Drill:
+		// A drill verifies the run in the scratch directory and creates no
+		// instance, so it needs no target application or in-place declaration.
+	case job.Spec.InPlace:
 		if len(manifest.Applications) != 1 {
 			return c.fail(ctx, job, status, ConditionPreflightFailed, "原地恢复要求备份覆盖单个应用")
 		}
@@ -167,7 +172,7 @@ func (c *RestoreController) preflight(ctx context.Context, job *v1beta1.RestoreJ
 		for _, volume := range manifest.Volumes {
 			status.TargetVolumes = append(status.TargetVolumes, volume.Name)
 		}
-	} else {
+	default:
 		if job.Spec.TargetApplication == "" {
 			return c.fail(ctx, job, status, ConditionPreflightFailed, "恢复到新实例需要 spec.targetApplication")
 		}
@@ -197,13 +202,18 @@ func (c *RestoreController) preflight(ctx context.Context, job *v1beta1.RestoreJ
 		status.TargetApplication = targets.application
 		status.TargetVolumes = targets.volumes
 	}
+	status.Source = c.sourceRecord(ctx, job, manifest)
 	startedAt := metav1.NewTime(c.clock())
 	status.StartedAt = &startedAt
 	status.BackupPath = run
 	baseline := manifest.Baseline
 	status.Baseline = &baseline
 	status.Phase = v1beta1.RestorePhaseRestoring
-	status.Conditions = state.Set(status.Conditions, state.Blocked(job.Generation, v1beta1.RestorePhaseRestoring, "正在把备份写入新实例"))
+	message := "正在把备份写入新实例"
+	if job.Spec.Drill {
+		message = "正在演练备份数据"
+	}
+	status.Conditions = state.Set(status.Conditions, state.Blocked(job.Generation, v1beta1.RestorePhaseRestoring, message))
 	return c.settle(ctx, job, status)
 }
 
@@ -214,7 +224,7 @@ func (c *RestoreController) restoring(ctx context.Context, job *v1beta1.RestoreJ
 	if err != nil {
 		return c.fail(ctx, job, status, ConditionPreflightFailed, "读取备份清单失败："+err.Error())
 	}
-	if len(status.TargetVolumes) != len(manifest.Volumes) {
+	if !job.Spec.Drill && len(status.TargetVolumes) != len(manifest.Volumes) {
 		return c.fail(ctx, job, status, ConditionPreflightFailed, "恢复目标卷与备份记录的卷数量不一致")
 	}
 	if status.Running == nil {
@@ -233,7 +243,7 @@ func (c *RestoreController) verifying(ctx context.Context, job *v1beta1.RestoreJ
 	if err != nil {
 		return c.fail(ctx, job, status, ConditionVerificationFailed, "读取备份清单失败："+err.Error())
 	}
-	if len(status.TargetVolumes) != len(manifest.Volumes) {
+	if !job.Spec.Drill && len(status.TargetVolumes) != len(manifest.Volumes) {
 		return c.fail(ctx, job, status, ConditionVerificationFailed, "恢复目标卷与备份记录的卷数量不一致")
 	}
 	if status.Running == nil {
@@ -257,7 +267,11 @@ func (c *RestoreController) observeResults(ctx context.Context, job *v1beta1.Res
 		switch result.Task.Kind {
 		case TaskCopy:
 			if result.Err != nil {
-				c.failAsync(status, job.Generation, ConditionPreflightFailed, "复制恢复数据失败："+result.Err.Error())
+				message := "复制恢复数据失败：" + result.Err.Error()
+				if job.Spec.Drill {
+					message = "复制演练数据失败：" + result.Err.Error()
+				}
+				c.failAsync(status, job.Generation, ConditionPreflightFailed, message)
 				continue
 			}
 			manifest, err := ReadManifest(running.Run)
@@ -265,16 +279,24 @@ func (c *RestoreController) observeResults(ctx context.Context, job *v1beta1.Res
 				c.failAsync(status, job.Generation, ConditionPreflightFailed, "读取备份清单失败："+err.Error())
 				continue
 			}
-			if !job.Spec.InPlace {
+			if !job.Spec.Drill && !job.Spec.InPlace {
 				if err := c.createInstance(ctx, job, manifest, status); err != nil {
 					c.failAsync(status, job.Generation, ConditionPreflightFailed, "创建新实例失败："+err.Error())
 					continue
+				}
+				status.Created = &v1beta1.RestoreCreated{
+					Application: status.TargetApplication,
+					Volumes:     append([]string(nil), status.TargetVolumes...),
 				}
 			}
 			status.Phase = v1beta1.RestorePhaseVerifying
 		case TaskMeasure:
 			if result.Err != nil {
-				c.failAsync(status, job.Generation, ConditionVerificationFailed, "无法测量恢复数据："+result.Err.Error())
+				message := "无法测量恢复数据：" + result.Err.Error()
+				if job.Spec.Drill {
+					message = "无法测量演练数据：" + result.Err.Error()
+				}
+				c.failAsync(status, job.Generation, ConditionVerificationFailed, message)
 				continue
 			}
 			manifest, err := ReadManifest(running.Run)
@@ -287,7 +309,11 @@ func (c *RestoreController) observeResults(ctx context.Context, job *v1beta1.Res
 			diffs := Compare(manifest.Baseline, observed)
 			if len(diffs) > 0 {
 				status.Diffs = diffs
-				c.failAsync(status, job.Generation, ConditionVerificationFailed, "恢复数据与基线不一致："+DescribeDiffs(diffs))
+				message := "恢复数据与基线不一致：" + DescribeDiffs(diffs)
+				if job.Spec.Drill {
+					message = "演练数据与基线不一致：" + DescribeDiffs(diffs)
+				}
+				c.failAsync(status, job.Generation, ConditionVerificationFailed, message)
 				continue
 			}
 			status.Phase = v1beta1.RestorePhaseSucceeded
@@ -297,8 +323,11 @@ func (c *RestoreController) observeResults(ctx context.Context, job *v1beta1.Res
 
 // failAsync settles a job whose handed-off action failed or mismatched.
 func (c *RestoreController) failAsync(status *v1beta1.RestoreJobStatus, generation int64, conditionType, reason string) {
-	completedAt := metav1.NewTime(c.clock())
-	status.CompletedAt = &completedAt
+	if status.CompletedAt == nil {
+		completedAt := metav1.NewTime(c.clock())
+		status.CompletedAt = &completedAt
+	}
+	status.Reason = reason
 	status.Phase = v1beta1.RestorePhaseFailed
 	status.Health = v1beta1.Health{State: v1beta1.HealthStateUnavailable}
 	status.Conditions = state.Set(status.Conditions, state.Blocked(generation, conditionType, reason))
@@ -318,7 +347,12 @@ func (c *RestoreController) ensureSubmitted(job *v1beta1.RestoreJob, status *v1b
 		Kind: running.Kind, Run: running.Run,
 	}
 	for index, volume := range manifest.Volumes {
-		destination := c.plane.Locate(Source{Namespace: job.Namespace, Volume: status.TargetVolumes[index]})
+		var destination string
+		if job.Spec.Drill {
+			destination = onDemandDrillDestination(status.BackupPath, job.Name, volume.Name)
+		} else {
+			destination = c.plane.Locate(Source{Namespace: job.Namespace, Volume: status.TargetVolumes[index]})
+		}
 		if running.Kind == TaskCopy {
 			task.Copies = append(task.Copies, Copy{Recorded: volume.Name, Destination: destination})
 		} else if running.Kind == TaskMeasure {
@@ -347,10 +381,17 @@ func (c *RestoreController) begin(kind, run string, targets []string) *v1beta1.R
 // the worker (C-06).
 func (c *RestoreController) settle(ctx context.Context, job *v1beta1.RestoreJob, status *v1beta1.RestoreJobStatus) (reconcile.Result, error) {
 	if status.Phase == v1beta1.RestorePhaseSucceeded {
-		completedAt := metav1.NewTime(c.clock())
-		status.CompletedAt = &completedAt
+		if status.CompletedAt == nil {
+			completedAt := metav1.NewTime(c.clock())
+			status.CompletedAt = &completedAt
+		}
+		status.Reason = ""
 		status.Health = v1beta1.Health{State: v1beta1.HealthStateHealthy}
-		status.Conditions = state.Set(status.Conditions, state.Applied(job.Generation, "恢复数据与基线四项全等"))
+		message := "恢复数据与基线四项全等"
+		if job.Spec.Drill {
+			message = "演练数据与基线四项全等"
+		}
+		status.Conditions = state.Set(status.Conditions, state.Applied(job.Generation, message))
 	}
 	if err := c.writeStatus(ctx, job, *status); err != nil {
 		return reconcile.Result{}, err
@@ -367,6 +408,89 @@ func (c *RestoreController) settle(ctx context.Context, job *v1beta1.RestoreJob,
 func (c *RestoreController) fail(ctx context.Context, job *v1beta1.RestoreJob, status *v1beta1.RestoreJobStatus, conditionType, reason string) (reconcile.Result, error) {
 	c.failAsync(status, job.Generation, conditionType, reason)
 	return c.settle(ctx, job, status)
+}
+
+// selectRestoreRun picks the run a restore or drill reads: the requested run
+// when given, otherwise the newest successful run, so a newer failure does not
+// hide an earlier restore point (C-41, KOSD-C-83). A failed run is never a
+// restore point.
+func selectRestoreRun(policy *v1beta1.BackupPolicy, requested string) (v1beta1.BackupRecord, string) {
+	if requested != "" {
+		record, found := recordOfRun(policy.Status, requested)
+		if !found {
+			return v1beta1.BackupRecord{}, fmt.Sprintf("备份策略 %q 没有运行 %q，不能恢复", policy.Name, requested)
+		}
+		if !record.Succeeded {
+			reason := record.Reason
+			if reason == "" {
+				reason = "该运行未成功完成"
+			}
+			return v1beta1.BackupRecord{}, fmt.Sprintf("运行 %q 不是成功的运行，不能恢复：%s", requested, reason)
+		}
+		return record, ""
+	}
+	record, ok := drill.LatestSuccessfulRun(policy.Status)
+	if !ok {
+		return v1beta1.BackupRecord{}, "备份策略没有成功的备份可恢复"
+	}
+	return record, ""
+}
+
+// recordOfRun finds one recorded run by its path, preferring the live last
+// record so a drill failure that settled it is not read from a stale history.
+func recordOfRun(status v1beta1.BackupPolicyStatus, path string) (v1beta1.BackupRecord, bool) {
+	if status.LastBackup != nil && status.LastBackup.Path == path {
+		return *status.LastBackup.DeepCopy(), true
+	}
+	for _, run := range status.Runs {
+		if run.Path == path {
+			return *run.DeepCopy(), true
+		}
+	}
+	return v1beta1.BackupRecord{}, false
+}
+
+// sourceRecord names the source objects a restore reads from the manifest and
+// reports retention only for objects it observed in the cluster (C-41,
+// KOSD-C-39). A restore from a deleted source is a normal path: a missing or
+// unreadable source is left unclaimed instead of being reported as retained,
+// and the claim name comes only from an observed binding or existing claim.
+func (c *RestoreController) sourceRecord(ctx context.Context, job *v1beta1.RestoreJob, manifest Manifest) *v1beta1.RestoreSource {
+	source := &v1beta1.RestoreSource{}
+	if len(manifest.Applications) > 0 {
+		source.Application = manifest.Applications[0].Name
+	}
+	for _, volume := range manifest.Volumes {
+		source.Volumes = append(source.Volumes, volume.Name)
+	}
+	retained := len(manifest.Applications) > 0 || len(manifest.Volumes) > 0
+	for _, application := range manifest.Applications {
+		observed, err := c.applicationOf(ctx, job.Namespace, application.Name)
+		if err != nil || observed == nil {
+			retained = false
+		}
+	}
+	for index, recorded := range manifest.Volumes {
+		observed, err := c.volumeOf(ctx, job.Namespace, recorded.Name)
+		if err != nil || observed == nil {
+			retained = false
+			continue
+		}
+		claimName := observed.Status.BoundClaim
+		if claimName == "" {
+			claimName = observed.Name
+		}
+		claim, claimErr := c.store.GetResource(ctx, claimResource, job.Namespace, claimName)
+		if claimErr != nil || claim == nil {
+			retained = false
+			continue
+		}
+		if index == 0 {
+			source.PVC = claimName
+		}
+	}
+	source.Retained = retained
+	return source
 }
 
 // policyOf reads the policy a restore names in the same namespace; a missing
