@@ -219,6 +219,44 @@ func TestReconcileClaimsLetsOnlyOneContenderClaimASharedOrigin(t *testing.T) {
 	}
 }
 
+// TestReconcileClaimsWithholdsAnAtomicComponentBeforePartialAcceptance pins
+// KOSD-C-130: when one application of an atomic component is free and another
+// collides, the snapshot refuses the whole component before any commit, so a
+// successful write never carries a claim of the refused candidate version.
+func TestReconcileClaimsWithholdsAnAtomicComponentBeforePartialAcceptance(t *testing.T) {
+	store := newMemoryClaimStore(map[string]OriginClaim{
+		"https://shared.example": {
+			ComponentUID: "comp-other", PackageDigest: "sha:other", AppID: "other", State: OriginActive,
+		},
+	})
+	accepted, conflicts, withheld, err := ReconcileClaimsWithAtomicComponents(context.Background(), store, []ClaimRequest{
+		{ComponentUID: "comp-a", PackageDigest: "sha:new", AppID: "a", EntryOrigin: "https://free.example"},
+		{ComponentUID: "comp-a", PackageDigest: "sha:new", AppID: "b", EntryOrigin: "https://shared.example"},
+	}, map[string]bool{"comp-a": true})
+	if err != nil {
+		t.Fatalf("ReconcileClaimsWithAtomicComponents: %v", err)
+	}
+	if !withheld["comp-a"] {
+		t.Fatal("the partially conflicting atomic component was not withheld")
+	}
+	if !accepted["comp-a|a"] || accepted["comp-a|b"] {
+		t.Fatalf("accepted = %v, want the free application accepted and the conflicting one refused", accepted)
+	}
+	if len(conflicts) != 1 || conflicts[0].AppID != "b" || conflicts[0].Origin != "https://shared.example" ||
+		conflicts[0].Owner != "comp-other/other" {
+		t.Fatalf("conflicts = %+v, want the shared origin conflict", conflicts)
+	}
+	if store.updates != 0 {
+		t.Fatalf("updates = %d, want no commit for a withheld atomic component", store.updates)
+	}
+	if _, leaked := store.claims.Claims["https://free.example"]; leaked {
+		t.Fatal("the withheld component left its free application's origin claimed")
+	}
+	if claim := store.claims.Claims["https://shared.example"]; claim.ComponentUID != "comp-other" || claim.State != OriginActive {
+		t.Fatalf("shared claim = %+v, want the existing owner untouched", claim)
+	}
+}
+
 func TestReconcileClaimsPreservesTheActiveVersionOnARejectedUpgrade(t *testing.T) {
 	store := newMemoryClaimStore(map[string]OriginClaim{
 		"https://old.example": {
@@ -241,6 +279,54 @@ func TestReconcileClaimsPreservesTheActiveVersionOnARejectedUpgrade(t *testing.T
 	old, present := store.claims.Claims["https://old.example"]
 	if !present || old.State != OriginActive || old.Binding == nil || old.PackageDigest != "sha:old" {
 		t.Fatalf("old claim = %+v (present=%v), want the previous active version untouched", old, present)
+	}
+}
+
+// TestReconcileClaimsHoldsExistingClaimsForAProtectedComponent pins
+// KOSD-C-73:19 with KOSD-C-130: a component whose served version could not be
+// confirmed this pass keeps its existing claims — digest, state and binding —
+// instead of being withdrawn, and the protection neither crosses UIDs nor
+// blocks another component's normal retirement.
+func TestReconcileClaimsHoldsExistingClaimsForAProtectedComponent(t *testing.T) {
+	store := newMemoryClaimStore(map[string]OriginClaim{
+		"https://held-bound.example": {
+			ComponentUID: "comp-held", PackageDigest: "sha:held", AppID: "held", State: OriginActive,
+			Binding: &OriginBinding{EndpointUID: "ep-held", ApplicationUID: "app-held"},
+		},
+		"https://held-free.example": {
+			ComponentUID: "comp-held", PackageDigest: "sha:held", AppID: "held", State: OriginActive,
+		},
+		"https://retired.example": {
+			ComponentUID: "comp-retired", PackageDigest: "sha:retired", AppID: "retired", State: OriginActive,
+		},
+	})
+	accepted, conflicts, err := ReconcileClaims(context.Background(), store, []ClaimRequest{
+		{ComponentUID: "comp-held", Hold: true},
+		{ComponentUID: "comp-rival", PackageDigest: "sha:rival", AppID: "rival", EntryOrigin: "https://held-free.example"},
+	})
+	if err != nil {
+		t.Fatalf("ReconcileClaims: %v", err)
+	}
+	if accepted["comp-rival|rival"] || len(conflicts) != 1 || conflicts[0].Owner != "comp-held/held" {
+		t.Fatalf("rival accepted = %v conflicts = %+v, want the held origin refused", accepted["comp-rival|rival"], conflicts)
+	}
+	binding := OriginBinding{EndpointUID: "ep-held", ApplicationUID: "app-held"}
+	bound, present := store.claims.Claims["https://held-bound.example"]
+	if !present || bound.State != OriginActive || bound.PackageDigest != "sha:held" ||
+		bound.AppID != "held" || bound.Binding == nil || *bound.Binding != binding {
+		t.Fatalf("bound held claim = %+v (present=%v), want the served digest, state and binding", bound, present)
+	}
+	free, present := store.claims.Claims["https://held-free.example"]
+	if !present || free.State != OriginActive || free.PackageDigest != "sha:held" {
+		t.Fatalf("free held claim = %+v (present=%v), want the served claim kept active", free, present)
+	}
+	if _, present := store.claims.Claims["https://retired.example"]; present {
+		t.Fatal("an unprotected component's unused claim was held instead of retiring")
+	}
+	for origin, claim := range store.claims.Claims {
+		if claim.PackageDigest == "sha:rival" {
+			t.Fatalf("rival claim %s = %+v was committed", origin, claim)
+		}
 	}
 }
 

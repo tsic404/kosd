@@ -37,6 +37,24 @@ const (
 type Registered struct {
 	// Identifier is the extension identifier the declaration named.
 	Identifier string `json:"identifier,omitempty"`
+	// Version is the declaration version this record was served from, so a
+	// failed upgrade can keep serving the version it replaced (KOSD-C-73:19).
+	Version string `json:"version,omitempty"`
+	// FrameworkVersion is the target framework range the served declaration
+	// named. The restored page projection and framework status follow from it
+	// (KOSD-C-16, KOSD-C-53).
+	FrameworkVersion string `json:"frameworkVersion,omitempty"`
+	// Permissions are the read scopes and object writer sets the served
+	// declaration registered (KOSD-C-18, KOSD-C-59, KOSD-C-85).
+	Permissions []Permission `json:"permissions,omitempty"`
+	// FactsRecorded reports that this record was written from a readable
+	// declaration and carries its version, framework range and permissions,
+	// including an explicitly empty permissions set. A record written before
+	// those facts were recorded cannot stand in as a complete served snapshot
+	// even when it names a version: the loader recovers the missing facts from
+	// the artifact its digest names instead of serving defaults (KOSD-C-73:19,
+	// KOSD-C-102).
+	FactsRecorded bool `json:"factsRecorded,omitempty"`
 	// Dependencies are the edges the declaration named. They are registered so
 	// a later unreadable package still answers who depends on whom (C-28).
 	Dependencies Dependencies `json:"dependencies,omitempty"`
@@ -82,15 +100,29 @@ func (r Registered) ServedFacts() bool {
 	}
 }
 
-// Loaded projects the inventory into the shape the dependency scan reads. The
-// permissions and configuration a declaration carried do not decide an edge;
-// the identifiers, contributions and dependencies do.
+// Loaded projects the inventory into the shape the install pipeline serves.
+// The page projection is derived from the served framework range and the
+// declaration's role sets, so a page read back from the inventory keeps the
+// projection it was served under (KOSD-C-53).
 func (r Registered) Loaded() Loaded {
+	contributions := r.Contributions
+	if len(contributions.Pages) > 0 {
+		pages := make([]Page, len(contributions.Pages))
+		copy(pages, contributions.Pages)
+		projection12 := pageActionProjection(r.FrameworkVersion)
+		for index := range pages {
+			pages[index].Projection12 = projection12 || declaresRoleSet(pages[index])
+		}
+		contributions.Pages = pages
+	}
 	return Loaded{
-		Identifier:    r.Identifier,
-		Contributions: r.Contributions,
-		Dependencies:  r.Dependencies,
-		Retention:     r.Retention,
+		Identifier:       r.Identifier,
+		Version:          r.Version,
+		FrameworkVersion: r.FrameworkVersion,
+		Contributions:    contributions,
+		Dependencies:     r.Dependencies,
+		Permissions:      append([]Permission(nil), r.Permissions...),
+		Retention:        r.Retention,
 	}
 }
 
@@ -107,9 +139,11 @@ func writeRegistered(ctx context.Context, writer *write.Writer, namespace string
 		return nil
 	}
 	// Every write records the fact that its edges are known and that Served is
-	// meaningful, so a reader can tell this record's shape from the older ones.
+	// meaningful and the declaration facts are complete, so a reader can tell
+	// this record's shape from the older ones.
 	registered.EdgesRecorded = true
 	registered.ServedKnown = true
+	registered.FactsRecorded = true
 	stored, current, found, err := readRegisteredObject(ctx, writer.Dynamic, namespace, uid)
 	if err != nil {
 		return err
@@ -171,17 +205,33 @@ func sameRegisteredFacts(current, wanted Registered) bool {
 		// A record that names another package never describes this one.
 		return false
 	}
+	if current.Version != "" && current.Version != wanted.Version {
+		return false
+	}
 	if current.ServedFacts() != wanted.Served {
 		return false
 	}
 	// A record without a digest still has to carry the same facts: an inventory
 	// written before digests were recorded cannot prove equivalence to a
 	// declaration that adds or drops contributions.
-	left, err := json.Marshal(current.Loaded())
+	leftFacts := current.Loaded()
+	rightFacts := wanted.Loaded()
+	if current.Version == "" {
+		// A legacy record recorded no version, and one written by the baseline
+		// kernel recorded neither the framework range nor the permissions. It
+		// can stand in only when the wanted facts add nothing it could not
+		// carry: a framework range or declared permissions (including an
+		// explicit empty writer set) require the rewritten record.
+		if rightFacts.FrameworkVersion != "" || len(rightFacts.Permissions) > 0 {
+			return false
+		}
+		rightFacts.Version = ""
+	}
+	left, err := json.Marshal(leftFacts)
 	if err != nil {
 		return false
 	}
-	right, err := json.Marshal(wanted.Loaded())
+	right, err := json.Marshal(rightFacts)
 	if err != nil {
 		return false
 	}
