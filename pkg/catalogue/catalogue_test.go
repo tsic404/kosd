@@ -1,8 +1,11 @@
 package catalogue
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+
+	appstorecatalogue "github.com/tsic404/kos-appstore/catalogue"
 
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
@@ -191,5 +194,121 @@ func offer(id string, spec v1beta1.ApplicationDefinitionSpec) extension.Catalogu
 		ID:         id,
 		Display:    extension.CatalogueDisplay{Name: id},
 		Definition: spec,
+	}
+}
+
+// defined builds one valid definition carrying a permission declaration.
+func defined(t *testing.T, permissions []string) v1beta1.ApplicationDefinitionSpec {
+	t.Helper()
+	spec := v1beta1.ApplicationDefinitionSpec{
+		Package:     v1beta1.PackageIdentity{Version: "1.0.0"},
+		Template:    template,
+		Permissions: permissions,
+	}
+	digest, err := app.DefinitionDigest(spec)
+	if err != nil {
+		t.Fatalf("digest: %v", err)
+	}
+	spec.Package.Digest = digest
+	return spec
+}
+
+// TestEntriesProjectPermissionsInThreeStates covers APPSTORE-C-77's projection:
+// an omitted declaration is the empty set, a declared set travels as declared,
+// and a declaration that cannot be verified projects to null with a reason that
+// keeps the entry uninstallable.
+func TestEntriesProjectPermissionsInThreeStates(t *testing.T) {
+	declarations := fixedDeclarations{[]extension.CatalogueSource{{
+		ID: "demo",
+		Entries: []extension.CatalogueEntry{
+			offer("omitted", defined(t, nil)),
+			offer("declared", defined(t, []string{"notifications", "clipboard-read"})),
+			offer("duplicate", defined(t, []string{"notifications", "notifications"})),
+			offer("tampered", tampered(t)),
+		},
+	}}}
+	service := New(declarations, nil)
+	entries := service.Entries()
+	if len(entries) != 4 {
+		t.Fatalf("entries = %d, want 4", len(entries))
+	}
+	byID := map[string]Entry{}
+	for _, entry := range entries {
+		byID[entry.ID] = entry
+	}
+
+	omitted := byID["omitted"]
+	if !omitted.Installable || omitted.Permissions == nil || len(omitted.Permissions) != 0 {
+		t.Fatalf("omitted entry = %+v, want installable with the empty determined set", omitted)
+	}
+	assertPermissionsJSON(t, omitted, `[]`)
+
+	declared := byID["declared"]
+	if !declared.Installable || len(declared.Permissions) != 2 ||
+		declared.Permissions[0] != "notifications" || declared.Permissions[1] != "clipboard-read" {
+		t.Fatalf("declared entry = %+v, want the declared set", declared)
+	}
+	assertPermissionsJSON(t, declared, `["notifications","clipboard-read"]`)
+
+	duplicate := byID["duplicate"]
+	if duplicate.Installable || duplicate.Permissions != nil {
+		t.Fatalf("duplicate entry = %+v, want uninstallable with null permissions", duplicate)
+	}
+	if !strings.Contains(duplicate.Reason, "notifications") || !strings.Contains(duplicate.Reason, "twice") {
+		t.Fatalf("duplicate reason = %q, want the repeated permission named", duplicate.Reason)
+	}
+	assertPermissionsJSON(t, duplicate, `null`)
+
+	tamperedEntry := byID["tampered"]
+	if tamperedEntry.Installable || tamperedEntry.Permissions != nil {
+		t.Fatalf("tampered entry = %+v, want uninstallable with null permissions", tamperedEntry)
+	}
+	if tamperedEntry.Reason == duplicate.Reason || !strings.Contains(tamperedEntry.Reason, "digest") {
+		t.Fatalf("tampered reason = %q, want a digest reason distinct from the duplicate one", tamperedEntry.Reason)
+	}
+	assertPermissionsJSON(t, tamperedEntry, `null`)
+
+	verdict, found := service.JudgeInstall("duplicate")
+	if !found || verdict.Installable || verdict.Cause != controlplane.CatalogueRefusalPackage {
+		t.Fatalf("duplicate verdict = %+v (found %v), want the package refusal", verdict, found)
+	}
+	if !strings.Contains(verdict.Reason, "twice") {
+		t.Fatalf("duplicate verdict reason = %q, want the repeated permission named", verdict.Reason)
+	}
+}
+
+// assertPermissionsJSON pins the wire shape the page distinguishes: an empty
+// declared set is [], an unverifiable declaration is null.
+func assertPermissionsJSON(t *testing.T, entry Entry, want string) {
+	t.Helper()
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", entry.ID, err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal %s: %v", entry.ID, err)
+	}
+	if got := string(decoded["permissions"]); got != want {
+		t.Fatalf("%s permissions = %s, want %s", entry.ID, got, want)
+	}
+}
+
+// TestShippedAppstoreDefinitionsKeepTheirPinnedDigests pins APPSTORE-C-77's
+// digest invariant against real product data: the definitions kos-appstore
+// shipped with their digests pinned before the permissions field existed still
+// serialize to the same bytes and pass ValidateDefinition.
+func TestShippedAppstoreDefinitionsKeepTheirPinnedDigests(t *testing.T) {
+	definitions, err := appstorecatalogue.Definitions()
+	if err != nil {
+		t.Fatalf("load the shipped definitions: %v", err)
+	}
+	if len(definitions) == 0 {
+		t.Fatal("the shipped catalogue carries no definitions")
+	}
+	for _, definition := range definitions {
+		if err := app.ValidateDefinition(definition.Spec); err != nil {
+			t.Errorf("%s no longer passes ValidateDefinition: %v", definition.Name, err)
+		}
 	}
 }
