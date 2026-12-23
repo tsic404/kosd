@@ -20,6 +20,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/app"
 	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/write"
 )
@@ -817,14 +818,9 @@ var AppWindowModes = []string{AppWindowSingle, AppWindowMulti}
 var AppDefaultStates = []string{AppStateNormal, AppStateMaximized, AppStateFullscreen}
 
 // AppPermissionNames is the fixed application permission set of KOSD-C-75, as
-// its wire names.
-var AppPermissionNames = []string{
-	"notifications",
-	"clipboard-read",
-	"clipboard-write",
-	"file-selection",
-	"external-link",
-}
+// its wire names. It aliases the list the catalogue definition validates
+// against so the two declarations cannot accept different sets (KOSD-C-73).
+var AppPermissionNames = app.PermissionNames
 
 // Setting is an extension-contributed setting item (C-23).
 type Setting struct {
@@ -1937,10 +1933,17 @@ func checkApp(entry App) []string {
 	if !slices.Contains(AppDefaultStates, window.DefaultState) {
 		problems = append(problems, "window.defaultState "+strconv.Quote(window.DefaultState)+" is not one of "+strings.Join(AppDefaultStates, ", "))
 	}
+	seenPermissions := make(map[string]bool, len(entry.Permissions))
 	for index, permission := range entry.Permissions {
 		if !slices.Contains(AppPermissionNames, permission) {
 			problems = append(problems, fmt.Sprintf("permissions[%d]: %q is not in the fixed permission set", index, permission))
+			continue
 		}
+		if seenPermissions[permission] {
+			problems = append(problems, fmt.Sprintf("permissions[%d]: %q is declared twice", index, permission))
+			continue
+		}
+		seenPermissions[permission] = true
 	}
 	if entry.Backend != nil {
 		if strings.TrimSpace(entry.Backend.Type) == "" {
