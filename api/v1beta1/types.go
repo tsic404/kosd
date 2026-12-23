@@ -561,6 +561,10 @@ type ApplicationDefinitionSpec struct {
 	// application's declared namespace (C-32).
 	// +optional
 	Volumes []string `json:"volumes,omitempty"`
+	// Permissions declares the application permissions the entry requires
+	// (APPSTORE-C-77, KOSD-C-75).
+	// +optional
+	Permissions []string `json:"permissions,omitempty"`
 }
 
 // PackageIdentity is the identity of a packaged artifact (C-32).

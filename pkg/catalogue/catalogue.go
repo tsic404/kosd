@@ -86,6 +86,11 @@ type Entry struct {
 	Digest string `json:"digest"`
 	// Definition is the application definition installing the entry creates.
 	Definition string `json:"definition"`
+	// Permissions is the permission set the definition declares (APPSTORE-C-77):
+	// an omitted declaration projects to [], while a declaration that cannot be
+	// verified projects to null and leaves the entry uninstallable. The field is
+	// never omitted, so null and [] stay distinguishable on the wire.
+	Permissions []string `json:"permissions"`
 	// Installable tells whether the entry may be installed now.
 	Installable bool `json:"installable"`
 	// Reason explains why the entry cannot be installed.
@@ -168,6 +173,7 @@ func judgeEntry(sourceID string, offer extension.CatalogueEntry, available []app
 		entry.Reason = "包内容与摘要不一致或定义不合法：" + err.Error()
 		return entry, controlplane.CatalogueRefusalPackage
 	}
+	entry.Permissions = declaredPermissions(offer.Definition.Permissions)
 	comparison, err := app.Compare(offer.Definition.Requires, available)
 	if err != nil {
 		entry.Installable = false
@@ -181,6 +187,16 @@ func judgeEntry(sourceID string, offer extension.CatalogueEntry, available []app
 		return entry, controlplane.CatalogueRefusalCapability
 	}
 	return entry, ""
+}
+
+// declaredPermissions projects a verified declaration (APPSTORE-C-77): an
+// omitted declaration is the empty determined set, and a declared set is copied
+// so the read model cannot alias the offer.
+func declaredPermissions(declared []string) []string {
+	if len(declared) == 0 {
+		return []string{}
+	}
+	return append([]string(nil), declared...)
 }
 
 // JudgeInstall reports what the catalogue judges about the entry behind one

@@ -77,6 +77,15 @@ func ValidateDefinition(spec v1beta1.ApplicationDefinitionSpec) error {
 			return &InvalidPackage{Reason: "a declared volume carries no name"}
 		}
 	}
+	// The permission declaration is a set (APPSTORE-C-77), so a repeated name
+	// cannot be projected as declared.
+	seenPermissions := make(map[string]bool, len(spec.Permissions))
+	for _, permission := range spec.Permissions {
+		if seenPermissions[permission] {
+			return &InvalidPackage{Reason: fmt.Sprintf("permission %q is declared twice", permission)}
+		}
+		seenPermissions[permission] = true
+	}
 	return nil
 }
 
