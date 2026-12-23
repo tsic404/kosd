@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tsic404/kosd/api/v1beta1"
@@ -12,6 +13,18 @@ import (
 
 // DigestPrefix is what a package digest starts with (C-32).
 const DigestPrefix = "sha256:"
+
+// PermissionNames is the fixed application permission wire-name set KOSD-C-75
+// and APPSTORE-C-77 share, in the order the contract lists them. The package
+// App declaration and the catalogue definition validate against this same set,
+// so neither can accept a name the other rejects.
+var PermissionNames = []string{
+	"notifications",
+	"clipboard-read",
+	"clipboard-write",
+	"file-picker",
+	"external-link",
+}
 
 // DefinitionDigest computes the digest of a definition's package content. The
 // digest covers the metadata, config structure, template, hooks, chart and
@@ -77,10 +90,14 @@ func ValidateDefinition(spec v1beta1.ApplicationDefinitionSpec) error {
 			return &InvalidPackage{Reason: "a declared volume carries no name"}
 		}
 	}
-	// The permission declaration is a set (APPSTORE-C-77), so a repeated name
-	// cannot be projected as declared.
+	// The permission declaration is a set of wire names (KOSD-C-73,
+	// APPSTORE-C-77): an out-of-set name or a repeated one invalidates the
+	// declaration instead of being filtered or deduplicated.
 	seenPermissions := make(map[string]bool, len(spec.Permissions))
-	for _, permission := range spec.Permissions {
+	for index, permission := range spec.Permissions {
+		if !slices.Contains(PermissionNames, permission) {
+			return &InvalidPackage{Reason: fmt.Sprintf("permission at spec.permissions[%d] is %q, which is not one of %s", index, permission, strings.Join(PermissionNames, ", "))}
+		}
 		if seenPermissions[permission] {
 			return &InvalidPackage{Reason: fmt.Sprintf("permission %q is declared twice", permission)}
 		}

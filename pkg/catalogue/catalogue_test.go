@@ -2,6 +2,7 @@ package catalogue
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -274,6 +275,78 @@ func TestEntriesProjectPermissionsInThreeStates(t *testing.T) {
 	}
 	if !strings.Contains(verdict.Reason, "twice") {
 		t.Fatalf("duplicate verdict reason = %q, want the repeated permission named", verdict.Reason)
+	}
+}
+
+// TestEntriesRejectPermissionsOutsideTheFixedSetAndRecover checks the catalogue
+// side of KOSD-C-73:17 and KOSD-C-73:50: every member must be one of the five
+// wire names; an empty, translated, old-spelling, unknown or repeated name
+// leaves the entry uninstallable with null permissions, and correcting the
+// declaration restores the installable projection.
+func TestEntriesRejectPermissionsOutsideTheFixedSetAndRecover(t *testing.T) {
+	fixed := []string{"notifications", "clipboard-read", "clipboard-write", "file-picker", "external-link"}
+	for _, permission := range fixed {
+		entry, cause := judgeEntry("demo", offer("one", defined(t, []string{permission})), nil)
+		if !entry.Installable || cause != "" || len(entry.Permissions) != 1 || entry.Permissions[0] != permission {
+			t.Errorf("permission %q: entry = %+v (cause %q), want installable with the declared name", permission, entry, cause)
+		}
+	}
+
+	rejected := []struct {
+		name       string
+		permission string
+	}{
+		{"empty", ""},
+		{"chinese", "通知"},
+		{"old spelling", "file-selection"},
+		{"unknown", "camera"},
+	}
+	for _, testCase := range rejected {
+		t.Run(testCase.name, func(t *testing.T) {
+			entry, cause := judgeEntry("demo", offer("bad", defined(t, []string{"notifications", testCase.permission})), nil)
+			if entry.Installable || entry.Permissions != nil {
+				t.Fatalf("entry = %+v (cause %q), want uninstallable with null permissions", entry, cause)
+			}
+			if cause != controlplane.CatalogueRefusalPackage {
+				t.Fatalf("cause = %q, want the package refusal", cause)
+			}
+			if !strings.Contains(entry.Reason, "spec.permissions[1]") ||
+				!strings.Contains(entry.Reason, strconv.Quote(testCase.permission)) {
+				t.Fatalf("reason = %q, want the position and value named", entry.Reason)
+			}
+			assertPermissionsJSON(t, entry, `null`)
+		})
+	}
+
+	duplicate, cause := judgeEntry("demo", offer("duplicate", defined(t, []string{"notifications", "notifications"})), nil)
+	if duplicate.Installable || duplicate.Permissions != nil || cause != controlplane.CatalogueRefusalPackage ||
+		!strings.Contains(duplicate.Reason, "twice") {
+		t.Fatalf("duplicate entry = %+v (cause %q), want uninstallable with null permissions naming the repeat", duplicate, cause)
+	}
+
+	recovered := defined(t, []string{"notifications", "file-picker"})
+	entry, cause := judgeEntry("demo", offer("fixed", recovered), nil)
+	if !entry.Installable || cause != "" || len(entry.Permissions) != 2 ||
+		entry.Permissions[0] != "notifications" || entry.Permissions[1] != "file-picker" {
+		t.Fatalf("recovered entry = %+v (cause %q), want the corrected set installable", entry, cause)
+	}
+	assertPermissionsJSON(t, entry, `["notifications","file-picker"]`)
+
+	service := New(fixedDeclarations{[]extension.CatalogueSource{{
+		ID: "demo",
+		Entries: []extension.CatalogueEntry{
+			offer("bad-name", defined(t, []string{"file-selection"})),
+			offer("fixed", recovered),
+		},
+	}}}, nil)
+	verdict, found := service.JudgeInstall("bad-name")
+	if !found || verdict.Installable || verdict.Cause != controlplane.CatalogueRefusalPackage ||
+		!strings.Contains(verdict.Reason, strconv.Quote("file-selection")) {
+		t.Fatalf("verdict = %+v (found %v), want the invalid permission refused", verdict, found)
+	}
+	verdict, found = service.JudgeInstall("fixed")
+	if !found || !verdict.Installable || verdict.Cause != "" {
+		t.Fatalf("fixed verdict = %+v (found %v), want the corrected entry installable", verdict, found)
 	}
 }
 

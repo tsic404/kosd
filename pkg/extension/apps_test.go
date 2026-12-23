@@ -23,7 +23,7 @@ func validApp() App {
 			MinWidth: 640, MinHeight: 480,
 			Resizable: true, Mode: AppWindowSingle, DefaultState: AppStateNormal,
 		},
-		Permissions: []string{"clipboard-read", "file-selection"},
+		Permissions: []string{"clipboard-read", "file-picker"},
 	}
 }
 
@@ -79,6 +79,10 @@ func TestLoadRejectsAnInvalidWindowApplication(t *testing.T) {
 		{"unknown mode", func(app *App) { app.Window.Mode = "tabbed" }},
 		{"unknown default", func(app *App) { app.Window.DefaultState = "hidden" }},
 		{"unknown permission", func(app *App) { app.Permissions = []string{"camera"} }},
+		{"empty permission", func(app *App) { app.Permissions = []string{""} }},
+		{"chinese permission", func(app *App) { app.Permissions = []string{"通知"} }},
+		{"old file selection spelling", func(app *App) { app.Permissions = []string{"file-selection"} }},
+		{"duplicate permission", func(app *App) { app.Permissions = []string{"notifications", "notifications"} }},
 		{"backend without type", func(app *App) { app.Backend = &AppBackend{Health: "/healthz"} }},
 		{"empty deep link", func(app *App) { app.DeepLinks = []string{""} }},
 	}
@@ -95,6 +99,46 @@ func TestLoadRejectsAnInvalidWindowApplication(t *testing.T) {
 					loaded.Contributions.Apps, loaded.Problems)
 			}
 		})
+	}
+}
+
+// TestLoadAcceptsTheFixedPermissionSet pins KOSD-C-73:50 and KOSD-C-75: the
+// package App declaration accepts the same five wire names as the catalogue
+// definition.
+func TestLoadAcceptsTheFixedPermissionSet(t *testing.T) {
+	app := validApp()
+	app.Permissions = []string{"notifications", "clipboard-read", "clipboard-write", "file-picker", "external-link"}
+	loaded, err := appDeclaration("kos.files", app).Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(loaded.Problems) != 0 || len(loaded.Contributions.Apps) != 1 {
+		t.Fatalf("apps = %+v, problems = %v; want the fixed permission set accepted",
+			loaded.Contributions.Apps, loaded.Problems)
+	}
+	if got := loaded.Contributions.Apps[0].Permissions; len(got) != 5 || got[3] != "file-picker" {
+		t.Fatalf("permissions = %v, want the declared wire names kept as written", got)
+	}
+}
+
+// TestLoadReportsTheRejectedPermissionNameAndPosition pins KOSD-C-73:18's
+// diagnostic input: the App class problem names the entry, the field position
+// and the rejected permission name.
+func TestLoadReportsTheRejectedPermissionNameAndPosition(t *testing.T) {
+	app := validApp()
+	app.Permissions = []string{"clipboard-read", "file-selection"}
+	loaded, err := appDeclaration("kos.files", app).Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(loaded.Contributions.Apps) != 0 || len(loaded.Problems) != 1 || loaded.Problems[0].Class != ClassApps {
+		t.Fatalf("apps = %+v, problems = %v; want the invalid application dropped with one Apps problem",
+			loaded.Contributions.Apps, loaded.Problems)
+	}
+	message := strings.Join(loaded.Problems[0].Items, " ")
+	if !strings.Contains(message, "apps[0]") || !strings.Contains(message, "permissions[1]") ||
+		!strings.Contains(message, `"file-selection"`) {
+		t.Fatalf("problems = %v, want apps[0], permissions[1] and the rejected name", loaded.Problems)
 	}
 }
 
