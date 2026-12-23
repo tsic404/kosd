@@ -629,6 +629,11 @@ func (a Authorizer) Decide(ctx context.Context, request controlplane.Request) (c
 	case errors.Is(err, controlplane.ErrHidden):
 		// A hidden object is answered as absent, not as a refusal (C-59).
 		return grant, controlplane.ErrHidden
+	case errors.Is(err, controlplane.ErrUnavailable):
+		// The rule set exists but cannot answer; this third failure class must
+		// survive the seam unchanged so a row can stay unknown instead of
+		// reading as a permission refusal (KOSD-C-53).
+		return grant, controlplane.ErrUnavailable
 	default:
 		return grant, fmt.Errorf("%w: %v", ErrPermissionDenied, err)
 	}

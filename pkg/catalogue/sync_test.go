@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -321,5 +322,143 @@ func TestSync__PublishesTheVolumeNamesADefinitionDeclares(t *testing.T) {
 	}
 	if len(got) != 2 || got[0] != "data" || got[1] != "logs" {
 		t.Fatalf("published volumes = %v, want [data logs]", got)
+	}
+}
+
+// TestSync__BackfillsLabelsAndPreservesALegacyDefinitionBeforeUpdating covers
+// KOSD-C-141 / KOSD-TC-241: a legacy definition without attribution labels
+// gains them even when its spec is unchanged, so its instances resolve a
+// catalogue baseline; a later version keeps the old digest as a snapshot.
+func TestSync__BackfillsLabelsAndPreservesALegacyDefinitionBeforeUpdating(t *testing.T) {
+	ctx := context.Background()
+	client := catalogueCluster()
+	createOnApply(client)
+	first := definition(t, nil)
+	legacy := definitionObject(Entry{Source: "demo", ID: "web", Definition: "web"}, offer("web", first))
+	legacy.SetLabels(map[string]string{markers.ManagedBy: write.ManagedByValue})
+	if _, err := client.Resource(applicationDefinitions()).Create(ctx, legacy, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed the legacy definition: %v", err)
+	}
+
+	service := New(declaredSource(offer("web", first)), client)
+	if err := service.Sync(ctx); err != nil {
+		t.Fatalf("backfill sync: %v", err)
+	}
+	stored, err := client.Resource(applicationDefinitions()).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the backfilled definition: %v", err)
+	}
+	if stored.GetLabels()[SourceLabel] != "demo" || stored.GetLabels()[EntryLabel] != "web" {
+		t.Fatalf("labels after backfill = %v, want demo/web", stored.GetLabels())
+	}
+
+	second := definition(t, nil)
+	second.Package.Version = "2.0.0"
+	digest, err := app.DefinitionDigest(second)
+	if err != nil {
+		t.Fatalf("digest the updated definition: %v", err)
+	}
+	second.Package.Digest = digest
+	service = New(declaredSource(offer("web", second)), client)
+	if err := service.Sync(ctx); err != nil {
+		t.Fatalf("update sync: %v", err)
+	}
+	snapshotName := SnapshotName("demo", "web", first.Package.Digest)
+	snapshot, err := client.Resource(applicationDefinitions()).Get(ctx, snapshotName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("the previous digest snapshot %q is missing: %v", snapshotName, err)
+	}
+	version, _, _ := unstructured.NestedString(snapshot.Object, "spec", "package", "version")
+	if version != "1.0.0" || snapshot.GetLabels()[SourceLabel] != "demo" ||
+		snapshot.GetLabels()[EntryLabel] != "web" {
+		t.Fatalf("snapshot = %q labels=%v, want the preserved 1.0.0 demo/web version",
+			version, snapshot.GetLabels())
+	}
+	current, err := client.Resource(applicationDefinitions()).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the updated definition: %v", err)
+	}
+	if currentVersion, _, _ := unstructured.NestedString(current.Object, "spec", "package", "version"); currentVersion != "2.0.0" {
+		t.Fatalf("ordinary definition version = %q, want 2.0.0", currentVersion)
+	}
+}
+
+// TestSync__RefusesToReuseADefinitionNameOwnedByAnotherSource covers
+// KOSD-C-141: the catalogue sync reports a definition conflict instead of
+// overwriting a definition another source or entry already owns, and the
+// candidate is not published as selectable (KOSD-TC-241).
+func TestSync__RefusesToReuseADefinitionNameOwnedByAnotherSource(t *testing.T) {
+	ctx := context.Background()
+	client := catalogueCluster()
+	createOnApply(client)
+	spec := definition(t, nil)
+	occupied := definitionObject(Entry{Source: "other", ID: "web", Definition: "web"}, offer("web", spec))
+	if _, err := client.Resource(applicationDefinitions()).Create(ctx, occupied, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed the occupied definition: %v", err)
+	}
+	service := New(declaredSource(offer("web", spec)), client)
+	offers := newSnapshotOffers()
+	service.Offers = offers
+	err := service.Sync(ctx)
+	if err == nil || !strings.Contains(err.Error(), "occupied") {
+		t.Fatalf("sync over an occupied definition = %v, want a conflict", err)
+	}
+	if published, _ := offers.Get(ctx, "demo", "web"); published != nil {
+		t.Fatalf("offer after definition conflict = %+v, want nothing published", published)
+	}
+	stored, err := client.Resource(applicationDefinitions()).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the occupied definition: %v", err)
+	}
+	if stored.GetLabels()[SourceLabel] != "other" || stored.GetLabels()[EntryLabel] != "web" {
+		t.Fatalf("labels after conflict = %v, want the original other/web", stored.GetLabels())
+	}
+}
+
+// TestSync__DoesNotPublishWhenPreservingThePreviousSnapshotFails covers
+// KOSD-C-141 / KOSD-TC-241: the previous applied digest is preserved as its
+// snapshot before the candidate offer becomes selectable. When that snapshot
+// cannot be written, the sync fails without publishing the candidate or
+// rewriting the ordinary definition.
+func TestSync__DoesNotPublishWhenPreservingThePreviousSnapshotFails(t *testing.T) {
+	ctx := context.Background()
+	client := catalogueCluster()
+	createOnApply(client)
+
+	first := definition(t, nil)
+	stored := definitionObject(Entry{Source: "demo", ID: "web", Definition: "web"}, offer("web", first))
+	if _, err := client.Resource(applicationDefinitions()).Create(ctx, stored, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed the ordinary definition: %v", err)
+	}
+	// The snapshot name of the previous digest is already owned by another
+	// source, so preserving the previous version must fail.
+	occupied := definitionObject(Entry{Source: "other", ID: "web", Definition: "web"}, offer("web", first))
+	occupied.SetName(SnapshotName("demo", "web", first.Package.Digest))
+	if _, err := client.Resource(applicationDefinitions()).Create(ctx, occupied, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed the occupied previous snapshot: %v", err)
+	}
+
+	second := definition(t, nil)
+	second.Package.Version = "2.0.0"
+	digest, err := app.DefinitionDigest(second)
+	if err != nil {
+		t.Fatalf("digest the updated definition: %v", err)
+	}
+	second.Package.Digest = digest
+	offers := newSnapshotOffers()
+	service := New(declaredSource(offer("web", second)), client)
+	service.Offers = offers
+	if err := service.Sync(ctx); err == nil || !strings.Contains(err.Error(), "occupied") {
+		t.Fatalf("sync with an occupied previous snapshot = %v, want a snapshot conflict", err)
+	}
+	if published, _ := offers.Get(ctx, "demo", "web"); published != nil {
+		t.Fatalf("offer after snapshot preservation failure = %+v, want nothing published", published)
+	}
+	current, err := client.Resource(applicationDefinitions()).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("read the ordinary definition: %v", err)
+	}
+	if version, _, _ := unstructured.NestedString(current.Object, "spec", "package", "version"); version != "1.0.0" {
+		t.Fatalf("ordinary definition version = %q, want the previous 1.0.0 kept", version)
 	}
 }

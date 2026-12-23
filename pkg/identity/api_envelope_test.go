@@ -242,6 +242,24 @@ func TestAuthorizerDecide__judges_a_session_through_the_policy(t *testing.T) {
 	}
 }
 
+// TestAuthorizerDecide__keepsUnavailableWhenThePolicyCannotRead covers
+// KOSD-C-53: an unreadable ownership source stays an unavailable judgement so
+// a row can report the target's write right as unknown instead of denied.
+func TestAuthorizerDecide__keepsUnavailableWhenThePolicyCannotRead(t *testing.T) {
+	objects := fixedObjects{getErr: errors.New("the API server is unreachable")}
+	authorizer := Authorizer{Policy: &access.Policy{Objects: objects}}
+	memberContext := withSession(context.Background(), Session{Username: "member", Role: write.RoleMember})
+	ref := controlplane.ObjectRef{Group: "kos.tsic.top", Kind: "Application", Namespace: "default", Name: "shop-app"}
+	application := applicationObject("shop-app", "member")
+	application["spec"].(map[string]any)["volumes"] = []any{"data"}
+	_, err := authorizer.Decide(memberContext, controlplane.Request{
+		Verb: controlplane.VerbUpdate, Ref: ref, Object: application, Current: application,
+	})
+	if !errors.Is(err, controlplane.ErrUnavailable) {
+		t.Fatalf("a policy read failure = %v, want unavailable", err)
+	}
+}
+
 // brokenReader fails the first read, which is what a client that disconnects
 // mid-body looks like to the handler.
 type brokenReader struct{}

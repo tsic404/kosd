@@ -139,7 +139,8 @@ func (a *API) list(w http.ResponseWriter, r *http.Request) {
 		controlplane.WriteError(w, failure)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": a.service.ListForRead(r.Context(), session)})
+	ctx := WithInstanceActionProtocol(r.Context(), controlplane.FromRequest(r))
+	writeJSON(w, http.StatusOK, map[string]any{"items": a.service.ListForRead(ctx, session)})
 }
 
 // read renders one page, trimmed to the caller's role (C-22, C-53).
@@ -157,6 +158,7 @@ func (a *API) read(w http.ResponseWriter, r *http.Request) {
 	if _, ok := identity.AppFromContext(ctx); ok {
 		ctx = controlplane.WithPageReadAuthorizer(ctx, a.authorizer)
 	}
+	ctx = WithInstanceActionProtocol(ctx, controlplane.FromRequest(r))
 	page, failure := a.service.Read(ctx, session, r.PathValue("id"))
 	if failure != nil {
 		controlplane.WriteError(w, failure)

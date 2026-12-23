@@ -17,10 +17,10 @@ func rowsPage() declarations {
 	return declarations{{
 		ID: "instances", Title: "Instances", Location: "panel",
 		Items: []extension.PageItem{
-			{ID: "instances", Label: "Instances", Source: extension.PageSourceObject, Reference: "applications", Action: "rollback"},
-			{ID: "note", Label: "Note", Source: extension.PageSourceLocal, Store: "note", Action: "rollback"},
+			{ID: "instances", Label: "Instances", Source: extension.PageSourceObject, Reference: "applications", Action: "restart"},
+			{ID: "note", Label: "Note", Source: extension.PageSourceLocal, Store: "note", Action: "restart"},
 		},
-		Actions: []extension.Action{{ID: "rollback", Method: "POST", Path: "/api/v1/action-requests"}},
+		Actions: []extension.Action{{ID: "restart", Method: "POST", Path: "/api/v1/action-requests"}},
 	}}
 }
 

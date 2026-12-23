@@ -6,8 +6,12 @@ package panel
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
 	appcenter "github.com/tsic404/kos-appstore/appcenter"
@@ -104,6 +108,13 @@ type Config struct {
 	// Terminal is the control-plane terminal surface the terminal page reads
 	// (KOSD-C-90); nil leaves the page's session and Pod items unrouted.
 	Terminal TerminalSource
+	// InstanceActions reports whether this process serves the
+	// preview-confirm-v1 projection of the app-center page (APPSTORE-C-87); nil
+	// leaves the instance write surface closed.
+	InstanceActions pages.InstanceActions
+	// RowProjector projects the domain rows of the app-center instance item
+	// (APPSTORE-C-87); nil leaves every instance row read-only.
+	RowProjector pages.RowProjector
 }
 
 // WindowApplications converts the installed window applications to the shape
@@ -140,9 +151,11 @@ func New(declarations pages.Declarations, config Config) *pages.Service {
 	}
 	registerFirstParty(router, config)
 	return pages.New(declarations, pages.Config{
-		Readings: router,
-		Now:      config.Now,
-		Banners:  config.Banners,
+		Readings:        router,
+		Now:             config.Now,
+		Banners:         config.Banners,
+		InstanceActions: config.InstanceActions,
+		RowProjector:    config.RowProjector,
 	})
 }
 
@@ -209,14 +222,132 @@ type appcenterReadings struct {
 	now          func() time.Time
 }
 
+// applicationUIDObserver records the UIDs of the Applications one app-center
+// read lists, so every projected row carries the UID observed in that same
+// read rather than a UID re-read later by name (APPSTORE-C-87).
+type applicationUIDObserver struct {
+	uids map[string]string
+}
+
+// record keeps the UID of each listed Application keyed by namespace and name.
+func (o *applicationUIDObserver) record(resource schema.GroupVersionResource, list *unstructured.UnstructuredList) {
+	if o == nil || list == nil || resource != applicationObjectType.GVR() {
+		return
+	}
+	if o.uids == nil {
+		o.uids = map[string]string{}
+	}
+	for index := range list.Items {
+		item := &list.Items[index]
+		uid := string(item.GetUID())
+		if uid == "" {
+			continue
+		}
+		o.uids[item.GetNamespace()+"/"+item.GetName()] = uid
+	}
+}
+
+// observedDynamic wraps a dynamic client so the app-center reader's one
+// Applications list is observed for the row UID binding (APPSTORE-C-87).
+type observedDynamic struct {
+	dynamic.Interface
+	observer *applicationUIDObserver
+}
+
+// Resource implements dynamic.Interface.
+func (d observedDynamic) Resource(resource schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return observedNamespacedResource{
+		NamespaceableResourceInterface: d.Interface.Resource(resource),
+		observer:                       d.observer,
+		resource:                       resource,
+	}
+}
+
+type observedNamespacedResource struct {
+	dynamic.NamespaceableResourceInterface
+	observer *applicationUIDObserver
+	resource schema.GroupVersionResource
+}
+
+// Namespace implements dynamic.NamespaceableResourceInterface.
+func (n observedNamespacedResource) Namespace(namespace string) dynamic.ResourceInterface {
+	return observedResource{
+		ResourceInterface: n.NamespaceableResourceInterface.Namespace(namespace),
+		observer:          n.observer,
+		resource:          n.resource,
+	}
+}
+
+// List implements dynamic.NamespaceableResourceInterface.
+func (n observedNamespacedResource) List(ctx context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	list, err := n.NamespaceableResourceInterface.List(ctx, options)
+	if err == nil {
+		n.observer.record(n.resource, list)
+	}
+	return list, err
+}
+
+type observedResource struct {
+	dynamic.ResourceInterface
+	observer *applicationUIDObserver
+	resource schema.GroupVersionResource
+}
+
+// List implements dynamic.ResourceInterface.
+func (r observedResource) List(ctx context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	list, err := r.ResourceInterface.List(ctx, options)
+	if err == nil {
+		r.observer.record(r.resource, list)
+	}
+	return list, err
+}
+
 // Read implements pages.Readings.
 func (r appcenterReadings) Read(ctx context.Context, session identity.Session, item extension.PageItem) (pages.Reading, *controlplane.Error) {
 	var applications []manifest.AppManifest
 	if r.applications != nil {
 		applications = r.applications()
 	}
-	readings := appcenter.NewReadings(r.catalogue, r.dynamic, applications, r.now)
-	return readings.Read(ctx, session, item)
+	observer := &applicationUIDObserver{uids: map[string]string{}}
+	client := r.dynamic
+	if client != nil {
+		client = observedDynamic{Interface: client, observer: observer}
+	}
+	readings := appcenter.NewReadings(r.catalogue, client, applications, r.now)
+	reading, failure := readings.Read(ctx, session, item)
+	if failure != nil {
+		return reading, failure
+	}
+	reading.Rows = attachRowUIDs(reading.Rows, observer.uids)
+	return reading, nil
+}
+
+// attachRowUIDs adds the UID observed in the same application read to each row
+// value (APPSTORE-C-87). A row whose instance was not observed keeps no UID and
+// is rejected by the projector instead of being bound by a later name read.
+func attachRowUIDs(rows []pages.Row, uids map[string]string) []pages.Row {
+	if len(rows) == 0 || len(uids) == 0 {
+		return rows
+	}
+	out := make([]pages.Row, len(rows))
+	copy(out, rows)
+	for index := range out {
+		encoded, err := json.Marshal(out[index].Value)
+		if err != nil {
+			continue
+		}
+		var value map[string]any
+		if err := json.Unmarshal(encoded, &value); err != nil || value == nil {
+			continue
+		}
+		namespace, _ := value["namespace"].(string)
+		name, _ := value["name"].(string)
+		if uid, ok := uids[namespace+"/"+name]; ok && uid != "" {
+			value["uid"] = uid
+			out[index].Value = value
+		}
+	}
+	return out
 }
 
 // consoleReadings wires the terminal page to the process that owns the

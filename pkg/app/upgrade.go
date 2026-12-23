@@ -15,6 +15,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
+	"github.com/tsic404/kosd/pkg/markers"
 )
 
 // digestAlgorithm is the form the package digest of C-32 and the spec and
@@ -262,15 +263,18 @@ func (c *Controller) buildTarget(ctx context.Context, application *v1beta1.Appli
 		resources:       resources,
 		convergedDigest: convergedDigest,
 		applied: &v1beta1.AppliedState{
-			SpecDigest:       spec,
-			DefinitionDigest: definition.Spec.Package.Digest,
-			DataFormat:       definition.Spec.Package.DataFormat,
-			RenderDigest:     renderDigest,
-			Config:           encodedConfig,
-			Volumes:          volumes,
-			Claims:           claims,
-			Render:           manifests,
-			Lifecycle:        lifecycleFacts(application, resources),
+			SpecDigest:        spec,
+			DefinitionDigest:  definition.Spec.Package.Digest,
+			DataFormat:        definition.Spec.Package.DataFormat,
+			RenderDigest:      renderDigest,
+			Config:            encodedConfig,
+			Volumes:           volumes,
+			Claims:            claims,
+			Render:            manifests,
+			Lifecycle:         lifecycleFacts(application, resources),
+			DefinitionVersion: definition.Spec.Package.Version,
+			CatalogueSource:   definition.GetLabels()[markers.CatalogueSourceLabel],
+			CatalogueEntry:    definition.GetLabels()[markers.CatalogueEntryLabel],
 		},
 	}, nil
 }

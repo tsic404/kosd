@@ -411,6 +411,61 @@ func TestUserRollback__RefusesARequestWhoseBaselineMoved(t *testing.T) {
 	}
 }
 
+// TestUserRollback__DoesNotOverwriteAnInFlightRollback covers KOSD-C-120: a
+// queued rollback record must not replace an accepted rollback or write a
+// failure over it; it is consumed and the round resyncs.
+func TestUserRollback__DoesNotOverwriteAnInFlightRollback(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	accepted := metav1.NewTime(now)
+	cases := []struct {
+		name     string
+		phase    string
+		rollback *v1beta1.RollbackStatus
+	}{
+		{
+			name:  "accepted rollback in flight",
+			phase: PhaseUpgrading,
+			rollback: &v1beta1.RollbackStatus{
+				RenderDigest: "sha256:previous",
+				Baseline:     "sha256:effective",
+				AcceptedAt:   &accepted,
+			},
+		},
+		{
+			name:  "other change in flight",
+			phase: PhaseUpgrading,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			application, _, previous, current := rolledBackInstance(t,
+				map[string]any{"mode": "old"}, map[string]any{"mode": "new"})
+			application.Status.Phase = testCase.phase
+			application.Status.Rollback = testCase.rollback
+			store := &flowStore{}
+			controller := NewController(store, Options{Volumes: fixedVolumes{}})
+			record := rollbackRecord(previous.applied.RenderDigest, current.applied.RenderDigest)
+
+			result, err := controller.acceptRollback(context.Background(), application, record, now)
+			if err != nil {
+				t.Fatalf("accept rollback: %v", err)
+			}
+			if result.RequeueAfter != readyResync {
+				t.Fatalf("requeue = %v, want %v", result.RequeueAfter, readyResync)
+			}
+			if store.status != nil {
+				t.Fatalf("status = %+v, want the in-flight state left untouched", store.status)
+			}
+			if len(store.applies) != 0 {
+				t.Fatalf("applies = %d, want no downstream write", len(store.applies))
+			}
+			if len(store.deleted) != 1 || store.deleted[0].Name != record.GetName() {
+				t.Fatalf("deleted = %+v, want the queued record consumed", store.deleted)
+			}
+		})
+	}
+}
+
 // TestSteadyKeepsTheRolledBackBaselineUntilTheSpecMoves covers KOSD-AC-100: the
 // version a rollback returned to stays effective while the spec that asked for
 // it is unchanged; a later spec write is a new request and upgrades again.

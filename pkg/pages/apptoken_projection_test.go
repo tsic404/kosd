@@ -49,13 +49,13 @@ func projectionPage() declarations {
 	return declarations{{
 		ID: "app-center", Title: "应用中心", Location: "panel",
 		Items: []extension.PageItem{
-			{ID: "installed", Label: "已安装应用", Source: extension.PageSourceComputed, Reference: "demo/installed", Action: "upgrade"},
+			{ID: "installed", Label: "已安装应用", Source: extension.PageSourceComputed, Reference: "demo/installed", Action: "restart"},
 			{ID: "entries", Label: "可安装应用", Source: extension.PageSourceLocal, Store: "entries", Action: "install"},
 		},
 		Actions: []extension.Action{
 			{ID: "install", Method: http.MethodPost, Path: "/api/v1/resources/Application"},
-			{ID: "upgrade", Method: http.MethodPut, Path: "/api/v1/resources/Application"},
-			{ID: "uninstall", Method: http.MethodDelete, Path: "/api/v1/resources/Application", RequiredRole: string(write.RoleOwner)},
+			{ID: "restart", Method: http.MethodPut, Path: "/api/v1/resources/Application"},
+			{ID: "wipe", Method: http.MethodDelete, Path: "/api/v1/resources/Application", RequiredRole: string(write.RoleOwner)},
 		},
 	}}
 }
@@ -375,14 +375,14 @@ func TestConsoleSessionPageProjection__keepsRoleActionsAndRowWritability(t *test
 		username       string
 		session        identity.Session
 		actions        int
-		seesUninstall  bool
+		seesWipe       bool
 		sharedWritable bool
 		sharedReason   string
 		otherWritable  bool
 		otherReason    string
 	}{
 		{username: "root", session: identity.Session{Username: "root", Role: write.RoleOwner},
-			actions: 3, seesUninstall: true, sharedWritable: true, otherWritable: true},
+			actions: 3, seesWipe: true, sharedWritable: true, otherWritable: true},
 		{username: "alice", session: identity.Session{Username: "alice", Role: write.RoleMember},
 			actions: 2, sharedWritable: true, otherWritable: false, otherReason: "只拥有另一个实例"},
 		{username: "bob", session: identity.Session{Username: "bob", Role: write.RoleMember},
@@ -397,19 +397,19 @@ func TestConsoleSessionPageProjection__keepsRoleActionsAndRowWritability(t *test
 			if !ok || len(actions) != testCase.actions {
 				t.Fatalf("actions = %v, want %d", page["actions"], testCase.actions)
 			}
-			seesUninstall := false
+			seesWipe := false
 			for _, raw := range actions {
 				action, _ := raw.(map[string]any)
-				if action["id"] == "uninstall" {
-					seesUninstall = true
+				if action["id"] == "wipe" {
+					seesWipe = true
 				}
 				entry, _ := action["entry"].(map[string]any)
 				if entry["path"] != "/api/v1/resources/Application" {
 					t.Fatalf("action = %v, want the control-plane entry", action)
 				}
 			}
-			if seesUninstall != testCase.seesUninstall {
-				t.Fatalf("uninstall action present = %v, want %v", seesUninstall, testCase.seesUninstall)
+			if seesWipe != testCase.seesWipe {
+				t.Fatalf("wipe action present = %v, want %v", seesWipe, testCase.seesWipe)
 			}
 			items := projectionItems(t, page)
 			installed := items["installed"]

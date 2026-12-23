@@ -90,19 +90,59 @@ type Config struct {
 	Now func() time.Time
 	// Banners supplies the shell-level notice; nil shows none.
 	Banners Banners
+	// InstanceActions reports whether this process serves the preview-confirm-v1
+	// projection for one page: the six handlers and the bound row source
+	// (APPSTORE-C-87).
+	InstanceActions InstanceActions
+	// RowProjector clears and projects the domain row value of the instance
+	// rows (APPSTORE-C-87). Nil treats rows with the earlier C-53 projection.
+	RowProjector RowProjector
+}
+
+// InstanceActions reports whether this process serves the v1 instance action
+// projection of one page (APPSTORE-C-87). It checks registration, declaration
+// and assembly, not role, row count or transient dependencies.
+type InstanceActions interface {
+	Ready(page extension.Page) bool
+}
+
+// RowProjection is the filtered state of one instance row after the framework
+// cleared the legacy fields and applied the APPSTORE-C-87 table.
+type RowProjection struct {
+	Value    any
+	Writable bool
+	Reason   string
+	Entry    *Entry
+}
+
+// RowProjector projects one domain row of an instance action item. The row it
+// receives is the value the reader produced, still carrying the earlier
+// projection's write links and blocked reason; the projector clears them and
+// returns the row after the APPSTORE-C-87 table was applied.
+type RowProjector interface {
+	ProjectRow(ctx context.Context, session identity.Session, page extension.Page, item extension.PageItem, row Row, protocolReady bool, admitted []string) RowProjection
 }
 
 // Service renders the declared pages over a contribution projection.
 type Service struct {
-	declarations Declarations
-	readings     Readings
-	banners      Banners
-	now          func() time.Time
+	declarations    Declarations
+	readings        Readings
+	banners         Banners
+	now             func() time.Time
+	instanceActions InstanceActions
+	rowProjector    RowProjector
 }
 
 // New builds the page shell.
 func New(declarations Declarations, config Config) *Service {
-	service := &Service{declarations: declarations, readings: config.Readings, banners: config.Banners, now: config.Now}
+	service := &Service{
+		declarations:    declarations,
+		readings:        config.Readings,
+		banners:         config.Banners,
+		now:             config.Now,
+		instanceActions: config.InstanceActions,
+		rowProjector:    config.RowProjector,
+	}
 	if service.now == nil {
 		service.now = time.Now
 	}
@@ -115,6 +155,17 @@ type Entry struct {
 	Method string `json:"method"`
 	// Path is the control-plane API path of the write.
 	Path string `json:"path"`
+	// Action names the instance action of a row entry (APPSTORE-C-84).
+	Action string `json:"action,omitempty"`
+	// Preflight describes the bound preflight request of a row entry.
+	Preflight *Preflight `json:"preflight,omitempty"`
+}
+
+// Preflight describes one bound instance action preflight request.
+type Preflight struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	Body   any    `json:"body,omitempty"`
 }
 
 // Action is one executable page action as the shell offers it.
@@ -234,6 +285,10 @@ type Page struct {
 	Actions []Action `json:"actions,omitempty"`
 	// Banner is the shell-level notice shown above the page (C-56).
 	Banner *degrade.Notice `json:"banner,omitempty"`
+	// InstanceActionProtocol is the negotiated protocol marker. It appears
+	// only on the single-page response when the request negotiated exactly v1
+	// and the owning contribution is ready (APPSTORE-C-87).
+	InstanceActionProtocol string `json:"instanceActionProtocol,omitempty"`
 }
 
 // List returns the pages a console session's role may see, ordered by
@@ -252,12 +307,14 @@ func (s *Service) ListForRead(ctx context.Context, session identity.Session) []S
 	summaries := make([]Summary, 0, len(declared))
 	seen := map[string]bool{}
 	appToken := appTokenRead(ctx)
+	negotiated := instanceActionProtocolFrom(ctx)
 	for _, page := range declared {
 		if !page.Allows(session.Role) || seen[page.ID] {
 			continue
 		}
 		seen[page.ID] = true
-		summary := summaryOf(page, session.Role, appToken)
+		ready := !appToken && negotiated.Valid && s.instanceReady(page)
+		summary := summaryOf(page, session.Role, appToken, ready)
 		summary.Banner = s.banner()
 		summaries = append(summaries, summary)
 	}
@@ -276,6 +333,8 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		return Page{}, pageNotFound()
 	}
 	appToken := appTokenRead(ctx)
+	negotiated := instanceActionProtocolFrom(ctx)
+	ready := !appToken && negotiated.Valid && s.instanceReady(page)
 	// One read, one identity: the caller's context may be shared with another
 	// read in flight, so each item read is handed the identity of this read.
 	ctx, scope := startReadIdentity(ctx)
@@ -289,14 +348,17 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		ReadOnlyReason: page.ReadOnlyReason,
 		Banner:         s.banner(),
 	}
+	if ready {
+		rendered.InstanceActionProtocol = extension.InstanceActionProtocolVersion
+	}
 	entries := map[string]Entry{}
-	declaredActions := map[string]bool{}
+	declaredActions := map[string]extension.Action{}
 	for _, action := range page.Actions {
-		declaredActions[action.ID] = true
+		declaredActions[action.ID] = action
 	}
 	admitted := make([]string, 0, len(page.Actions))
 	if !page.ReadOnly && !appToken {
-		rendered.Actions = actionsOf(page.Actions, session.Role)
+		rendered.Actions = actionsOf(page.Actions, session.Role, ready)
 		for _, action := range rendered.Actions {
 			entries[action.ID] = action.Entry
 			admitted = append(admitted, action.ID)
@@ -319,7 +381,11 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 			sources[item.Source] = true
 			rendered.Sources = append(rendered.Sources, item.Source)
 		}
+		instanceItem := isInstanceAction(item.Action)
 		renderedItem := Item{ID: item.ID, Label: item.Label, Source: item.Source, Action: item.Action, Reason: item.Reason}
+		if instanceItem && !ready {
+			renderedItem.Action = ""
+		}
 		if !page.ReadOnly {
 			switch {
 			case item.Action != "" && item.Reason != "":
@@ -333,7 +399,8 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		// reference and entry with the action. A non-row-wise item states the
 		// missing entry; a row-wise item states it on every row and keeps the
 		// no-writable-row reason at the item level.
-		roleRefused := page.Projection12 && !appToken && item.Action != "" && declaredActions[item.Action] && !hasEntry
+		declaredAction, declared := declaredActions[item.Action]
+		roleRefused := page.Projection12 && !appToken && item.Action != "" && declared && !declaredAction.Allows(session.Role)
 		if roleRefused {
 			renderedItem.Action = ""
 		}
@@ -397,11 +464,17 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 		renderedItem.RowWise = true
 		renderedItem.Action = ""
 		renderedItem.Entry = nil
-		renderedItem.Rows = rowsOf(reading.Rows, entry, hasEntry, roleRefused, pageRowReason, item.Reason, appToken)
+		if instanceItem {
+			renderedItem.Rows = s.instanceRows(ctx, session, page, item, reading.Rows, ready, roleRefused, pageRowReason, item.Reason, appToken, admitted)
+		} else {
+			renderedItem.Rows = rowsOf(reading.Rows, entry, hasEntry, roleRefused, pageRowReason, item.Reason, appToken)
+		}
 		if appToken {
 			if strings.TrimSpace(renderedItem.Reason) == "" {
 				renderedItem.Reason = appTokenReadOnlyReason
 			}
+		} else if instanceItem && !ready && strings.TrimSpace(renderedItem.Reason) == "" {
+			renderedItem.Reason = unsupportedInstanceActionReason
 		} else if !anyWritableRow(renderedItem.Rows) && strings.TrimSpace(renderedItem.Reason) == "" {
 			renderedItem.Reason = readOnlyRowsReason
 		}
@@ -456,8 +529,10 @@ func (emptyDeclarations) PageFor(string, write.Role) (extension.Page, bool) {
 	return extension.Page{}, false
 }
 
-// summaryOf describes one declared page without resolving item values.
-func summaryOf(page extension.Page, role write.Role, appToken bool) Summary {
+// summaryOf describes one declared page without resolving item values. The
+// instance actions appear only when the negotiated contribution is ready
+// (APPSTORE-C-87).
+func summaryOf(page extension.Page, role write.Role, appToken bool, instanceReady bool) Summary {
 	summary := Summary{
 		ID:             page.ID,
 		Title:          page.Title,
@@ -478,7 +553,7 @@ func summaryOf(page extension.Page, role write.Role, appToken bool) Summary {
 		})
 	}
 	if !page.ReadOnly && !appToken {
-		summary.Actions = actionsOf(page.Actions, role)
+		summary.Actions = actionsOf(page.Actions, role, instanceReady)
 	}
 	return summary
 }
@@ -486,11 +561,15 @@ func summaryOf(page extension.Page, role write.Role, appToken bool) Summary {
 // actionsOf renders the control-plane write entry of every action the session
 // role may submit (C-22, C-59). An action narrowed to one role does not appear
 // for the others, so an entry a role cannot use is indistinguishable from one
-// that does not exist.
-func actionsOf(declared []extension.Action, role write.Role) []Action {
+// that does not exist. The three instance actions are omitted when the
+// negotiated contribution is not ready (APPSTORE-C-87).
+func actionsOf(declared []extension.Action, role write.Role, instanceReady bool) []Action {
 	actions := make([]Action, 0, len(declared))
 	for _, action := range declared {
 		if !action.Allows(role) {
+			continue
+		}
+		if isInstanceAction(action.ID) && !instanceReady {
 			continue
 		}
 		actions = append(actions, Action{

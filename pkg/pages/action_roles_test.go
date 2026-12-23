@@ -22,12 +22,12 @@ func roleActionsPage() declarations {
 		Items: []extension.PageItem{
 			{ID: "create", Label: "Create", Source: extension.PageSourceLocal, Store: "create", Action: "install"},
 			{ID: "wipe", Label: "Wipe", Source: extension.PageSourceLocal, Store: "wipe", Action: "wipe"},
-			{ID: "rollback", Label: "Rollback", Source: extension.PageSourceLocal, Store: "rollback", Action: "rollback"},
+			{ID: "restart", Label: "Restart", Source: extension.PageSourceLocal, Store: "restart", Action: "restart"},
 		},
 		Actions: []extension.Action{
 			{ID: "install", Method: "POST", Path: "/api/v1/action-requests"},
 			{ID: "wipe", Method: "DELETE", Path: "/api/v1/resources/Volume", RequiredRoles: extension.ActionRoles()},
-			{ID: "rollback", Method: "POST", Path: "/api/v1/action-requests",
+			{ID: "restart", Method: "POST", Path: "/api/v1/action-requests",
 				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
 		},
 	}}
@@ -50,13 +50,13 @@ func TestReadListsOnlyTheActionsTheRoleAdmits__omitsTheRest(t *testing.T) {
 		},
 		{
 			role:        write.RoleMember,
-			wantActions: []string{"install", "rollback"},
-			wantItems:   map[string]bool{"create": true, "rollback": true},
+			wantActions: []string{"install", "restart"},
+			wantItems:   map[string]bool{"create": true, "restart": true},
 		},
 		{
 			role:        write.RoleOwner,
-			wantActions: []string{"install", "rollback"},
-			wantItems:   map[string]bool{"create": true, "rollback": true},
+			wantActions: []string{"install", "restart"},
+			wantItems:   map[string]bool{"create": true, "restart": true},
 		},
 	}
 	service := New(roleActionsPage(), Config{})
@@ -88,7 +88,7 @@ func TestReadListsOnlyTheActionsTheRoleAdmits__omitsTheRest(t *testing.T) {
 			if !equalStrings(pageActions, testCase.wantActions) {
 				t.Fatalf("page actions = %v, want %v", pageActions, testCase.wantActions)
 			}
-			actionOf := map[string]string{"create": "install", "wipe": "wipe", "rollback": "rollback"}
+			actionOf := map[string]string{"create": "install", "wipe": "wipe", "restart": "restart"}
 			for _, item := range page.Items {
 				if testCase.wantItems[item.ID] {
 					if item.Action != actionOf[item.ID] || item.Entry == nil || item.Reason != "" {
@@ -114,8 +114,8 @@ func TestReadKeepsAZeroLengthRowItemRowWise__onTheAPIVersion12Projection(t *test
 		return declarations{{
 			ID: "apps", Title: "Apps", Location: "panel", Projection12: projection12,
 			Items: []extension.PageItem{{ID: "installed", Label: "Installed", Source: extension.PageSourceComputed,
-				Reference: "demo/installed", Action: "upgrade"}},
-			Actions: []extension.Action{{ID: "upgrade", Method: "POST", Path: "/api/v1/action-requests"}},
+				Reference: "demo/installed", Action: "restart"}},
+			Actions: []extension.Action{{ID: "restart", Method: "POST", Path: "/api/v1/action-requests"}},
 		}}
 	}
 	emptyRows := readingsFunc(func(context.Context, identity.Session, extension.PageItem) (Reading, *controlplane.Error) {
@@ -372,17 +372,17 @@ func TestReadOffersTheAdmittedActions__toTheDomainProjection(t *testing.T) {
 		ID: "apps", Title: "Apps", Location: "panel", Projection12: true,
 		Items: []extension.PageItem{
 			{ID: "installed", Label: "Installed", Source: extension.PageSourceComputed,
-				Reference: "demo/installed", Action: "upgrade"},
+				Reference: "demo/installed", Action: "restart"},
 			// A non-row-wise entry beside the row-wise one: it carries its own
 			// item-level modification entry, and its value and entry must not
 			// follow the row-wise item's target judgement.
 			{ID: "catalog", Label: "Catalog", Source: extension.PageSourceComputed,
-				Reference: "demo/catalog", Action: "upgrade"},
+				Reference: "demo/catalog", Action: "restart"},
 		},
 		Actions: []extension.Action{
-			{ID: "upgrade", Method: "POST", Path: "/api/v1/action-requests",
+			{ID: "restart", Method: "POST", Path: "/api/v1/action-requests",
 				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
-			{ID: "rollback", Method: "POST", Path: "/api/v1/action-requests",
+			{ID: "pause", Method: "POST", Path: "/api/v1/action-requests",
 				RequiredRoles: extension.ActionRoles(write.RoleOwner)},
 		},
 	}}
@@ -497,16 +497,16 @@ func TestReadOffersTheAdmittedActions__toTheDomainProjection(t *testing.T) {
 		wantItemReason string
 	}{
 		{name: "owner writes", role: write.RoleOwner, state: linkWritable,
-			wantOffered: []string{"upgrade", "rollback"}, wantLinks: []string{"logs", "rollback", "upgrade"}, wantWritable: true},
+			wantOffered: []string{"restart", "pause"}, wantLinks: []string{"logs", "pause", "restart"}, wantWritable: true},
 		{name: "member writes", role: write.RoleMember, state: linkWritable,
-			wantOffered: []string{"upgrade"}, wantLinks: []string{"logs", "upgrade"}, wantWritable: true},
+			wantOffered: []string{"restart"}, wantLinks: []string{"logs", "restart"}, wantWritable: true},
 		{name: "guest keeps an empty admitted set", role: write.RoleGuest, state: linkWritable,
 			wantLinks: []string{"logs"}, wantReason: missingRowEntryReason, wantItemReason: readOnlyRowsReason},
 		{name: "member with the write right undecidable", role: write.RoleMember, state: linkUndecidable,
-			wantOffered: []string{"upgrade"}, wantLinks: []string{"logs"},
+			wantOffered: []string{"restart"}, wantLinks: []string{"logs"},
 			wantReason: "暂无法确认目标写权限", wantItemReason: readOnlyRowsReason},
 		{name: "member with the write right refused", role: write.RoleMember, state: linkRefused,
-			wantOffered: []string{"upgrade"}, wantLinks: []string{"logs"},
+			wantOffered: []string{"restart"}, wantLinks: []string{"logs"},
 			wantReason: "当前会话无权修改该目标", wantItemReason: readOnlyRowsReason},
 	}
 	for _, testCase := range cases {
@@ -581,7 +581,7 @@ func TestReadOffersTheAdmittedActions__toTheDomainProjection(t *testing.T) {
 				// withheld (KOSD-C-53).
 				t.Fatalf("read %d: %v", index, failure)
 			}
-			if !found || !equalStrings(offered, []string{"upgrade"}) {
+			if !found || !equalStrings(offered, []string{"restart"}) {
 				t.Fatalf("read %d marker = %v/%v, want the upgrade action", index, found, offered)
 			}
 			items := map[string]Item{}
@@ -634,11 +634,11 @@ func TestReadOffersTheAdmittedActions__toTheDomainProjection(t *testing.T) {
 				if links["logs"] != readLink("prod") {
 					t.Fatalf("read %d read link = %v, want it bound to the target", index, links["logs"])
 				}
-				if _, present := links["upgrade"]; present != wantWritable {
+				if _, present := links["restart"]; present != wantWritable {
 					t.Fatalf("read %d links = %v, want the write link key exactly when writable", index, links)
 				}
 				if wantWritable {
-					if got := links["upgrade"]; got != writeLink("prod") || got == writeLink("staging") {
+					if got := links["restart"]; got != writeLink("prod") || got == writeLink("staging") {
 						t.Fatalf("read %d write link = %v, want it bound to this target only", index, got)
 					}
 				}
@@ -655,7 +655,7 @@ func TestReadOffersTheAdmittedActions__toTheDomainProjection(t *testing.T) {
 				t.Fatalf("read %d control row = %+v, want a writable row without a reason", index, control)
 			}
 			if values := linkValuesOf(t, control); values["logs"] != readLink("staging") ||
-				values["upgrade"] != writeLink("staging") {
+				values["restart"] != writeLink("staging") {
 				t.Fatalf("read %d control links = %v, want them bound to the control target", index, values)
 			}
 			controlWire, err := json.Marshal(control.Value)
@@ -668,7 +668,7 @@ func TestReadOffersTheAdmittedActions__toTheDomainProjection(t *testing.T) {
 				t.Fatalf("read %d control value changed: %s != %s", index, controlWire, controlValue)
 			}
 			catalog := items["catalog"]
-			if catalog.RowWise || catalog.Action != "upgrade" || catalog.Entry == nil ||
+			if catalog.RowWise || catalog.Action != "restart" || catalog.Entry == nil ||
 				catalog.Reason != "" || catalog.Value != "catalog-value" {
 				t.Fatalf("read %d catalog = %+v, want its own entry and a constant value", index, catalog)
 			}

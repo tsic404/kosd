@@ -105,7 +105,9 @@ func orphanApplication(name, resourceVersion string) *unstructured.Unstructured 
 		"apiVersion": api.Group + "/v1beta1",
 		"kind":       "Application",
 		"metadata": map[string]any{
-			"name": name, "namespace": "default", "resourceVersion": resourceVersion,
+			"name": name, "namespace": "default", "uid": "uid-1",
+			"resourceVersion": resourceVersion, "deletionTimestamp": "2026-12-01T00:00:00Z",
+			"finalizers": []any{Finalizer},
 		},
 	}}
 }
@@ -368,8 +370,10 @@ func TestUninstallReleaseHoldsForAReferenceStoredAfterTheScan(t *testing.T) {
 // TestReleaseFinalizerReleasesWithoutReferences covers the pass-through: with
 // no served reference the gate opens.
 func TestReleaseFinalizerReleasesWithoutReferences(t *testing.T) {
+	stored := orphanApplication("shop", "7")
+	stored.SetFinalizers([]string{Finalizer, "other"})
 	store := &orphanStore{
-		objects:    map[string]*unstructured.Unstructured{"Application|default|shop": orphanApplication("shop", "7")},
+		objects:    map[string]*unstructured.Unstructured{"Application|default|shop": stored},
 		finalizers: map[string][]string{},
 	}
 	controller := NewController(store, Options{References: fixedGate{}})

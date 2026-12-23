@@ -145,6 +145,23 @@ func applicationFixture(name, uid string, paused bool) *unstructured.Unstructure
 	}}
 }
 
+// serviceFixture renders the target Service an HTTP endpoint refers to, with
+// the named ports C-129 observes.
+func serviceFixture(namespace, name string, ports ...string) *unstructured.Unstructured {
+	rawPorts := make([]any, 0, len(ports))
+	for index, port := range ports {
+		rawPorts = append(rawPorts, map[string]any{
+			"name": port, "port": int64(8080 + index), "targetPort": int64(8080 + index),
+		})
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]any{"name": name, "namespace": namespace, "uid": "uid-service-" + name},
+		"spec":       map[string]any{"ports": rawPorts},
+	}}
+}
+
 // storedEndpoint reads one endpoint through the fake cluster.
 func storedEndpoint(t *testing.T, fake *dynamicfake.FakeDynamicClient, name string) *unstructured.Unstructured {
 	t.Helper()
@@ -482,7 +499,7 @@ func TestReconcileEndpoint__ManagedEndpointAppliesItsRouteAndStatus(t *testing.T
 	site := endpointFixture("site", "uid-site", true, v1beta1.EndpointSpec{
 		Kind: v1beta1.EndpointKindHTTPHost, TargetApp: "web", Host: "site.test",
 	})
-	writer, fake := endpointWriter(site, applicationFixture("web", "uid-web", false))
+	writer, fake := endpointWriter(site, applicationFixture("web", "uid-web", false), serviceFixture("default", "web", "http"))
 	reconciler := NewReconciler(writer, nil)
 
 	reconcileEndpointObject(t, reconciler, "Endpoint", "site")
@@ -585,7 +602,7 @@ func TestReconcileEndpoint__PausedTargetKeepsTheRouteAndReportsPaused(t *testing
 	site := endpointFixture("site", "uid-site", true, v1beta1.EndpointSpec{
 		Kind: v1beta1.EndpointKindHTTPHost, TargetApp: "web", Host: "site.test",
 	})
-	writer, fake := endpointWriter(site, applicationFixture("web", "uid-web", true))
+	writer, fake := endpointWriter(site, applicationFixture("web", "uid-web", true), serviceFixture("default", "web", "http"))
 	reconciler := NewReconciler(writer, nil)
 
 	reconcileEndpointObject(t, reconciler, "Endpoint", "site")
@@ -632,7 +649,7 @@ func TestReconcileEndpoint__TLSReportsTheServedCertificate(t *testing.T) {
 		TLS: &v1beta1.EndpointTLS{},
 	})
 	secret := certificateSecret("site-tls", certPEM(t, now.Add(-time.Hour), now.Add(7*time.Hour)))
-	writer, fake := endpointWriter(site, secret, applicationFixture("web", "uid-web", false))
+	writer, fake := endpointWriter(site, secret, applicationFixture("web", "uid-web", false), serviceFixture("default", "web", "http"))
 	reconciler := NewReconciler(writer, nil)
 	reconciler.Now = func() time.Time { return now }
 

@@ -65,7 +65,7 @@ func (r *Reconciler) systemNamespace() string {
 // syncRoute makes the endpoint's downstream object match its admission (C-43).
 // An admitted entry owns exactly the kind its shape maps to and nothing else; an
 // unadmitted entry, mdns and a deleted entry own no route object.
-func (r *Reconciler) syncRoute(ctx context.Context, endpoint *unstructured.Unstructured, entry Entry, admitted bool) error {
+func (r *Reconciler) syncRoute(ctx context.Context, endpoint *unstructured.Unstructured, entry Entry, admitted bool, ingressClass string) error {
 	if entry.Ref.Namespace == r.systemNamespace() {
 		return errRouteNamespace
 	}
@@ -73,7 +73,7 @@ func (r *Reconciler) syncRoute(ctx context.Context, endpoint *unstructured.Unstr
 	var desired *unstructured.Unstructured
 	if admitted {
 		var err error
-		if desired, err = r.routeDocument(ctx, endpoint, entry); err != nil {
+		if desired, err = r.routeDocument(ctx, endpoint, entry, ingressClass); err != nil {
 			return err
 		}
 	}
@@ -120,7 +120,7 @@ func deleteRoute(ctx context.Context, writer *write.Writer, ref write.Ref) error
 
 // routeDocument builds the downstream object of one admitted endpoint (C-43).
 // mdns maps to no object: the multicast provider observes the entry itself.
-func (r *Reconciler) routeDocument(ctx context.Context, endpoint *unstructured.Unstructured, entry Entry) (*unstructured.Unstructured, error) {
+func (r *Reconciler) routeDocument(ctx context.Context, endpoint *unstructured.Unstructured, entry Entry, ingressClass string) (*unstructured.Unstructured, error) {
 	spec := entry.Spec
 	switch spec.Kind {
 	case v1beta1.EndpointKindHTTPHost, v1beta1.EndpointKindHTTPPath:
@@ -129,7 +129,7 @@ func (r *Reconciler) routeDocument(ctx context.Context, endpoint *unstructured.U
 			// http.host carries no path; the whole host is the route.
 			path = "/"
 		}
-		return ingressRoute(endpoint, spec, path), nil
+		return ingressRouteWithClass(endpoint, spec, path, ingressClass), nil
 	case v1beta1.EndpointKindTCP, v1beta1.EndpointKindUDP:
 		application, err := r.writer.Get(ctx, ApplicationRef(entry.Ref.Namespace, spec.TargetApp))
 		if err != nil {
@@ -150,6 +150,12 @@ func (r *Reconciler) routeDocument(ctx context.Context, endpoint *unstructured.U
 // entry that enables TLS names the secret its issuer writes, so the route and
 // the certificate state C-46 reports observe the same object.
 func ingressRoute(endpoint *unstructured.Unstructured, spec v1beta1.EndpointSpec, path string) *unstructured.Unstructured {
+	return ingressRouteWithClass(endpoint, spec, path, "")
+}
+
+// ingressRouteWithClass renders the Ingress of one HTTP endpoint and names the
+// IngressClass the deployment's matched profile fixed (KOSD-C-130).
+func ingressRouteWithClass(endpoint *unstructured.Unstructured, spec v1beta1.EndpointSpec, path, ingressClass string) *unstructured.Unstructured {
 	document := routeObject(endpoint, RouteIngress)
 	route := map[string]any{
 		"rules": []any{map[string]any{
@@ -163,6 +169,9 @@ func ingressRoute(endpoint *unstructured.Unstructured, spec v1beta1.EndpointSpec
 				}},
 			}}},
 		}},
+	}
+	if ingressClass != "" {
+		route["ingressClassName"] = ingressClass
 	}
 	if spec.TLS != nil {
 		route["tls"] = []any{map[string]any{

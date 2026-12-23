@@ -89,7 +89,7 @@ func (i *Installer) UpgradePreflight(ctx context.Context, targets []UpgradeTarge
 		}
 	}
 
-	assessment := EvaluateWith(requests, i.frameworks())
+	assessment := i.evaluateReadOnly(ctx, requests, nil)
 	results := make(map[string]ComponentResult, len(assessment.Components))
 	for _, result := range assessment.Components {
 		results[result.Name] = result

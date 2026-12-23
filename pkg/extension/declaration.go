@@ -356,12 +356,65 @@ type Page struct {
 	ReadOnlyReason string     `json:"readOnlyReason,omitempty"`
 	Items          []PageItem `json:"items,omitempty"`
 	Actions        []Action   `json:"actions,omitempty"`
+	// InstanceActionProtocol is the optional APPSTORE-C-87 declaration of the
+	// instance action routes. The loader keeps it apart from the artifact's
+	// strict shape so a malformed declaration only closes the instance write
+	// surface of one page (KOSD-C-18).
+	InstanceActionProtocol *InstanceActionProtocol `json:"-"`
+	// Contributor is the extension identifier that declared this page. Only
+	// the owning contribution can make the APPSTORE-C-87 instance actions
+	// ready, so another component cannot forge readiness through a same-named
+	// page.
+	Contributor string `json:"-"`
+	// ContributorDigest is the package digest of the declaring component.
+	ContributorDigest string `json:"-"`
 	// Projection12 reports that this page uses the framework API 1.2 action
 	// projection (KOSD-C-53): it declares an action role set, or its package
 	// stops at 1.2 and later. The loader derives it from the declaration and the
 	// artifact never carries it, so a page built for 1.1 keeps the earlier
 	// projection.
 	Projection12 bool `json:"-"`
+}
+
+// UnmarshalJSON reads a declared page and keeps the raw instanceActionProtocol
+// value for readiness checking, so a shape problem is reported instead of
+// failing the whole package (APPSTORE-C-87).
+func (p *Page) UnmarshalJSON(content []byte) error {
+	type pageAlias Page
+	var alias pageAlias
+	if err := json.Unmarshal(content, &alias); err != nil {
+		return err
+	}
+	*p = Page(alias)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(content, &fields); err != nil {
+		return err
+	}
+	if raw, present := fields["instanceActionProtocol"]; present {
+		p.InstanceActionProtocol = ParseInstanceActionProtocol(raw)
+	}
+	return nil
+}
+
+// MarshalJSON writes a page back with the protocol domain it carries, so a
+// round-tripped declaration keeps its instance action declaration.
+func (p Page) MarshalJSON() ([]byte, error) {
+	type pageAlias Page
+	fields := map[string]any{}
+	encoded, err := json.Marshal(pageAlias(p))
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		return nil, err
+	}
+	if p.InstanceActionProtocol != nil {
+		fields["instanceActionProtocol"] = map[string]any{
+			"version": p.InstanceActionProtocol.Version,
+			"entries": p.InstanceActionProtocol.Entries,
+		}
+	}
+	return json.Marshal(fields)
 }
 
 // Source types a page item declares (C-53): the shell renders every item by the

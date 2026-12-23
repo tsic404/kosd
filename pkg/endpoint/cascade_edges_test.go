@@ -327,18 +327,18 @@ func TestRouteDocument__MapsTheL4ShapesToAService(t *testing.T) {
 		Ref:  write.Ref{Group: api.Group, Version: v1beta1.GroupVersion.Version, Kind: "Endpoint", Namespace: "apps", Name: "db"},
 		Spec: v1beta1.EndpointSpec{Kind: v1beta1.EndpointKindTCP, TargetApp: "shop", Port: 5432},
 	}
-	document, err := reconciler.routeDocument(context.Background(), endpoint, entry)
+	document, err := reconciler.routeDocument(context.Background(), endpoint, entry, "")
 	if err != nil || document == nil || document.GetKind() != RouteService {
 		t.Fatalf("TCP route = %+v, %v; want a Service", document, err)
 	}
 
 	entry.Spec.TargetApp = "absent"
-	if _, err := reconciler.routeDocument(context.Background(), endpoint, entry); err == nil {
+	if _, err := reconciler.routeDocument(context.Background(), endpoint, entry, ""); err == nil {
 		t.Fatal("an unreadable target application produced a route")
 	}
 
 	entry.Spec = v1beta1.EndpointSpec{Kind: v1beta1.EndpointKindMDNS, TargetApp: "shop"}
-	if document, err := reconciler.routeDocument(context.Background(), endpoint, entry); err != nil || document != nil {
+	if document, err := reconciler.routeDocument(context.Background(), endpoint, entry, ""); err != nil || document != nil {
 		t.Fatalf("mdns route = %+v, %v; want no object", document, err)
 	}
 }

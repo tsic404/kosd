@@ -32,6 +32,9 @@ const SharedMediumNote = "mDNS 使用共享介质：同网段的任何主机都�
 type Entry struct {
 	// Ref identifies the endpoint.
 	Ref write.Ref `json:"ref"`
+	// EndpointUID is the stored object's identity when it was observed, which
+	// the KOSD-C-130 origin binding records and releases.
+	EndpointUID string `json:"endpointUID,omitempty"`
 	// Spec is the endpoint's desired shape.
 	Spec v1beta1.EndpointSpec `json:"spec"`
 	// Attribution is the managed, adopted or unmanaged state of the object.
@@ -42,6 +45,9 @@ type Entry struct {
 	// TargetPaused reports that the application the endpoint names is stopped
 	// (C-66).
 	TargetPaused bool `json:"targetPaused,omitempty"`
+	// TargetUID is the target application's identity when it exists, which the
+	// KOSD-C-130 origin binding records.
+	TargetUID string `json:"targetUID,omitempty"`
 	// Invalid carries a C-43 rejection; an invalid endpoint holds no keys.
 	Invalid *FieldError `json:"invalid,omitempty"`
 	// Certificate is the observed certificate state of an endpoint that
@@ -55,7 +61,7 @@ type Entry struct {
 // attribution reads as unmanaged so no cascade deletes an object it cannot
 // attribute.
 func EntryOf(object *unstructured.Unstructured) Entry {
-	entry := Entry{Ref: write.RefOf(object), Attribution: markers.AttributionUnmanaged}
+	entry := Entry{Ref: write.RefOf(object), EndpointUID: string(object.GetUID()), Attribution: markers.AttributionUnmanaged}
 	attribution, err := markers.AttributionOf(object.GetLabels())
 	if err != nil {
 		entry.Invalid = &FieldError{Field: "metadata.labels", Reason: err.Error()}

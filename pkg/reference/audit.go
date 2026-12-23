@@ -26,6 +26,7 @@ type AuditTerminal struct {
 
 // auditEvent is the part of one audit event the terminal reads.
 type auditEvent struct {
+	AuditID        string            `json:"auditID"`
 	Stage          string            `json:"stage"`
 	Annotations    map[string]string `json:"annotations"`
 	ResponseStatus struct {
@@ -57,7 +58,7 @@ func (t AuditTerminal) Outcome(_ context.Context, requestID string) (Outcome, bo
 		if err := json.Unmarshal(line, &event); err != nil {
 			continue
 		}
-		if event.Stage != "ResponseComplete" || !namesRequest(event.Annotations, requestID) {
+		if event.Stage != "ResponseComplete" || !namesRequest(event, requestID) {
 			continue
 		}
 		code := event.ResponseStatus.Code
@@ -79,14 +80,18 @@ func (t AuditTerminal) Outcome(_ context.Context, requestID string) (Outcome, bo
 	return Outcome{}, false, nil
 }
 
-// namesRequest reports whether one audit event's annotations identify the
-// request. The admission layer stores the annotation as
+// namesRequest reports whether one audit event identifies the request. The
+// audit event's auditID carries the Audit-ID header the storage request was
+// sent with; the admission layer additionally stores the annotation as
 // "<webhook entry>/kos-reference-request".
-func namesRequest(annotations map[string]string, requestID string) bool {
+func namesRequest(event auditEvent, requestID string) bool {
 	if requestID == "" {
 		return false
 	}
-	for key, value := range annotations {
+	if event.AuditID == requestID {
+		return true
+	}
+	for key, value := range event.Annotations {
 		if value != requestID {
 			continue
 		}

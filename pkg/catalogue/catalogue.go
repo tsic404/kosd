@@ -10,9 +10,12 @@ package catalogue
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,9 +27,11 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/app"
+	"github.com/tsic404/kosd/pkg/change"
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
+	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -35,9 +40,9 @@ import (
 // the definition, which is how the upgrade path is resolved.
 const (
 	// SourceLabel names the catalogue source of one definition.
-	SourceLabel = "kos.tsic.top/catalogue-source"
+	SourceLabel = markers.CatalogueSourceLabel
 	// EntryLabel names the entry inside that source.
-	EntryLabel = "kos.tsic.top/catalogue-entry"
+	EntryLabel = markers.CatalogueEntryLabel
 )
 
 // Upgrade path states (C-24).
@@ -106,11 +111,16 @@ type Upgrade struct {
 type Service struct {
 	declarations Declarations
 	dynamic      dynamic.Interface
+	// Offers keeps the catalogue offer records; nil leaves the sync without
+	// published-state ordering (KOSD-C-141).
+	Offers change.OfferStore
+	// Now supplies the clock of the offer writes; defaults to time.Now.
+	Now func() time.Time
 }
 
 // New builds the catalogue domain.
 func New(declarations Declarations, client dynamic.Interface) *Service {
-	return &Service{declarations: declarations, dynamic: client}
+	return &Service{declarations: declarations, dynamic: client, Now: time.Now}
 }
 
 // Entries returns every entry the active sources offer, judged for install. An
@@ -199,14 +209,20 @@ func (s *Service) JudgeInstall(definition string) (controlplane.CatalogueVerdict
 	return controlplane.CatalogueVerdict{}, false
 }
 
-// Sync writes the definitions the active sources offer (C-24). An entry is
-// written only when it is installable; an entry that stopped being installable
-// leaves the definition it wrote earlier in place, so installed applications
-// keep the package they were installed from.
+// Sync writes the definitions the active sources offer (C-24) and the upgrade
+// snapshots and offer records the app-center upgrade path resolves against
+// (KOSD-C-141). An entry is written only when it is installable; an entry that
+// stopped being installable leaves the definition it wrote earlier in place, so
+// installed applications keep the package they were installed from.
 func (s *Service) Sync(ctx context.Context) error {
 	if s.dynamic == nil {
 		return nil
 	}
+	clock := s.Now
+	if clock == nil {
+		clock = time.Now
+	}
+	now := clock().UTC()
 	for _, entry := range s.Entries() {
 		if !entry.Installable {
 			continue
@@ -215,9 +231,90 @@ func (s *Service) Sync(ctx context.Context) error {
 		if !found {
 			continue
 		}
-		if err := s.writeDefinition(ctx, entry, offer); err != nil {
+		if err := s.syncEntry(ctx, entry, offer, now); err != nil {
 			return err
 		}
+	}
+	if s.Offers != nil {
+		if err := s.withdrawStaleOffers(ctx, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// syncEntry writes one entry's upgrade snapshot and prepares its ordinary
+// definition before publishing the offer record (KOSD-C-141). A definition
+// ownership conflict or a failure to preserve the previous digest's snapshot
+// aborts the sync before the offer becomes selectable, and a pending
+// confirmation still defers the publish and the ordinary definition together.
+func (s *Service) syncEntry(ctx context.Context, entry Entry, offer extension.CatalogueEntry, now time.Time) error {
+	snapshotUID, err := s.writeSnapshot(ctx, entry.Source, entry.ID, offer)
+	if err != nil {
+		return err
+	}
+	definition, err := s.prepareDefinition(ctx, entry, offer)
+	if err != nil {
+		return err
+	}
+	if s.Offers != nil {
+		snapshotName := SnapshotName(entry.Source, entry.ID, offer.Definition.Package.Digest)
+		err := s.Offers.Put(ctx, change.Offer{
+			Source:       entry.Source,
+			Entry:        entry.ID,
+			Digest:       offer.Definition.Package.Digest,
+			SnapshotName: snapshotName,
+			SnapshotUID:  snapshotUID,
+			Version:      offer.Definition.Package.Version,
+			Published:    true,
+		}, now)
+		if errors.Is(err, change.ErrOfferPending) {
+			// A pending confirmation holds the offered state; defer this entry's
+			// publish and ordinary definition until it completes (KOSD-C-141).
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if definition == nil {
+		return nil
+	}
+	writer := &write.Writer{Dynamic: s.dynamic, Resources: kernelResources()}
+	_, err = writer.Apply(ctx, write.SubjectCatalogueSync, write.Session{}, write.PartSpec, definition)
+	return err
+}
+
+// withdrawStaleOffers unpublishes the offers the catalogue no longer offers
+// (KOSD-C-141). A withdrawal held by a pending confirmation is deferred to a
+// later round; the offer stays published so the confirmation can finish.
+func (s *Service) withdrawStaleOffers(ctx context.Context, now time.Time) error {
+	stored, err := s.Offers.List(ctx)
+	if err != nil {
+		return err
+	}
+	active := map[string]bool{}
+	for _, source := range s.declarations.CatalogueSources() {
+		active[source.ID] = true
+		for _, offer := range source.Entries {
+			active[source.ID+"/"+offer.ID] = true
+		}
+	}
+	for _, offer := range stored {
+		if !offer.Published {
+			continue
+		}
+		if active[offer.Source+"/"+offer.Entry] {
+			continue
+		}
+		err := s.Offers.Withdraw(ctx, offer.Source, offer.Entry, now)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, change.ErrOfferPending) {
+			continue
+		}
+		return err
 	}
 	return nil
 }
@@ -237,21 +334,54 @@ func (s *Service) offer(sourceID, entryID string) (extension.CatalogueEntry, boo
 	return extension.CatalogueEntry{}, false
 }
 
-// writeDefinition applies the definition of one entry as the catalogue sync. A
-// definition that already carries the same spec is left alone, so a repeated
-// sync writes nothing.
-func (s *Service) writeDefinition(ctx context.Context, entry Entry, offer extension.CatalogueEntry) error {
+// prepareDefinition validates the ordinary definition of one entry before the
+// sync publishes the candidate offer (KOSD-C-141). A definition that already
+// carries the same spec and attribution labels returns nil, so a repeated sync
+// writes nothing; a same-spec definition whose labels are missing is backfilled;
+// a definition name already attributed to another source or entry is refused
+// rather than reused; and the previous version is preserved as its snapshot
+// before the ordinary definition is overwritten.
+func (s *Service) prepareDefinition(ctx context.Context, entry Entry, offer extension.CatalogueEntry) (*unstructured.Unstructured, error) {
 	current, err := s.dynamic.Resource(applicationDefinitions()).Get(ctx, entry.Definition, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return nil, err
 	}
 	definition := definitionObject(entry, offer)
-	if err == nil && sameSpec(current, definition) {
-		return nil
+	if err == nil {
+		storedSource, storedEntry := current.GetLabels()[SourceLabel], current.GetLabels()[EntryLabel]
+		if (storedSource != "" && storedSource != entry.Source) || (storedEntry != "" && storedEntry != entry.ID) {
+			return nil, fmt.Errorf("catalogue: definition %q is occupied by source %q entry %q",
+				entry.Definition, storedSource, storedEntry)
+		}
+		if sameDefinition(current, definition) {
+			return nil, nil
+		}
+		fallbackSource, fallbackEntry := entry.Source, entry.ID
+		if storedSource != "" || storedEntry != "" {
+			// Labels already name the owner; never attribute an old version to
+			// another source or entry.
+			fallbackSource, fallbackEntry = "", ""
+		}
+		if err := s.preserveSnapshot(ctx, current, offer, fallbackSource, fallbackEntry); err != nil {
+			return nil, err
+		}
 	}
-	writer := &write.Writer{Dynamic: s.dynamic, Resources: kernelResources()}
-	_, err = writer.Apply(ctx, write.SubjectCatalogueSync, write.Session{}, write.PartSpec, definition)
-	return err
+	return definition, nil
+}
+
+// sameDefinition reports whether a stored definition already carries both the
+// desired spec and the catalogue attribution labels (KOSD-C-141).
+func sameDefinition(stored, desired *unstructured.Unstructured) bool {
+	if !sameSpec(stored, desired) {
+		return false
+	}
+	storedLabels, desiredLabels := stored.GetLabels(), desired.GetLabels()
+	for _, key := range []string{SourceLabel, EntryLabel, markers.ManagedBy} {
+		if storedLabels[key] != desiredLabels[key] {
+			return false
+		}
+	}
+	return true
 }
 
 // definitionObject renders the definition one entry installs.
@@ -264,8 +394,9 @@ func definitionObject(entry Entry, offer extension.CatalogueEntry) *unstructured
 		ObjectMeta: metav1.ObjectMeta{
 			Name: entry.Definition,
 			Labels: map[string]string{
-				SourceLabel: entry.Source,
-				EntryLabel:  entry.ID,
+				SourceLabel:       entry.Source,
+				EntryLabel:        entry.ID,
+				markers.ManagedBy: write.ManagedByValue,
 			},
 		},
 		Spec: offer.Definition,

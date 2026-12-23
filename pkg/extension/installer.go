@@ -25,6 +25,7 @@ import (
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/reference"
 	"github.com/tsic404/kosd/pkg/state"
+	"github.com/tsic404/kosd/pkg/windowrouting"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -84,6 +85,12 @@ type Installer struct {
 	// declared controllers (KOSD-C-110). nil leaves the condition untouched,
 	// which is what a process that hosts no controller backend reports.
 	Readiness ControllerReadiness
+	// ConsoleOrigin is the validated KOSD_CONSOLE_ORIGIN of this deployment
+	// (KOSD-C-130). Empty leaves App contributions inactive.
+	ConsoleOrigin string
+	// Claims is the authoritative origin claim registry (KOSD-C-130). An
+	// unreadable registry keeps App contributions out of service.
+	Claims windowrouting.ClaimStore
 	// Log records preference bookkeeping failures; nil discards them.
 	Log *slog.Logger
 }
@@ -340,7 +347,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 				}
 			}
 		}
-		releasedAssessment, err = i.serveAssessment(ctx, read, requests, remaining, EvaluateHeld(requests, i.frameworks(), remaining))
+		releasedAssessment, err = i.serveAssessment(ctx, read, requests, remaining, i.evaluate(ctx, requests, remaining))
 		if err != nil {
 			return nil, err
 		}
@@ -1047,7 +1054,7 @@ func sameJSON(left, right any) bool {
 // evaluation no longer admits it, and the projection is rebuilt from that
 // reduced set before it is published.
 func (i *Installer) serve(ctx context.Context, read componentRead, requests []Request, held map[string]Loaded) (Assessment, map[string]bool, error) {
-	assessment, err := i.serveAssessment(ctx, read, requests, held, EvaluateHeld(requests, i.frameworks(), held))
+	assessment, err := i.serveAssessment(ctx, read, requests, held, i.evaluate(ctx, requests, held))
 	if err != nil {
 		return Assessment{}, nil, err
 	}
@@ -1077,9 +1084,28 @@ func (i *Installer) serveAssessment(ctx context.Context, read componentRead, req
 				requests[index].RecordError = failure
 			}
 		}
-		assessment = EvaluateHeld(requests, i.frameworks(), held)
+		assessment = i.evaluate(ctx, requests, held)
 	}
 	return assessment, nil
+}
+
+// evaluate runs the install rules with this process's deployment facts.
+func (i *Installer) evaluate(ctx context.Context, requests []Request, held map[string]Loaded) Assessment {
+	return i.evaluateWithClaims(ctx, requests, held, i.Claims)
+}
+
+// evaluateReadOnly runs the same rules for the upgrade preflight, which must
+// not write the origin claim registry (KOSD-C-130).
+func (i *Installer) evaluateReadOnly(ctx context.Context, requests []Request, held map[string]Loaded) Assessment {
+	return i.evaluateWithClaims(ctx, requests, held, nil)
+}
+
+func (i *Installer) evaluateWithClaims(ctx context.Context, requests []Request, held map[string]Loaded, claims windowrouting.ClaimStore) Assessment {
+	return EvaluateWithOptions(ctx, requests, i.frameworks(), held, EvaluationOptions{
+		ConsoleOrigin:     i.ConsoleOrigin,
+		EnforceAppOrigins: true,
+		Claims:            claims,
+	})
 }
 
 // readInventories reads the inventory standing before the pass for every

@@ -51,6 +51,7 @@ func (c *Cluster) StartKernel(t *testing.T, source kernel.ControllerSource, prep
 		DatabasePath:     database,
 		PackagesPath:     packages,
 		BackupRoot:       filepath.Join(workspace, "backup"),
+		ConsoleOrigin:    ConsoleOrigin,
 		ControllerSource: source,
 	})
 	if err != nil {

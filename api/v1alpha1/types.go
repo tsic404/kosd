@@ -90,6 +90,12 @@ type ApplicationStatus struct {
 	// (C-120).
 	// +optional
 	PreviousApplied *AppliedState `json:"previousApplied,omitempty"`
+	// UpgradeHold records a completed rollback that keeps an older version
+	// effective while the spec still asks for a newer definition (KOSD-C-141).
+	// It is written in the same status commit as the restored applied state, and
+	// cleared when a retryUpgrade confirmation takes over the spec target.
+	// +optional
+	UpgradeHold *UpgradeHoldStatus `json:"upgradeHold,omitempty"`
 	// Upgrade is the preflight report of a requested upgrade (C-34, C-35).
 	// +optional
 	Upgrade *UpgradeStatus `json:"upgrade,omitempty"`
@@ -152,6 +158,52 @@ type AppliedState struct {
 	// live objects (C-35, C-66, C-67).
 	// +optional
 	Lifecycle *LifecycleState `json:"lifecycle,omitempty"`
+	// DefinitionVersion is the package version string of the
+	// ApplicationDefinition this baseline actually applied (KOSD-C-141). It is
+	// the version of the package the render came from, not the name of the
+	// definition.
+	// +optional
+	DefinitionVersion string `json:"definitionVersion,omitempty"`
+	// CatalogueSource and CatalogueEntry name the catalogue source and entry the
+	// applied definition came from (KOSD-C-141). They mirror the SourceLabel
+	// and EntryLabel labels on the definition object and let a preflight read
+	// the catalogue upgrade path of an instance whose baseline predates this
+	// field.
+	// +optional
+	CatalogueSource string `json:"catalogueSource,omitempty"`
+	// +optional
+	CatalogueEntry string `json:"catalogueEntry,omitempty"`
+}
+
+// UpgradeHold records that a rollback restored an older version while the spec
+// still asks for a newer one (KOSD-C-141). While the hold is in force the
+// ordinary reconciliation keeps the restored baseline instead of re-applying the
+// spec target; a new preflight and confirmation are required to take over the
+// spec target again, which the controller performs as a one-shot retryUpgrade
+// action.
+type UpgradeHoldStatus struct {
+	// RollbackID is the identity of the rollback that produced this hold. A
+	// completed rollback records one, and a new hold replaces the old identity.
+	// +optional
+	RollbackID string `json:"rollbackId,omitempty"`
+	// SuppressedDefinitionRef is the definitionRef the spec still names and
+	// which the hold keeps from being re-applied.
+	// +optional
+	SuppressedDefinitionRef string `json:"suppressedDefinitionRef,omitempty"`
+	// SuppressedDigest is the package digest the suppressed ref resolves to.
+	// +optional
+	SuppressedDigest string `json:"suppressedDigest,omitempty"`
+	// RestoredDefinitionDigest is the package digest of the restored baseline.
+	// +optional
+	RestoredDefinitionDigest string `json:"restoredDefinitionDigest,omitempty"`
+	// RestoredRenderDigest is the render digest of the restored baseline.
+	// +optional
+	RestoredRenderDigest string `json:"restoredRenderDigest,omitempty"`
+	// TakenOverConfirmationID names the retryUpgrade confirmation the controller
+	// already took over under this hold. A second confirmation of the same hold
+	// is refused; a new preflight is required to extend the hold (KOSD-C-141).
+	// +optional
+	TakenOverConfirmationID string `json:"takenOverConfirmationId,omitempty"`
 }
 
 // LifecycleState is the operational fact set one apply wrote on the workloads

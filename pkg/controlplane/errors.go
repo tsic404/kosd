@@ -163,6 +163,30 @@ const (
 	// being unavailable, so an empty list would misstate the cluster
 	// (KOSD-C-95).
 	CodeTerminalTargetSourceUnavailable = "terminal_target_source_unavailable"
+	// CodeInvalidInstanceActionRequest marks an instance action request whose
+	// shape the protocol rejects (APPSTORE-C-84).
+	CodeInvalidInstanceActionRequest = "invalidInstanceActionRequest"
+	// CodeInstanceActionForbidden marks an instance action the caller's session
+	// and role may not perform (APPSTORE-C-84).
+	CodeInstanceActionForbidden = "instanceActionForbidden"
+	// CodeInstanceNotFound marks an instance the authorized caller named that
+	// does not exist or is not visible (APPSTORE-C-84).
+	CodeInstanceNotFound = "instanceNotFound"
+	// CodeInstanceActionProtocolUnsupported marks a request to a v1 instance
+	// endpoint whose negotiation header is missing, empty, unknown or repeated
+	// (APPSTORE-C-84, APPSTORE-C-88).
+	CodeInstanceActionProtocolUnsupported = "instanceActionProtocolUnsupported"
+	// CodeInstancePreviewStale marks a preview reference that cannot be trusted,
+	// has expired, or was built for another target or basis (APPSTORE-C-84).
+	CodeInstancePreviewStale = "instancePreviewStale"
+	// CodeInstancePreflightUnavailable marks a preflight whose dependencies
+	// cannot answer now, including an unavailable preview key ring
+	// (KOSD-C-140).
+	CodeInstancePreflightUnavailable = "instancePreflightUnavailable"
+	// CodeInstanceConfirmationUnavailable marks a confirmation whose key ring,
+	// receipt or domain result cannot be determined now (KOSD-C-140,
+	// KOSD-C-141).
+	CodeInstanceConfirmationUnavailable = "instanceConfirmationUnavailable"
 )
 
 // Error is the failure envelope every non-2xx response carries (C-12). The
@@ -212,7 +236,7 @@ func (e *Error) status() int {
 	case CodeNotFound:
 		return http.StatusNotFound
 	case CodePermissionDenied, CodePasswordChangeRequired, CodeBootstrapClosed,
-		CodeTerminalForbidden, CodeTerminalTargetUnavailable:
+		CodeTerminalForbidden, CodeTerminalTargetUnavailable, CodeInstanceActionForbidden:
 		return http.StatusForbidden
 	case CodeAccountLocked:
 		return http.StatusLocked
@@ -223,7 +247,7 @@ func (e *Error) status() int {
 	case CodeCapabilityMissing:
 		return http.StatusUnprocessableEntity
 	case CodeObjectExists, CodeConflict, CodeReferenceRefused, CodeAccountExists, CodeLastOwner, CodeAccountHasObjects,
-		CodeTerminalTargetEnded:
+		CodeTerminalTargetEnded, CodeInstanceActionProtocolUnsupported, CodeInstancePreviewStale:
 		return http.StatusConflict
 	case CodeWriteFailed, CodeClusterUnavailable, CodeClusterCredentialsInvalid:
 		return http.StatusBadGateway
@@ -231,8 +255,13 @@ func (e *Error) status() int {
 		CodeTerminalNodeUnreachable, CodeTerminalExecutorUnavailable,
 		CodeTerminalCredentialBoundaryUnavailable, CodeTerminalAuditUnavailable,
 		CodeTerminalTargetSourceUnavailable, CodeExtensionWriteUnavailable,
-		CodeCredentialRevisionProjectionFailed:
+		CodeCredentialRevisionProjectionFailed,
+		CodeInstancePreflightUnavailable, CodeInstanceConfirmationUnavailable:
 		return http.StatusServiceUnavailable
+	case CodeInvalidInstanceActionRequest:
+		return http.StatusBadRequest
+	case CodeInstanceNotFound:
+		return http.StatusNotFound
 	default:
 		return http.StatusInternalServerError
 	}

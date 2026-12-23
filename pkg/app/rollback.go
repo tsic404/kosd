@@ -102,25 +102,53 @@ type RollbackRefusal struct {
 // config structure only; it writes nothing, and it returns no config value of a
 // field the definition marks sensitive.
 func PlanRollback(application *v1beta1.Application, definition *v1beta1.ApplicationDefinition) (RollbackPlan, *RollbackRefusal, error) {
+	return planRollback(application, definition, false)
+}
+
+// PlanRollbackV1 computes the same rollback plan under the C-84 refusal
+// priority the preview-confirm-v1 envelope requires (APPSTORE-C-88): a
+// conflicting change is reported before a missing previous version, and a
+// config that cannot be restored comes after both.
+func PlanRollbackV1(application *v1beta1.Application, definition *v1beta1.ApplicationDefinition) (RollbackPlan, *RollbackRefusal, error) {
+	return planRollback(application, definition, true)
+}
+
+func planRollback(application *v1beta1.Application, definition *v1beta1.ApplicationDefinition, v1 bool) (RollbackPlan, *RollbackRefusal, error) {
 	plan := RollbackPlan{}
 	current := application.Status.Applied
 	previous := application.Status.PreviousApplied
-	if current == nil || previous == nil || previous.DefinitionDigest == "" || previous.RenderDigest == "" {
+	noTarget := current == nil || previous == nil || previous.DefinitionDigest == "" || previous.RenderDigest == ""
+	concurrentPhase := application.Status.Phase != PhaseReady
+	concurrentRollback := inFlightRollback(application)
+	if !v1 && noTarget {
 		return plan, &RollbackRefusal{
 			Code:   RollbackRefusedNoTarget,
 			Reason: "该实例没有可恢复的上一成功版本",
 		}, nil
 	}
-	if application.Status.Phase != PhaseReady {
+	if concurrentPhase {
 		return plan, &RollbackRefusal{
 			Code:   RollbackRefusedConcurrent,
 			Reason: "实例当前不在就绪状态，正在进行的变更会与回滚冲突",
 		}, nil
 	}
-	if inFlightRollback(application) {
+	if concurrentRollback {
 		return plan, &RollbackRefusal{
 			Code:   RollbackRefusedConcurrent,
 			Reason: "该实例已有回滚在执行",
+		}, nil
+	}
+	if v1 && noTarget {
+		return plan, &RollbackRefusal{
+			Code:   RollbackRefusedNoTarget,
+			Reason: "该实例没有可恢复的上一成功版本",
+		}, nil
+	}
+	claimsChanged := !noTarget && !sameClaims(current.Claims, previous.Claims)
+	if v1 && claimsChanged {
+		return plan, &RollbackRefusal{
+			Code:   RollbackRefusedConcurrent,
+			Reason: "卷迁移已经改变了绑定的声明，上一成功版本的清单不再适用",
 		}, nil
 	}
 	if len(previous.Render) == 0 || previous.SpecDigest == "" {
@@ -136,7 +164,7 @@ func PlanRollback(application *v1beta1.Application, definition *v1beta1.Applicat
 			Reason: "上一成功版本的配置无法读取",
 		}, nil
 	}
-	if !sameClaims(current.Claims, previous.Claims) {
+	if !v1 && claimsChanged {
 		return plan, &RollbackRefusal{
 			Code:   RollbackRefusedConcurrent,
 			Reason: "卷迁移已经改变了绑定的声明，上一成功版本的清单不再适用",
@@ -253,6 +281,14 @@ func (c *Controller) acceptRollback(ctx context.Context, application *v1beta1.Ap
 	target, _, _ := unstructured.NestedString(record.Object, "data", ActionTargetDigestKey)
 	baseline, _, _ := unstructured.NestedString(record.Object, "data", ActionRollbackBaselineKey)
 	request := string(record.GetUID())
+	if inFlightRollback(application) || application.Status.Phase != PhaseReady {
+		// Another change or rollback is already in flight: this queued request
+		// must not overwrite the accepted state (C-120).
+		if err := c.deleteRecord(ctx, record); err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{RequeueAfter: readyResync}, nil
+	}
 	if !RollbackMatches(application, target, baseline) {
 		if err := c.deleteRecord(ctx, record); err != nil {
 			return reconcile.Result{}, err
@@ -331,6 +367,11 @@ func (c *Controller) performRollback(ctx context.Context, application *v1beta1.A
 	status.Rendered = rendered
 	status.Applied = withLifecycle(previous, application, resources)
 	status.PreviousApplied = withLifecycle(current, application, resources)
+	// The rollback keeps the restored baseline effective while the spec still
+	// names the version it suppressed; the hold facts let a new preflight
+	// confirm the takeover instead of re-applying the spec (KOSD-C-141).
+	writeRollbackHold(&status, application.Spec.DefinitionRef, current.DefinitionDigest,
+		previous.DefinitionDigest, previous.RenderDigest, holdRollbackID(rollback, completed.Time))
 	status.Rollback = &v1beta1.RollbackStatus{
 		Target:       previous.DefinitionDigest,
 		RenderDigest: previous.RenderDigest,

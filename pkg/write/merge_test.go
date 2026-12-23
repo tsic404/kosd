@@ -396,6 +396,29 @@ func TestSetFinalizers__gates_the_object_for_its_reconciler(t *testing.T) {
 	}
 }
 
+// TestSetFinalizers__refusesAReplacementAtTheObservedName covers C-02/C-06:
+// when the caller passes the UID it observed, the write path compares it with
+// the object it reads itself, so a replacement at the same name keeps its own
+// finalizers instead of inheriting the caller's list.
+func TestSetFinalizers__refusesAReplacementAtTheObservedName(t *testing.T) {
+	ctx := context.Background()
+	_, writer := mergeWorld(t, applicationDoc("gated"))
+	stale := applicationRef("gated")
+	stale.UID = "uid-observed-before"
+	if _, err := writer.SetFinalizers(ctx, SubjectApplicationReconciler, stale, []string{"other"}); !apierrors.IsConflict(err) {
+		t.Fatalf("set finalizers with a stale UID = %v, want a conflict", err)
+	}
+	stored := storedApplication(t, writer, "gated")
+	if finalizers := stored.GetFinalizers(); len(finalizers) != 0 {
+		t.Fatalf("finalizers = %v, want the stored object untouched", finalizers)
+	}
+	current := applicationRef("gated")
+	current.UID = string(stored.GetUID())
+	if _, err := writer.SetFinalizers(ctx, SubjectApplicationReconciler, current, []string{"other"}); err != nil {
+		t.Fatalf("set finalizers with the observed UID: %v", err)
+	}
+}
+
 // TestApply__writes_the_status_through_the_status_subresource covers KOSD-TC-24
 // and C-03/C-07:
 // the one status writer of a kind writes status without touching spec or

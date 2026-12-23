@@ -68,6 +68,10 @@ func (c *Controller) steady(ctx context.Context, application *v1beta1.Applicatio
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	// The splitter environment is injected from ConfigMap/kosd-window-routing, so
+	// its values are not part of the package render and never count as drift
+	// (KOSD-C-130).
+	c.stripAssetEnv(ctx, application, expected)
 	drift, err := c.driftEntries(ctx, expected)
 	if err != nil {
 		return reconcile.Result{}, err
@@ -87,7 +91,7 @@ func (c *Controller) steady(ctx context.Context, application *v1beta1.Applicatio
 	// effective baseline while the spec that asked for it is unchanged: the
 	// same spec would otherwise read as an upgrade request and undo the
 	// rollback on the next round (C-120).
-	if rollbackHolds(application, next.applied.SpecDigest) {
+	if holdActive(application, next.applied.SpecDigest) {
 		return c.reconcileApplied(ctx, application, definition, resolved, applied, drift, comparison, now)
 	}
 	if next.applied.SpecDigest != applied.SpecDigest {
@@ -107,7 +111,8 @@ func (c *Controller) steady(ctx context.Context, application *v1beta1.Applicatio
 // of a completed install (C-34).
 func (c *Controller) recordBaseline(ctx context.Context, application *v1beta1.Application, next *target, comparison CapabilityResult, now time.Time) (reconcile.Result, error) {
 	defaults := resourceDefaults(application, next.definition)
-	observed, rendered, err := c.applyManifests(ctx, application, next.objects, nil)
+	plan := c.prepareAssetWorkloads(ctx, application, next.objects, now)
+	observed, rendered, err := c.applyManifests(ctx, application, next.objects, plan.skipMap(nil, next.objects))
 	if err != nil {
 		if permanent(err) {
 			return c.fail(ctx, application, ConditionInvalidPackage, err.Error())
@@ -129,6 +134,7 @@ func (c *Controller) recordBaseline(ctx context.Context, application *v1beta1.Ap
 	}
 	settlePhase(application, &status)
 	status.Conditions = state.Set(status.Conditions, state.Applied(application.Generation, "desired state applied"))
+	plan.applyCondition(&status)
 	status.Conditions = clearFailures(status.Conditions)
 	if len(comparison.Unsatisfied) > 0 {
 		message := "guarantees not met: " + strings.Join(comparison.Unsatisfied, ", ")
@@ -140,7 +146,7 @@ func (c *Controller) recordBaseline(ctx context.Context, application *v1beta1.Ap
 		c.recordChange(ctx, application, change.KindInstall, change.StateReady, "", "",
 			next.applied.DefinitionDigest, "")
 	}
-	return reconcile.Result{RequeueAfter: readyResync}, c.writeStatus(ctx, application, status)
+	return reconcile.Result{RequeueAfter: plan.resync(readyResync)}, c.writeStatus(ctx, application, status)
 }
 
 // upgrade runs the three steps of C-34 for the target the spec requests: the
@@ -182,7 +188,8 @@ func (c *Controller) upgrade(ctx context.Context, application *v1beta1.Applicati
 		return reconcile.Result{RequeueAfter: time.Second}, c.writeStatus(ctx, application, status)
 	}
 
-	observed, rendered, err := c.applyManifests(ctx, application, next.objects, nil)
+	plan := c.prepareAssetWorkloads(ctx, application, next.objects, now)
+	observed, rendered, err := c.applyManifests(ctx, application, next.objects, plan.skipMap(nil, next.objects))
 	if err != nil {
 		return c.rollback(ctx, application, fmt.Errorf("the upgrade could not write its manifests: %w", err), comparison, now)
 	}
@@ -204,6 +211,7 @@ func (c *Controller) upgrade(ctx context.Context, application *v1beta1.Applicati
 	}
 	settlePhase(application, &status)
 	status.Conditions = state.Set(status.Conditions, state.Applied(application.Generation, "the upgrade was applied"))
+	plan.applyCondition(&status)
 	status.Conditions = clearFailures(status.Conditions)
 	if len(comparison.Unsatisfied) > 0 {
 		message := "guarantees not met: " + strings.Join(comparison.Unsatisfied, ", ")
@@ -213,7 +221,7 @@ func (c *Controller) upgrade(ctx context.Context, application *v1beta1.Applicati
 		fmt.Sprintf("the application was upgraded to %s", next.applied.DefinitionDigest), now)
 	c.recordChange(ctx, application, change.KindUpgrade, change.StateReady, "",
 		baselineVersion(application), next.applied.DefinitionDigest, "")
-	return reconcile.Result{RequeueAfter: readyResync}, c.writeStatus(ctx, application, status)
+	return reconcile.Result{RequeueAfter: plan.resync(readyResync)}, c.writeStatus(ctx, application, status)
 }
 
 // refuseUpgrade keeps the application on the baseline it already applied and
@@ -327,6 +335,13 @@ func (c *Controller) rollback(ctx context.Context, application *v1beta1.Applicat
 	status.Phase = PhaseReady
 	status.Rendered = rendered
 	status.Applied = withLifecycle(applied, application, resources)
+	// The automatic rollback keeps the restored baseline effective while the
+	// spec still names the target that failed; the hold facts let a new
+	// preflight confirm the takeover instead of re-applying the spec
+	// (KOSD-C-141).
+	writeRollbackHold(&status, application.Spec.DefinitionRef, failedTarget,
+		applied.DefinitionDigest, applied.RenderDigest,
+		rollbackCycleRequest(application, now))
 	status.Upgrade = rolledBackReport(application)
 	status.Health = v1beta1.Health{State: c.applicationHealth(ctx, application, observed, comparison, application.Spec.Paused)}
 	status.Resources, err = c.resourceStatus(ctx, application, resources)
@@ -503,7 +518,8 @@ func (c *Controller) reconcileApplied(ctx context.Context, application *v1beta1.
 		return reconcile.Result{}, err
 	}
 	resources := convergeManifests(application, frozenDefaults(application), objects)
-	observed, rendered, err := c.applyManifests(ctx, application, objects, skip)
+	plan := c.prepareAssetWorkloads(ctx, application, objects, now)
+	observed, rendered, err := c.applyManifests(ctx, application, objects, plan.skipMap(skip, objects))
 	if err != nil {
 		if permanent(err) {
 			return c.fail(ctx, application, ConditionInvalidPackage, err.Error())
@@ -524,6 +540,7 @@ func (c *Controller) reconcileApplied(ctx context.Context, application *v1beta1.
 	status.Phase = PhaseReady
 	settlePhase(application, &status)
 	status.Conditions = state.Set(status.Conditions, state.Applied(application.Generation, "desired state applied"))
+	plan.applyCondition(&status)
 	if len(comparison.Unsatisfied) > 0 && !kept {
 		// An unmet guarantee stays visible on every idle round, not only on
 		// the install that first compared it (C-11, C-56). A drift condition
@@ -531,7 +548,7 @@ func (c *Controller) reconcileApplied(ctx context.Context, application *v1beta1.
 		message := "guarantees not met: " + strings.Join(comparison.Unsatisfied, ", ")
 		status.Conditions = withFailure(status.Conditions, application.Generation, ConditionCapabilityUnsatisfied, message)
 	}
-	return reconcile.Result{RequeueAfter: readyResync}, c.writeStatus(ctx, application, status)
+	return reconcile.Result{RequeueAfter: plan.resync(readyResync)}, c.writeStatus(ctx, application, status)
 }
 
 // applyManifests brings the downstream objects to exactly one manifest set: every
