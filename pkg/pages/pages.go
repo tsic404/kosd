@@ -313,7 +313,7 @@ func (s *Service) ListForRead(ctx context.Context, session identity.Session) []S
 			continue
 		}
 		seen[page.ID] = true
-		ready := !appToken && negotiated.Valid && s.instanceReady(page)
+		ready := !appToken && negotiated.Valid && isInstanceActionPage(page) && s.instanceReady(page)
 		summary := summaryOf(page, session.Role, appToken, ready)
 		summary.Banner = s.banner()
 		summaries = append(summaries, summary)
@@ -334,7 +334,7 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 	}
 	appToken := appTokenRead(ctx)
 	negotiated := instanceActionProtocolFrom(ctx)
-	ready := !appToken && negotiated.Valid && s.instanceReady(page)
+	ready := !appToken && negotiated.Valid && isInstanceActionPage(page) && s.instanceReady(page)
 	// One read, one identity: the caller's context may be shared with another
 	// read in flight, so each item read is handed the identity of this read.
 	ctx, scope := startReadIdentity(ctx)
@@ -358,7 +358,7 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 	}
 	admitted := make([]string, 0, len(page.Actions))
 	if !page.ReadOnly && !appToken {
-		rendered.Actions = actionsOf(page.Actions, session.Role, ready)
+		rendered.Actions = actionsOf(page.Actions, session.Role, pageClosesInstanceActions(page, ready))
 		for _, action := range rendered.Actions {
 			entries[action.ID] = action.Entry
 			admitted = append(admitted, action.ID)
@@ -381,7 +381,7 @@ func (s *Service) Read(ctx context.Context, session identity.Session, id string)
 			sources[item.Source] = true
 			rendered.Sources = append(rendered.Sources, item.Source)
 		}
-		instanceItem := isInstanceAction(item.Action)
+		instanceItem := isInstanceActionPage(page) && isInstanceAction(item.Action)
 		renderedItem := Item{ID: item.ID, Label: item.Label, Source: item.Source, Action: item.Action, Reason: item.Reason}
 		if instanceItem && !ready {
 			renderedItem.Action = ""
@@ -553,7 +553,7 @@ func summaryOf(page extension.Page, role write.Role, appToken bool, instanceRead
 		})
 	}
 	if !page.ReadOnly && !appToken {
-		summary.Actions = actionsOf(page.Actions, role, instanceReady)
+		summary.Actions = actionsOf(page.Actions, role, pageClosesInstanceActions(page, instanceReady))
 	}
 	return summary
 }
@@ -561,15 +561,17 @@ func summaryOf(page extension.Page, role write.Role, appToken bool, instanceRead
 // actionsOf renders the control-plane write entry of every action the session
 // role may submit (C-22, C-59). An action narrowed to one role does not appear
 // for the others, so an entry a role cannot use is indistinguishable from one
-// that does not exist. The three instance actions are omitted when the
-// negotiated contribution is not ready (APPSTORE-C-87).
-func actionsOf(declared []extension.Action, role write.Role, instanceReady bool) []Action {
+// that does not exist. On a page with the instance action surface (the
+// protocol declaration or the three legacy instance actions), the three
+// instance actions are omitted while the negotiated contribution is not ready
+// (APPSTORE-C-87); another page's actions keep their ids (KOSD-C-18).
+func actionsOf(declared []extension.Action, role write.Role, omitInstanceActions bool) []Action {
 	actions := make([]Action, 0, len(declared))
 	for _, action := range declared {
 		if !action.Allows(role) {
 			continue
 		}
-		if isInstanceAction(action.ID) && !instanceReady {
+		if omitInstanceActions && isInstanceAction(action.ID) {
 			continue
 		}
 		actions = append(actions, Action{

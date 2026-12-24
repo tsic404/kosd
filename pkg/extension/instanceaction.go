@@ -21,6 +21,10 @@ const (
 	// InstanceActionGenericPath is the single declared route of all three
 	// instance actions; it is an admission declaration, not a write target.
 	InstanceActionGenericPath = "/api/v1/instances"
+	// InstanceActionContributor is the extension identifier that owns the
+	// app-center page and the instance action surface behind preview-confirm-v1
+	// (KOSD-C-18, APPSTORE-C-87).
+	InstanceActionContributor = "kos-appstore"
 )
 
 // InstanceActionStep is one preflight or confirmation descriptor a package
