@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -36,9 +37,37 @@ func (p *stubRowProjector) ProjectRow(_ context.Context, _ identity.Session, _ e
 	return p.result
 }
 
+// validInstanceActionProtocolJSON is the exact APPSTORE-C-87 declaration the
+// app center page carries.
+const validInstanceActionProtocolJSON = `{
+	"version": "preview-confirm-v1",
+	"entries": {
+		"upgrade": {
+			"preflight": {"method": "POST", "path": "/api/v1/instances/{ns}/{name}/upgrade-preflight"},
+			"confirmation": {"method": "POST", "path": "/api/v1/instances/{ns}/{name}/upgrade"}
+		},
+		"rollback": {
+			"preflight": {"method": "POST", "path": "/api/v1/instances/{ns}/{name}/rollback-preflight"},
+			"confirmation": {"method": "POST", "path": "/api/v1/instances/{ns}/{name}/rollback"}
+		},
+		"uninstall": {
+			"preflight": {"method": "POST", "path": "/api/v1/instances/{ns}/{name}/uninstall-preflight"},
+			"confirmation": {"method": "POST", "path": "/api/v1/instances/{ns}/{name}/uninstall"}
+		}
+	}
+}`
+
+// instanceActionProtocol returns the APPSTORE-C-87 declaration the app center
+// page carries.
+func instanceActionProtocol() *extension.InstanceActionProtocol {
+	return extension.ParseInstanceActionProtocol(json.RawMessage(validInstanceActionProtocolJSON))
+}
+
 func instancePage(projection12 bool) declarations {
 	return declarations{{
 		ID: "app-center", Title: "App Center", Location: "panel", Projection12: projection12,
+		Contributor:            extension.InstanceActionContributor,
+		InstanceActionProtocol: instanceActionProtocol(),
 		Items: []extension.PageItem{
 			{ID: "installed", Label: "Installed", Source: extension.PageSourceComputed,
 				Reference: "demo/installed", Action: extension.InstanceActionUpgrade},
@@ -257,6 +286,347 @@ func TestInstanceRowsKeepARefusedRoleReadOnly(t *testing.T) {
 	row := page.Items[0].Rows[0]
 	if row.Writable || row.Entry != nil || row.Reason != missingRowEntryReason {
 		t.Fatalf("guest row = %+v, want the role refusal", row)
+	}
+}
+
+// updaterPage mirrors the updater's update page: it declares its own
+// preflight and upgrade actions and carries no instance action protocol
+// (UPDATER-C-6).
+func updaterPage() declarations {
+	return declarations{{
+		ID: "updates", Title: "Updates", Location: "panel",
+		Contributor: "kos-updater",
+		Items: []extension.PageItem{
+			{ID: "versions", Label: "KOS Version", Source: extension.PageSourceComputed,
+				Reference: "updater/versions", Reason: "版本信息只读"},
+		},
+		Actions: []extension.Action{
+			{ID: "preflight", Method: "POST", Path: "/api/v1/upgrade-preflights", RequiredRole: string(write.RoleOwner)},
+			{ID: extension.InstanceActionUpgrade, Method: "POST", Path: "/api/v1/upgrade-requests", RequiredRole: string(write.RoleOwner)},
+		},
+	}}
+}
+
+// TestPageWithoutTheInstanceProtocol__keepsItsOwnUpgradeAction covers KOSD-C-18
+// and UPDATER-C-6: only a page that declares instanceActionProtocol closes its
+// instance actions. The updater page reuses the upgrade action id without the
+// protocol and keeps both entries on an unnegotiated and a negotiated read,
+// while the app center resource is untouched.
+func TestPageWithoutTheInstanceProtocol__keepsItsOwnUpgradeAction(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	readings := readingsFunc(func(context.Context, identity.Session, extension.PageItem) (Reading, *controlplane.Error) {
+		return Reading{Value: "1.2.0", ObservedAt: now}, nil
+	})
+	projector := &stubRowProjector{result: RowProjection{Value: "projected", Writable: true}}
+	service := New(updaterPage(), Config{
+		Readings:        readings,
+		Now:             func() time.Time { return now },
+		InstanceActions: &stubInstanceActions{ready: true},
+		RowProjector:    projector,
+	})
+
+	cases := []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"without the negotiation header", context.Background()},
+		{"with the v1 negotiation header", v1Context()},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			wantActions := []string{"preflight", extension.InstanceActionUpgrade}
+			summaries := service.ListForRead(testCase.ctx, sessionWith(write.RoleOwner))
+			if len(summaries) != 1 {
+				t.Fatalf("summaries = %+v, want the single update page", summaries)
+			}
+			var summaryActions []string
+			for _, action := range summaries[0].Actions {
+				summaryActions = append(summaryActions, action.ID)
+			}
+			if !equalStrings(summaryActions, wantActions) {
+				t.Fatalf("summary actions = %v, want %v", summaryActions, wantActions)
+			}
+
+			page, failure := service.Read(testCase.ctx, sessionWith(write.RoleOwner), "updates")
+			if failure != nil {
+				t.Fatalf("read page: %v", failure)
+			}
+			if page.InstanceActionProtocol != "" {
+				t.Fatalf("protocol marker = %q, want omitted on a page without the protocol", page.InstanceActionProtocol)
+			}
+			var pageActions []string
+			for _, action := range page.Actions {
+				pageActions = append(pageActions, action.ID)
+			}
+			if !equalStrings(pageActions, wantActions) {
+				t.Fatalf("page actions = %v, want %v", pageActions, wantActions)
+			}
+		})
+	}
+	if projector.calls != 0 {
+		t.Fatalf("row projector calls = %d, want 0 on a page without the protocol", projector.calls)
+	}
+}
+
+// ordinaryInstanceNamedPage declares three actions whose ids match the
+// instance actions but belong to another contribution and to its own routes.
+func ordinaryInstanceNamedPage() declarations {
+	return declarations{{
+		ID: "catalogue-admin", Title: "Catalogue Admin", Location: "panel", Projection12: true,
+		Contributor: "demo-catalogue",
+		Items: []extension.PageItem{
+			{ID: extension.InstanceActionUpgrade, Label: "Upgrade", Source: extension.PageSourceLocal,
+				Store: "upgrade", Action: extension.InstanceActionUpgrade},
+			{ID: extension.InstanceActionRollback, Label: "Rollback", Source: extension.PageSourceLocal,
+				Store: "rollback", Action: extension.InstanceActionRollback},
+			{ID: extension.InstanceActionUninstall, Label: "Uninstall", Source: extension.PageSourceLocal,
+				Store: "uninstall", Action: extension.InstanceActionUninstall},
+		},
+		Actions: []extension.Action{
+			{ID: extension.InstanceActionUpgrade, Method: "POST", Path: "/api/v1/catalogue/upgrade",
+				RequiredRole: string(write.RoleOwner)},
+			{ID: extension.InstanceActionRollback, Method: "POST", Path: "/api/v1/catalogue/rollback",
+				RequiredRole: string(write.RoleOwner)},
+			{ID: extension.InstanceActionUninstall, Method: "DELETE", Path: "/api/v1/catalogue/entries",
+				RequiredRole: string(write.RoleOwner)},
+		},
+	}}
+}
+
+// TestOrdinaryPageWithThreeInstanceNamedActions__keepsItsOwnEntries covers
+// KOSD-C-18: only the app-center contribution's instance action surface closes
+// while not ready. A page from another contribution that declares the three
+// same-named actions on its own routes keeps every admitted action and item
+// entry in the list and the page, with or without the negotiation header.
+func TestOrdinaryPageWithThreeInstanceNamedActions__keepsItsOwnEntries(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	projector := &stubRowProjector{result: RowProjection{Value: "projected", Writable: true}}
+	service := New(ordinaryInstanceNamedPage(), Config{
+		Now:             func() time.Time { return now },
+		InstanceActions: &stubInstanceActions{ready: true},
+		RowProjector:    projector,
+	})
+	wantActions := []string{
+		extension.InstanceActionUpgrade,
+		extension.InstanceActionRollback,
+		extension.InstanceActionUninstall,
+	}
+	wantPaths := map[string]string{
+		extension.InstanceActionUpgrade:   "/api/v1/catalogue/upgrade",
+		extension.InstanceActionRollback:  "/api/v1/catalogue/rollback",
+		extension.InstanceActionUninstall: "/api/v1/catalogue/entries",
+	}
+	cases := []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"without the negotiation header", context.Background()},
+		{"with the v1 negotiation header", v1Context()},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			summaries := service.ListForRead(testCase.ctx, sessionWith(write.RoleOwner))
+			if len(summaries) != 1 {
+				t.Fatalf("summaries = %+v, want the single ordinary page", summaries)
+			}
+			var summaryActions []string
+			for _, action := range summaries[0].Actions {
+				summaryActions = append(summaryActions, action.ID)
+			}
+			if !equalStrings(summaryActions, wantActions) {
+				t.Fatalf("summary actions = %v, want %v", summaryActions, wantActions)
+			}
+
+			page, failure := service.Read(testCase.ctx, sessionWith(write.RoleOwner), "catalogue-admin")
+			if failure != nil {
+				t.Fatalf("read page: %v", failure)
+			}
+			if page.InstanceActionProtocol != "" {
+				t.Fatalf("protocol marker = %q, want omitted", page.InstanceActionProtocol)
+			}
+			var pageActions []string
+			for _, action := range page.Actions {
+				pageActions = append(pageActions, action.ID)
+			}
+			if !equalStrings(pageActions, wantActions) {
+				t.Fatalf("page actions = %v, want %v", pageActions, wantActions)
+			}
+			for _, item := range page.Items {
+				if item.Entry == nil || item.Entry.Path != wantPaths[item.ID] {
+					t.Fatalf("item %q entry = %+v, want %q", item.ID, item.Entry, wantPaths[item.ID])
+				}
+			}
+		})
+	}
+	if projector.calls != 0 {
+		t.Fatalf("row projector calls = %d, want 0", projector.calls)
+	}
+}
+
+// legacyAppCenterPage mirrors the pinned legacy app-center declaration: it has
+// no instanceActionProtocol and declares the three instance actions on the old
+// application routes beside install (KOSD-C-18, APPSTORE-C-87).
+func legacyAppCenterPage() declarations {
+	return declarations{{
+		ID: "app-center", Title: "App Center", Location: "panel", Projection12: true,
+		Contributor: extension.InstanceActionContributor,
+		Items: []extension.PageItem{
+			{ID: "installed", Label: "Installed", Source: extension.PageSourceComputed,
+				Reference: "kos-appstore/installed", Action: extension.InstanceActionUpgrade},
+		},
+		Actions: []extension.Action{
+			{ID: "install", Method: "POST", Path: "/api/v1/resources/Application",
+				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
+			{ID: extension.InstanceActionUpgrade, Method: "PUT", Path: "/api/v1/resources/Application",
+				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
+			{ID: extension.InstanceActionRollback, Method: "POST", Path: "/api/v1/action-requests",
+				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
+			{ID: extension.InstanceActionUninstall, Method: "DELETE", Path: "/api/v1/resources/Application",
+				RequiredRoles: extension.ActionRoles(write.RoleOwner, write.RoleMember)},
+		},
+	}}
+}
+
+// TestLegacyAppCenterPageWithoutTheProtocol__omitsInstanceActionsAndKeepsInstall
+// covers KOSD-C-18: the legacy app-center declaration attributed to its
+// contribution still closes its three instance actions while not ready, keeps
+// install, and renders its instance row read-only.
+func TestLegacyAppCenterPageWithoutTheProtocol__omitsInstanceActionsAndKeepsInstall(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	readings := instanceRowsReading([]Row{{Value: map[string]any{"namespace": "apps", "name": "site"}, Writable: true}}, now)
+	projector := &stubRowProjector{result: RowProjection{Value: "projected", Writable: true}}
+	service := New(legacyAppCenterPage(), Config{
+		Readings:        readings,
+		Now:             func() time.Time { return now },
+		InstanceActions: &stubInstanceActions{ready: true},
+		RowProjector:    projector,
+	})
+
+	summaries := service.List(sessionWith(write.RoleOwner))
+	if len(summaries) != 1 {
+		t.Fatalf("summaries = %+v", summaries)
+	}
+	var summaryActions []string
+	for _, action := range summaries[0].Actions {
+		summaryActions = append(summaryActions, action.ID)
+	}
+	if !equalStrings(summaryActions, []string{"install"}) {
+		t.Fatalf("summary actions = %v, want only install", summaryActions)
+	}
+
+	page, failure := service.Read(context.Background(), sessionWith(write.RoleOwner), "app-center")
+	if failure != nil {
+		t.Fatalf("read page: %v", failure)
+	}
+	if page.InstanceActionProtocol != "" {
+		t.Fatalf("protocol marker = %q, want omitted", page.InstanceActionProtocol)
+	}
+	var pageActions []string
+	for _, action := range page.Actions {
+		pageActions = append(pageActions, action.ID)
+	}
+	if !equalStrings(pageActions, []string{"install"}) {
+		t.Fatalf("page actions = %v, want only install", pageActions)
+	}
+	item := page.Items[0]
+	if item.Action != "" || item.Reason != unsupportedInstanceActionReason {
+		t.Fatalf("item = %+v, want the instance action omitted with %q", item, unsupportedInstanceActionReason)
+	}
+	if len(item.Rows) != 1 {
+		t.Fatalf("rows = %+v, want one row", item.Rows)
+	}
+	row := item.Rows[0]
+	if row.Writable || row.Entry != nil || row.Reason != unsupportedInstanceActionReason {
+		t.Fatalf("row = %+v, want read-only with %q", row, unsupportedInstanceActionReason)
+	}
+	if projector.calls != 0 {
+		t.Fatalf("row projector calls = %d, want 0", projector.calls)
+	}
+}
+
+// TestAppCenterPageNotReady__omitsTheThreeInstanceActionsAndKeepsInstall covers
+// APPSTORE-C-87: a page that declares the protocol still closes its three
+// instance actions whenever the contribution is not ready, leaving install and
+// the earlier rows read-only.
+func TestAppCenterPageNotReady__omitsTheThreeInstanceActionsAndKeepsInstall(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	readings := instanceRowsReading([]Row{{Value: map[string]any{"namespace": "default", "name": "web"}, Writable: true}}, now)
+	cases := []struct {
+		name       string
+		ctx        context.Context
+		actions    InstanceActions
+		projector  RowProjector
+		wantReason string
+	}{
+		{
+			name:       "no negotiation header",
+			ctx:        context.Background(),
+			actions:    &stubInstanceActions{ready: true},
+			projector:  &stubRowProjector{result: RowProjection{Value: "projected", Writable: true}},
+			wantReason: unsupportedInstanceActionReason,
+		},
+		{
+			name:       "contribution not ready",
+			ctx:        v1Context(),
+			actions:    &stubInstanceActions{ready: false},
+			projector:  &stubRowProjector{result: RowProjection{Value: "projected", Writable: true}},
+			wantReason: unsupportedInstanceActionReason,
+		},
+		{
+			name:       "no row source",
+			ctx:        v1Context(),
+			actions:    &stubInstanceActions{ready: true},
+			projector:  nil,
+			wantReason: unsupportedInstanceActionReason,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			projector, _ := testCase.projector.(*stubRowProjector)
+			service := New(instancePage(true), Config{
+				Readings:        readings,
+				Now:             func() time.Time { return now },
+				InstanceActions: testCase.actions,
+				RowProjector:    testCase.projector,
+			})
+			summaries := service.ListForRead(testCase.ctx, sessionWith(write.RoleOwner))
+			if len(summaries) != 1 {
+				t.Fatalf("summaries = %+v", summaries)
+			}
+			var summaryActions []string
+			for _, action := range summaries[0].Actions {
+				summaryActions = append(summaryActions, action.ID)
+			}
+			if !equalStrings(summaryActions, []string{"install"}) {
+				t.Fatalf("summary actions = %v, want only install", summaryActions)
+			}
+
+			page, failure := service.Read(testCase.ctx, sessionWith(write.RoleOwner), "app-center")
+			if failure != nil {
+				t.Fatalf("read page: %v", failure)
+			}
+			if page.InstanceActionProtocol != "" {
+				t.Fatalf("protocol marker = %q, want omitted", page.InstanceActionProtocol)
+			}
+			var pageActions []string
+			for _, action := range page.Actions {
+				pageActions = append(pageActions, action.ID)
+			}
+			if !equalStrings(pageActions, []string{"install"}) {
+				t.Fatalf("page actions = %v, want only install", pageActions)
+			}
+			item := page.Items[0]
+			if item.Action != "" || item.Reason != testCase.wantReason {
+				t.Fatalf("item = %+v, want the instance action omitted with %q", item, testCase.wantReason)
+			}
+			row := item.Rows[0]
+			if row.Writable || row.Entry != nil || row.Reason != testCase.wantReason {
+				t.Fatalf("row = %+v, want read-only with %q", row, testCase.wantReason)
+			}
+			if projector != nil && projector.calls != 0 {
+				t.Fatalf("row projector calls = %d, want 0", projector.calls)
+			}
+		})
 	}
 }
 

@@ -52,6 +52,37 @@ func isInstanceAction(id string) bool {
 	}
 }
 
+// isInstanceActionPage reports whether the page is the app-center contribution's
+// instance action surface KOSD-C-18 and APPSTORE-C-87 put behind
+// preview-confirm-v1: the page belongs to that contribution and either declares
+// the protocol or carries the three legacy instance actions. Another page may
+// reuse an action id such as `upgrade` for its own write and is not an instance
+// action page (UPDATER-C-6).
+func isInstanceActionPage(page extension.Page) bool {
+	if page.Contributor != extension.InstanceActionContributor {
+		return false
+	}
+	if page.InstanceActionProtocol != nil {
+		return true
+	}
+	declared := map[string]bool{}
+	for _, action := range page.Actions {
+		declared[action.ID] = true
+	}
+	for _, id := range []string{extension.InstanceActionUpgrade, extension.InstanceActionRollback, extension.InstanceActionUninstall} {
+		if !declared[id] {
+			return false
+		}
+	}
+	return true
+}
+
+// pageClosesInstanceActions reports whether the page's instance write surface
+// closes on this read (APPSTORE-C-87).
+func pageClosesInstanceActions(page extension.Page, instanceReady bool) bool {
+	return isInstanceActionPage(page) && !instanceReady
+}
+
 // instanceRows projects the rows of an instance action item. Read-only and
 // application-token reads never carry a write entry; a negotiated, ready
 // contribution delegates the per-row decision to the row projector

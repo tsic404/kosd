@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,7 @@ import (
 // the APPSTORE-C-87 instance action declaration and the three C-84 actions.
 func appCenterV1Page() extension.Page {
 	page := appcenter.Page()
+	page.Contributor = appcenter.Identifier
 	page.InstanceActionProtocol = &extension.InstanceActionProtocol{
 		Version: extension.InstanceActionProtocolVersion,
 		Entries: map[string]extension.InstanceActionEntry{
@@ -351,6 +353,15 @@ func TestAppCenterPage__RendersTheInstalledItemRowByRow(t *testing.T) {
 	t.Fatalf("the served page carries no item %q", appcenter.InstalledItem)
 }
 
+// appCenterLegacyPage is the pinned app-center page as the shell loads it:
+// the loader attributes the page to the declaring app-center contribution.
+// This declaration predates preview-confirm-v1 and carries no protocol.
+func appCenterLegacyPage() extension.Page {
+	page := appcenter.Page()
+	page.Contributor = appcenter.Identifier
+	return page
+}
+
 // TestAppCenterPage__closesTheInstanceRowsWithoutAReadyContribution pins the
 // APPSTORE-C-87 fallback: a page that carries the legacy routes but no v1
 // declaration, or an assembly without the v1 handlers, drops the three instance
@@ -358,12 +369,16 @@ func TestAppCenterPage__RendersTheInstalledItemRowByRow(t *testing.T) {
 // instead of degrading to the old write entries.
 func TestAppCenterPage__closesTheInstanceRowsWithoutAReadyContribution(t *testing.T) {
 	client, offers, _ := panelFixture(t)
+	legacy := appCenterLegacyPage()
+	if legacy.InstanceActionProtocol != nil {
+		t.Fatalf("the pinned legacy app-center page declares a protocol: %+v", legacy.InstanceActionProtocol)
+	}
 	cases := []struct {
 		name     string
 		page     extension.Page
 		instance pages.InstanceActions
 	}{
-		{"legacy page", appcenter.Page(), routesReady()},
+		{"legacy page", legacy, routesReady()},
 		{"unregistered routes", appCenterV1Page(), AppCenterInstanceActions{Routes: map[string]bool{}}},
 	}
 	for _, testCase := range cases {
@@ -384,6 +399,24 @@ func TestAppCenterPage__closesTheInstanceRowsWithoutAReadyContribution(t *testin
 				identity.Session{Username: "root", Role: write.RoleOwner}, appcenter.PageID)
 			if failure != nil {
 				t.Fatalf("read the app-center page as the owner: %+v", failure)
+			}
+			var actions []string
+			for _, action := range owner.Actions {
+				actions = append(actions, action.ID)
+			}
+			if !slices.Equal(actions, []string{appcenter.InstallAction}) {
+				t.Fatalf("page actions = %v, want only install", actions)
+			}
+			summaries := service.List(identity.Session{Username: "root", Role: write.RoleOwner})
+			if len(summaries) != 1 {
+				t.Fatalf("summaries = %+v", summaries)
+			}
+			var summaryActions []string
+			for _, action := range summaries[0].Actions {
+				summaryActions = append(summaryActions, action.ID)
+			}
+			if !slices.Equal(summaryActions, []string{appcenter.InstallAction}) {
+				t.Fatalf("summary actions = %v, want only install", summaryActions)
 			}
 			item := pageItem(t, owner, appcenter.InstalledItem)
 			if !item.RowWise || len(item.Rows) != 1 {
