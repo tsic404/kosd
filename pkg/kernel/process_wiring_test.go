@@ -380,8 +380,8 @@ func TestMemberSource__lists_the_accounts_the_page_shows(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	created := time.Now().UTC().Truncate(time.Millisecond)
 	for _, user := range []identity.User{
-		{ID: "id-owner", Username: "owner", Role: write.RoleOwner, CreatedAt: created},
-		{ID: "id-member", Username: "alice", Role: write.RoleMember, Disabled: true, MustChangePassword: true, CreatedAt: created.Add(time.Minute)},
+		{ID: "id-owner", AccountID: "account-owner", Username: "owner", Role: write.RoleOwner, CreatedAt: created},
+		{ID: "id-member", AccountID: "account-alice", Username: "alice", Role: write.RoleMember, Disabled: true, MustChangePassword: true, CreatedAt: created.Add(time.Minute)},
 	} {
 		if err := store.CreateUser(ctx, user); err != nil {
 			t.Fatalf("create account %s: %v", user.Username, err)
@@ -415,7 +415,7 @@ func TestFirstOwnerName__is_empty_until_an_owner_exists(t *testing.T) {
 		t.Fatalf("owner = %q before the first account, want empty", owner)
 	}
 	if err := store.CreateUser(ctx, identity.User{
-		ID: "id-owner", Username: "owner", Role: write.RoleOwner, CreatedAt: time.Now().UTC(),
+		ID: "id-owner", AccountID: "account-owner", Username: "owner", Role: write.RoleOwner, CreatedAt: time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("create the first owner: %v", err)
 	}

@@ -76,6 +76,18 @@ const (
 	// not take before acceptance. It is retryable and leaves no object or
 	// placeholder behind (KOSD-C-104).
 	CodeExtensionWriteUnavailable = "extension_write_unavailable"
+	// CodeDesktopEntryWriteAcceptanceUnknown marks an ordinary DesktopEntry
+	// write whose admission or dispatch result cannot be confirmed: the same
+	// dispatch may already have written, so the caller must read the original
+	// result instead of treating it as never accepted (KOSD-C-104, KOSD-C-105).
+	CodeDesktopEntryWriteAcceptanceUnknown = "desktop_entry_write_acceptance_unknown"
+	// CodeDesktopEntryWriteResultForbidden marks a result read whose original
+	// session, account or installation binding is absent or does not match the
+	// admitted write (KOSD-C-105).
+	CodeDesktopEntryWriteResultForbidden = "desktop_entry_write_result_forbidden"
+	// CodeDesktopEntryWriteResultUnavailable marks a result read whose original
+	// admitted record cannot be read right now (KOSD-C-105).
+	CodeDesktopEntryWriteResultUnavailable = "desktop_entry_write_result_unavailable"
 	// CodeMetadataAnnotationReserved marks an Owner write that tries to set,
 	// overwrite or delete a control-plane-maintained annotation (KOSD-C-16).
 	CodeMetadataAnnotationReserved = "metadata_annotation_reserved"
@@ -83,6 +95,13 @@ const (
 	// revision projection could not be confirmed; the write was rolled back
 	// and may be retried (NOTIFY-C-10).
 	CodeCredentialRevisionProjectionFailed = "credential_revision_projection_failed"
+	// CodeDesktopEntryCutoverPending marks a DesktopEntry user write paused by
+	// the closed per-namespace admission fence (KOSD-C-128).
+	CodeDesktopEntryCutoverPending = "desktop_entry_cutover_pending"
+	// CodeDesktopEntryBatchPrepareCleanupPending marks a batch whose prepare
+	// failed after a placeholder was written and whose compensating cleanup is
+	// not yet verified (KOSD-C-104 batch prepare cleanup).
+	CodeDesktopEntryBatchPrepareCleanupPending = "desktop_entry_batch_prepare_cleanup_pending"
 	// CodeInternal marks a failure on this side of the API.
 	CodeInternal = "internal"
 	// CodeUnauthenticated marks a request that carries no usable session
@@ -236,7 +255,8 @@ func (e *Error) status() int {
 	case CodeNotFound:
 		return http.StatusNotFound
 	case CodePermissionDenied, CodePasswordChangeRequired, CodeBootstrapClosed,
-		CodeTerminalForbidden, CodeTerminalTargetUnavailable, CodeInstanceActionForbidden:
+		CodeTerminalForbidden, CodeTerminalTargetUnavailable, CodeInstanceActionForbidden,
+		CodeDesktopEntryWriteResultForbidden:
 		return http.StatusForbidden
 	case CodeAccountLocked:
 		return http.StatusLocked
@@ -255,7 +275,11 @@ func (e *Error) status() int {
 		CodeTerminalNodeUnreachable, CodeTerminalExecutorUnavailable,
 		CodeTerminalCredentialBoundaryUnavailable, CodeTerminalAuditUnavailable,
 		CodeTerminalTargetSourceUnavailable, CodeExtensionWriteUnavailable,
+		CodeDesktopEntryWriteAcceptanceUnknown,
+		CodeDesktopEntryWriteResultUnavailable,
 		CodeCredentialRevisionProjectionFailed,
+		CodeDesktopEntryCutoverPending,
+		CodeDesktopEntryBatchPrepareCleanupPending,
 		CodeInstancePreflightUnavailable, CodeInstanceConfirmationUnavailable:
 		return http.StatusServiceUnavailable
 	case CodeInvalidInstanceActionRequest:

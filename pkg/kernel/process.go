@@ -37,6 +37,7 @@ import (
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/instance"
+	"github.com/tsic404/kosd/pkg/legacyremoval"
 	"github.com/tsic404/kosd/pkg/maintenance"
 	"github.com/tsic404/kosd/pkg/pages"
 	"github.com/tsic404/kosd/pkg/panel"
@@ -80,6 +81,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		namespace = api.SystemNamespace
 	}
 
+	consoleOrigin, err := legacyremoval.ParseConsoleOrigin(os.Getenv(identity.ConsoleOriginEnv))
+	if err != nil {
+		return nil, fmt.Errorf("console origin configuration: %w", err)
+	}
 	restConfig, err := clusterConfig(options.Kubeconfig)
 	if err != nil {
 		return nil, err
@@ -154,7 +159,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Preferences: projection,
 		Auditor:     trail,
 		AppTokens:   windowTokens,
-		Log:         logger,
+		// KOSD-C-136: the original console session cookie is issued only when
+		// the deployment configured the console HTTPS origin (KOSD-C-137).
+		ConsoleSessions: consoleOrigin.Configured(),
+		Log:             logger,
 	})
 	// The upgrade preflight record shares the control-plane database with the
 	// accounts, and its two writes are the Owner's (KOSD-C-59, KOSD-C-88).
@@ -313,14 +321,29 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		store.Close()
 		return nil, err
 	}
+	legacyStore := legacyremoval.NewStore(store.DB(), time.Now)
+	legacyCatalog := newLegacyCatalog(store, projection, dynamicClient, authorizer, runtimeManager)
+	fenceGate := &legacyremoval.FenceGate{
+		Store: legacyStore, Catalog: legacyCatalog,
+		Inventory: &runtimeInventory{runtime: runtimeManager, catalog: legacyCatalog},
+	}
+	var legacyExecutor legacyremoval.Executor
+	if options.ExtensionWriterURL != "" {
+		legacyExecutor = &writeexec.LegacyExecutor{
+			URL:             strings.TrimSuffix(options.ExtensionWriterURL, "/"),
+			CallerTokenFile: options.ServiceAccountTokenFile,
+		}
+	}
 	domain, err := controlplane.New(controlplane.Config{
-		Dynamic:           dynamicClient,
-		Namespace:         namespace,
-		Extensions:        projection,
-		ExtensionInstalls: projection,
-		ExtensionWriter:   extensionWriter,
-		Controllers:       controllers,
-		Catalogue:         catalogueService,
+		Dynamic:            dynamicClient,
+		Namespace:          namespace,
+		Extensions:         projection,
+		ExtensionInstalls:  projection,
+		ExtensionWriter:    extensionWriter,
+		Ownership:          trail,
+		UserWriteAdmission: fenceAdmission{gate: fenceGate},
+		Controllers:        controllers,
+		Catalogue:          catalogueService,
 		// The release judge reads the live declaration, the registered inventory
 		// and the dependency edges, so the control plane can refuse the three
 		// blocked states separately (KOSD-C-102).
@@ -361,6 +384,11 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		store.Close()
 		return nil, err
 	}
+	fenceGate.RecoverWrites = recoverAdmittedWrite(domain)
+	legacyService := legacyremoval.NewService(legacyremoval.Config{
+		Store: legacyStore, Sessions: accounts, Catalog: legacyCatalog,
+		Gate: fenceGate, Executor: legacyExecutor, Origin: consoleOrigin, Log: logger,
+	})
 
 	settingsService := settings.New(projection, store, settings.Config{Auditor: trail})
 	// The app-center instance action projection is ready only when this build
@@ -426,12 +454,13 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	shell.Handle("/api/v1/instances/", instancesAPI)
 	shell.Handle("/", domain.Handler())
 	root := Gate{
-		Accounts: accounts,
-		Tokens:   windowTokens,
-		Policy:   authorizer.Policy,
-		Domain:   domain,
-		Pages:    pagesAPI,
-		Next:     shell,
+		Accounts:      accounts,
+		Tokens:        windowTokens,
+		Policy:        authorizer.Policy,
+		Domain:        domain,
+		Pages:         pagesAPI,
+		LegacyRemoval: legacyremoval.NewHandler(legacyService),
+		Next:          shell,
 	}.Handler()
 	server := &http.Server{Addr: options.Address, Handler: root, ReadHeaderTimeout: 10 * time.Second}
 
@@ -481,6 +510,7 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		go runtimeManager.Run(ctx)
 	}
 	go loops.run(ctx)
+	runLegacyRemovalLoops(ctx, legacyService, fenceGate, legacyCatalog, legacyRemovalInterval)
 	// The private single-use credential entry runs only when the installation
 	// gives it an address; the backend then reaches it over mutual TLS
 	// (KOSD-C-112 to KOSD-C-114). A configured entry that cannot serve leaves

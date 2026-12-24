@@ -86,3 +86,70 @@ func TestRecentAuditEntriesForObject(t *testing.T) {
 		t.Fatalf("oldest records = %+v, want the first maintain", oldest)
 	}
 }
+
+// TestOwnershipEvidence__IdempotentByObjectUID covers KOSD-C-139: replaying the
+// confirmed ownership write after a restart keeps exactly one successful
+// record keyed by the object UID, with the original immutable account ID.
+func TestOwnershipEvidence__IdempotentByObjectUID(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, OpenOptions{Path: t.TempDir() + "/kos.db"})
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	moment := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	entry := AuditEntry{
+		Actor:           "owner",
+		ActorAccountID:  "11111111-1111-4111-8111-111111111111",
+		Executor:        "kos-extension-writer",
+		Object:          "desktop.kos.tsic.top/desktopentries/apps/entry-a",
+		Verb:            DesktopEntryOwnerRecorded,
+		Result:          controlplane.ResultAccepted,
+		Source:          controlplane.SourceAPI,
+		Extension:       "kos-dashboard",
+		ObjectUID:       "uid-entry-a",
+		ObjectGroup:     "desktop.kos.tsic.top",
+		ObjectResource:  "desktopentries",
+		ObjectNamespace: "apps",
+		ObjectName:      "entry-a",
+		OccurredAt:      moment,
+	}
+	if err := store.AppendOwnershipEvidence(ctx, entry); err != nil {
+		t.Fatalf("append ownership evidence: %v", err)
+	}
+	replay := entry
+	replay.OccurredAt = moment.Add(time.Minute)
+	if err := store.AppendOwnershipEvidence(ctx, replay); err != nil {
+		t.Fatalf("replay ownership evidence: %v", err)
+	}
+
+	records, err := store.OwnershipEvidence(ctx, "uid-entry-a")
+	if err != nil {
+		t.Fatalf("read ownership evidence: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("ownership evidence = %+v, want exactly one record", records)
+	}
+	record := records[0]
+	if record.Actor != "owner" ||
+		record.ActorAccountID != "11111111-1111-4111-8111-111111111111" ||
+		record.ObjectUID != "uid-entry-a" || record.Verb != DesktopEntryOwnerRecorded ||
+		record.Result != controlplane.ResultAccepted {
+		t.Fatalf("ownership evidence = %+v, want the original accepted account/UID binding", record)
+	}
+
+	if err := store.AppendOwnershipEvidence(ctx, AuditEntry{
+		Actor: "other", ActorAccountID: "22222222-2222-4222-8222-222222222222",
+		Object: entry.Object, Verb: DesktopEntryOwnerRecorded, Result: controlplane.ResultAccepted,
+		Source: controlplane.SourceAPI, Extension: "kos-dashboard", ObjectUID: "uid-entry-b",
+		ObjectGroup: entry.ObjectGroup, ObjectResource: entry.ObjectResource,
+		ObjectNamespace: entry.ObjectNamespace, ObjectName: "entry-b", OccurredAt: moment,
+	}); err != nil {
+		t.Fatalf("append separate ownership evidence: %v", err)
+	}
+	records, err = store.OwnershipEvidence(ctx, "uid-entry-a")
+	if err != nil || len(records) != 1 {
+		t.Fatalf("ownership evidence for uid-entry-a = (%+v, %v), want still one", records, err)
+	}
+}

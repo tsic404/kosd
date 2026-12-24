@@ -35,14 +35,82 @@ func (t AuditTrail) Record(ctx context.Context, record controlplane.AuditRecord)
 		return errors.New("identity: an audit trail needs a store")
 	}
 	return t.Store.AppendAudit(ctx, AuditEntry{
-		Actor:      record.Actor,
-		Object:     record.Object.String(),
-		Verb:       record.Verb,
-		Result:     record.Result,
-		Source:     record.Source,
-		Extension:  record.Extension,
-		OccurredAt: record.OccurredAt,
+		Actor:           record.Actor,
+		ActorAccountID:  record.ActorAccountID,
+		Executor:        record.Executor,
+		Object:          record.Object.String(),
+		ObjectUID:       record.ObjectUID,
+		ObjectGroup:     record.ObjectGroup,
+		ObjectResource:  record.ObjectResource,
+		ObjectNamespace: record.ObjectNamespace,
+		ObjectName:      record.ObjectName,
+		Verb:            record.Verb,
+		Result:          record.Result,
+		Source:          record.Source,
+		Extension:       record.Extension,
+		OccurredAt:      record.OccurredAt,
 	})
+}
+
+// RecordOwnership appends one confirmed formal DesktopEntry ownership record
+// (KOSD-C-139). The record carries the actor, immutable account ID, executor
+// and the storage-assigned object UID. Replaying the same confirmed write is
+// idempotent: the unique object UID keeps one evidence record while audit
+// stays append-only.
+func (t AuditTrail) RecordOwnership(ctx context.Context, record controlplane.AuditRecord) error {
+	if t.Store == nil {
+		return errors.New("identity: an audit trail needs a store")
+	}
+	record.Verb = DesktopEntryOwnerRecorded
+	record.Result = controlplane.ResultAccepted
+	return t.Store.AppendOwnershipEvidence(ctx, AuditEntry{
+		Actor:           record.Actor,
+		ActorAccountID:  record.ActorAccountID,
+		Executor:        record.Executor,
+		Object:          record.Object.String(),
+		ObjectUID:       record.ObjectUID,
+		ObjectGroup:     record.ObjectGroup,
+		ObjectResource:  record.ObjectResource,
+		ObjectNamespace: record.ObjectNamespace,
+		ObjectName:      record.ObjectName,
+		Verb:            record.Verb,
+		Result:          record.Result,
+		Source:          record.Source,
+		Extension:       record.Extension,
+		OccurredAt:      record.OccurredAt,
+	})
+}
+
+// OwnershipEvidence reads the confirmed formal DesktopEntry ownership records
+// of one storage-assigned UID so the recovery path can verify evidence before
+// settling the admitted write (KOSD-C-139).
+func (t AuditTrail) OwnershipEvidence(ctx context.Context, uid string) ([]controlplane.AuditRecord, error) {
+	if t.Store == nil {
+		return nil, errors.New("identity: an audit trail needs a store")
+	}
+	entries, err := t.Store.OwnershipEvidence(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	records := make([]controlplane.AuditRecord, 0, len(entries))
+	for _, entry := range entries {
+		records = append(records, controlplane.AuditRecord{
+			Actor:           entry.Actor,
+			ActorAccountID:  entry.ActorAccountID,
+			Executor:        entry.Executor,
+			ObjectUID:       entry.ObjectUID,
+			ObjectGroup:     entry.ObjectGroup,
+			ObjectResource:  entry.ObjectResource,
+			ObjectNamespace: entry.ObjectNamespace,
+			ObjectName:      entry.ObjectName,
+			Verb:            entry.Verb,
+			Result:          entry.Result,
+			Source:          entry.Source,
+			Extension:       entry.Extension,
+			OccurredAt:      entry.OccurredAt,
+		})
+	}
+	return records, nil
 }
 
 // Audit vocabulary of an account write (C-14).

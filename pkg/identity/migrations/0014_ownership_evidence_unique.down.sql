@@ -1,0 +1,1 @@
+DROP INDEX audit_desktop_entry_owner_unique;

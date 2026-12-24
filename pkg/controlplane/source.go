@@ -7,6 +7,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 )
 
@@ -16,6 +17,16 @@ type ObservedObject struct {
 	Object map[string]any
 	// ObservedAt is when the source observed it.
 	ObservedAt time.Time
+}
+
+// GetUID returns the stored object's UID.
+func (o ObservedObject) GetUID() types.UID {
+	return types.UID(textIn(o.Object, "metadata", "uid"))
+}
+
+// GetResourceVersion returns the stored object's resource version.
+func (o ObservedObject) GetResourceVersion() string {
+	return textIn(o.Object, "metadata", "resourceVersion")
 }
 
 // ObjectSource reads domain objects for the projection path. Each read reports

@@ -2,7 +2,9 @@ package identity
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -22,6 +24,9 @@ import (
 type User struct {
 	// ID is the internal identity; sessions and preferences reference it.
 	ID string
+	// AccountID is the immutable canonical lowercase UUID this account holds
+	// for its lifetime (KOSD-C-139).
+	AccountID string
 	// Username is the login name and the name audit carries.
 	Username string
 	// Role is the account's current role (C-59); it is read per request.
@@ -42,6 +47,9 @@ type User struct {
 type SessionRecord struct {
 	// TokenHash is the stored form of the bearer token.
 	TokenHash string
+	// CookieHash is the stored form of the original console cookie; empty
+	// keeps the session bearer-only (KOSD-C-136).
+	CookieHash string
 	// UserID is the account the session belongs to.
 	UserID string
 	// CreatedAt is when login issued it; the absolute bound counts from here.
@@ -60,6 +68,8 @@ type StoredSession struct {
 	TokenHash string
 	// UserID is the account identity.
 	UserID string
+	// AccountID is the account's immutable identity (KOSD-C-139).
+	AccountID string
 	// Username is the account's login name.
 	Username string
 	// Role is the account's current role, not a copy taken at login (C-63).
@@ -115,8 +125,21 @@ type PreferenceDomain struct {
 type AuditEntry struct {
 	// Actor is the username the write was made as.
 	Actor string
+	// ActorAccountID is the immutable account identity behind the actor.
+	ActorAccountID string
+	// Executor names the independent identity that carried out an extension
+	// write; empty for a control-plane write.
+	Executor string
 	// Object names what was written.
 	Object string
+	// ObjectUID is the storage-assigned UID of the object.
+	ObjectUID string
+	// ObjectGroup, ObjectResource, ObjectNamespace and ObjectName are the
+	// structured identity of the object.
+	ObjectGroup     string
+	ObjectResource  string
+	ObjectNamespace string
+	ObjectName      string
 	// Verb is the action.
 	Verb string
 	// Result is the outcome.
@@ -192,7 +215,70 @@ func Open(ctx context.Context, options OpenOptions) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := store.backfillAccountIDs(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
+}
+
+// DB exposes the control-plane database handle to packages that keep their
+// own records in the same database.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// backfillAccountIDs gives every account created before account IDs existed
+// one immutable canonical lowercase UUID exactly once (KOSD-C-139).
+func (s *Store) backfillAccountIDs(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT username FROM users WHERE account_id = ''`)
+	if err != nil {
+		return fmt.Errorf("identity: read accounts without an account id: %w", err)
+	}
+	var missing []string
+	for rows.Next() {
+		var username string
+		if err := rows.Scan(&username); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("identity: read account without an account id: %w", err)
+		}
+		missing = append(missing, username)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("identity: read accounts without an account id: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("identity: read accounts without an account id: %w", err)
+	}
+	for _, username := range missing {
+		id, err := newAccountID()
+		if err != nil {
+			return fmt.Errorf("identity: generate account id: %w", err)
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE users SET account_id = ? WHERE username = ? AND account_id = ''`,
+			id, username); err != nil {
+			return fmt.Errorf("identity: assign account id: %w", err)
+		}
+	}
+	// The unique index is created only after existing rows hold a real ID: the
+	// migration runs before the one-time backfill (KOSD-C-139).
+	if _, err := s.db.ExecContext(ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS users_account_id ON users(account_id)`); err != nil {
+		return fmt.Errorf("identity: index account ids: %w", err)
+	}
+	return nil
+}
+
+// newAccountID generates a canonical lowercase UUID version 4.
+func newAccountID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return hex.EncodeToString(raw[0:4]) + "-" + hex.EncodeToString(raw[4:6]) + "-" +
+		hex.EncodeToString(raw[6:8]) + "-" + hex.EncodeToString(raw[8:10]) + "-" +
+		hex.EncodeToString(raw[10:16]), nil
 }
 
 // OpenReadOnly opens an existing database without the right to change it. The
@@ -261,10 +347,16 @@ func (s *Store) CreateUser(ctx context.Context, user User) error {
 	case !errors.Is(err, sql.ErrNoRows):
 		return fmt.Errorf("identity: check login name: %w", err)
 	}
+	if user.AccountID == "" {
+		user.AccountID, err = newAccountID()
+		if err != nil {
+			return fmt.Errorf("identity: generate account id: %w", err)
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO users
-		(id, username, role, password_hash, is_disabled, must_change_password, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		user.ID, user.Username, string(user.Role), user.PasswordHash,
+		(id, account_id, username, role, password_hash, is_disabled, must_change_password, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		user.ID, user.AccountID, user.Username, string(user.Role), user.PasswordHash,
 		boolInt(user.Disabled), boolInt(user.MustChangePassword),
 		toMillis(user.CreatedAt), toMillis(user.UpdatedAt))
 	if err != nil {
@@ -464,10 +556,14 @@ func (s *Store) DeleteUser(ctx context.Context, username string) error {
 
 // CreateSession stores a session. Only the token hash is written (C-63).
 func (s *Store) CreateSession(ctx context.Context, record SessionRecord) error {
+	var cookie any
+	if record.CookieHash != "" {
+		cookie = record.CookieHash
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions
-		(token_hash, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		record.TokenHash, record.UserID, toMillis(record.CreatedAt),
+		(token_hash, user_id, cookie_hash, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		record.TokenHash, record.UserID, cookie, toMillis(record.CreatedAt),
 		toMillis(record.LastSeenAt), toMillis(record.IdleExpiresAt), toMillis(record.AbsoluteExpiresAt))
 	if err != nil {
 		return fmt.Errorf("identity: insert session: %w", err)
@@ -477,11 +573,24 @@ func (s *Store) CreateSession(ctx context.Context, record SessionRecord) error {
 
 // Session reads one session with its account's current role and state.
 func (s *Store) Session(ctx context.Context, tokenHash string) (StoredSession, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT
-		s.token_hash, s.user_id, u.username, u.role, u.is_disabled, u.must_change_password,
-		s.created_at, s.last_seen_at, s.idle_expires_at, s.absolute_expires_at
-		FROM sessions s JOIN users u ON u.id = s.user_id
-		WHERE s.token_hash = ?`, tokenHash)
+	return scanStoredSession(s.db.QueryRowContext(ctx, sessionColumns+` WHERE s.token_hash = ?`, tokenHash))
+}
+
+// SessionByCookie reads the session an original console cookie names
+// (KOSD-C-136). The cookie is a second reference to the same session, never a
+// second session.
+func (s *Store) SessionByCookie(ctx context.Context, cookieHash string) (StoredSession, error) {
+	return scanStoredSession(s.db.QueryRowContext(ctx, sessionColumns+` WHERE s.cookie_hash = ?`, cookieHash))
+}
+
+// sessionColumns is the joined projection one stored session reads.
+const sessionColumns = `SELECT
+	s.token_hash, s.user_id, u.account_id, u.username, u.role, u.is_disabled, u.must_change_password,
+	s.created_at, s.last_seen_at, s.idle_expires_at, s.absolute_expires_at
+	FROM sessions s JOIN users u ON u.id = s.user_id`
+
+// scanStoredSession reads one joined session row.
+func scanStoredSession(row rowScanner) (StoredSession, error) {
 	var (
 		stored      StoredSession
 		role        string
@@ -492,7 +601,7 @@ func (s *Store) Session(ctx context.Context, tokenHash string) (StoredSession, e
 		idleExpires int64
 		absolute    int64
 	)
-	err := row.Scan(&stored.TokenHash, &stored.UserID, &stored.Username, &role, &disabled, &mustChange,
+	err := row.Scan(&stored.TokenHash, &stored.UserID, &stored.AccountID, &stored.Username, &role, &disabled, &mustChange,
 		&createdAt, &lastSeenAt, &idleExpires, &absolute)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredSession{}, ErrNotFound
@@ -799,11 +908,34 @@ func (s *Store) SetSettingValue(ctx context.Context, scope, target, identifier, 
 // AppendAudit stores one audit record (C-14). The table rejects updates and
 // deletes, so this is the only write it accepts.
 func (s *Store) AppendAudit(ctx context.Context, entry AuditEntry) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO audit (actor, object, verb, result, source, extension, occurred_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		entry.Actor, entry.Object, entry.Verb, entry.Result, entry.Source, entry.Extension, toMillis(entry.OccurredAt))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO audit
+		(actor, object, verb, result, source, extension, occurred_at,
+		 executor, actor_account_id, object_uid, object_group, object_resource, object_namespace, object_name)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.Actor, entry.Object, entry.Verb, entry.Result, entry.Source, entry.Extension, toMillis(entry.OccurredAt),
+		entry.Executor, entry.ActorAccountID, entry.ObjectUID, entry.ObjectGroup, entry.ObjectResource,
+		entry.ObjectNamespace, entry.ObjectName)
 	if err != nil {
 		return fmt.Errorf("identity: append audit: %w", err)
+	}
+	return nil
+}
+
+// AppendOwnershipEvidence appends one confirmed DesktopEntry ownership record
+// idempotently. The partial unique index on object_uid for the ownership verb
+// keeps exactly one successful evidence row per object while audit remains
+// append-only (KOSD-C-139).
+func (s *Store) AppendOwnershipEvidence(ctx context.Context, entry AuditEntry) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO audit
+		(actor, object, verb, result, source, extension, occurred_at,
+		 executor, actor_account_id, object_uid, object_group, object_resource, object_namespace, object_name)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT DO NOTHING`,
+		entry.Actor, entry.Object, entry.Verb, entry.Result, entry.Source, entry.Extension, toMillis(entry.OccurredAt),
+		entry.Executor, entry.ActorAccountID, entry.ObjectUID, entry.ObjectGroup, entry.ObjectResource,
+		entry.ObjectNamespace, entry.ObjectName)
+	if err != nil {
+		return fmt.Errorf("identity: append ownership evidence: %w", err)
 	}
 	return nil
 }
@@ -849,13 +981,35 @@ func (s *Store) RecentAuditEntriesForObject(ctx context.Context, object string, 
 	return scanAuditEntries(rows, limit)
 }
 
+// OwnershipEvidence reads the successful DesktopEntry ownership records for
+// one storage-assigned UID (KOSD-C-139). The UID is the only association: a
+// name, current account or component install never substitutes for it.
+func (s *Store) OwnershipEvidence(ctx context.Context, uid string) ([]AuditEntry, error) {
+	if uid == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		auditColumns+` WHERE object_uid = ? AND verb = ? AND result = ? ORDER BY id`,
+		uid, DesktopEntryOwnerRecorded, controlplane.ResultAccepted)
+	if err != nil {
+		return nil, fmt.Errorf("identity: read ownership evidence: %w", err)
+	}
+	defer rows.Close()
+	return scanAuditEntries(rows, 16)
+}
+
+// DesktopEntryOwnerRecorded is the audit verb of a confirmed formal
+// DesktopEntry ownership write (KOSD-C-139).
+const DesktopEntryOwnerRecorded = "desktop_entry_owner_recorded"
+
 // placeholdersFor renders one IN list of n bound values.
 func placeholdersFor(values []string) string {
 	return strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")
 }
 
 // auditColumns is the column order scanAuditEntry expects.
-const auditColumns = `SELECT actor, object, verb, result, source, extension, occurred_at FROM audit`
+const auditColumns = `SELECT actor, object, verb, result, source, extension, occurred_at,
+	executor, actor_account_id, object_uid, object_group, object_resource, object_namespace, object_name FROM audit`
 
 // scanAuditEntries reads one audit result set in the order its query returned.
 func scanAuditEntries(rows *sql.Rows, limit int) ([]AuditEntry, error) {
@@ -865,7 +1019,9 @@ func scanAuditEntries(rows *sql.Rows, limit int) ([]AuditEntry, error) {
 			entry      AuditEntry
 			occurredAt int64
 		)
-		if err := rows.Scan(&entry.Actor, &entry.Object, &entry.Verb, &entry.Result, &entry.Source, &entry.Extension, &occurredAt); err != nil {
+		if err := rows.Scan(&entry.Actor, &entry.Object, &entry.Verb, &entry.Result, &entry.Source, &entry.Extension, &occurredAt,
+			&entry.Executor, &entry.ActorAccountID, &entry.ObjectUID, &entry.ObjectGroup, &entry.ObjectResource,
+			&entry.ObjectNamespace, &entry.ObjectName); err != nil {
 			return nil, fmt.Errorf("identity: read audit: %w", err)
 		}
 		entry.OccurredAt = fromMillis(occurredAt)
@@ -888,7 +1044,7 @@ func (s *Store) ExportTo(ctx context.Context, path string) error {
 }
 
 // userColumns is the column order scanUser expects.
-const userColumns = `SELECT id, username, role, password_hash, is_disabled, must_change_password, created_at, updated_at FROM users`
+const userColumns = `SELECT id, account_id, username, role, password_hash, is_disabled, must_change_password, created_at, updated_at FROM users`
 
 // rowScanner is what both sql.Row and sql.Rows offer one result.
 type rowScanner interface {
@@ -905,7 +1061,7 @@ func scanUser(row rowScanner) (User, error) {
 		createdAt  int64
 		updatedAt  int64
 	)
-	err := row.Scan(&user.ID, &user.Username, &role, &user.PasswordHash, &disabled, &mustChange, &createdAt, &updatedAt)
+	err := row.Scan(&user.ID, &user.AccountID, &user.Username, &role, &user.PasswordHash, &disabled, &mustChange, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}

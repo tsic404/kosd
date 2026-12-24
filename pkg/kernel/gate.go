@@ -6,6 +6,7 @@ import (
 	"github.com/tsic404/kosd/pkg/access"
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/identity"
+	"github.com/tsic404/kosd/pkg/legacyremoval"
 	"github.com/tsic404/kosd/pkg/pages"
 )
 
@@ -27,6 +28,10 @@ type Gate struct {
 	Domain *controlplane.Server
 	// Pages refuses write methods on the page read routes ahead of the gate.
 	Pages *pages.API
+	// LegacyRemoval is the KOSD-C-104 trusted entry. It authenticates the
+	// original console session cookie itself and must sit ahead of the bearer
+	// account gate (KOSD-C-132, KOSD-C-136).
+	LegacyRemoval http.Handler
 	// Next is the handler the account gate falls through to: the product
 	// surfaces and the domain API.
 	Next http.Handler
@@ -44,6 +49,12 @@ func (g Gate) Handler() http.Handler {
 	// accept, so they sit ahead of the console gate (KOSD-C-91).
 	root.Handle("POST /api/v1/terminal/sessions/{sessionId}/attach", g.Domain.TerminalPublicHandler())
 	root.Handle("POST /api/v1/terminal/sessions/{sessionId}/input", g.Domain.TerminalPublicHandler())
+	if g.LegacyRemoval != nil {
+		root.Handle(legacyremoval.SelectionsPath, g.LegacyRemoval)
+		root.Handle(legacyremoval.ExchangePath, g.LegacyRemoval)
+		root.Handle(legacyremoval.RequestsPath, g.LegacyRemoval)
+		root.Handle(legacyremoval.RequestPrefix, g.LegacyRemoval)
+	}
 	root.Handle("/", g.Pages.RefuseWrites(accountsAPI))
 	return root
 }

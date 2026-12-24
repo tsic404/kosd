@@ -136,7 +136,7 @@ func openProjectionTokenServer(t *testing.T, api *API) *httptest.Server {
 	}
 	for username, role := range users {
 		if err := store.CreateUser(ctx, identity.User{
-			ID: "user-" + username, Username: username, Role: role,
+			ID: "user-" + username, AccountID: "account-" + username, Username: username, Role: role,
 			PasswordHash: "digest", CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
 			t.Fatalf("seed the %s account: %v", username, err)

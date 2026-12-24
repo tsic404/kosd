@@ -166,6 +166,41 @@ func TestBuildPlanWithoutScopeDeletesNothing(t *testing.T) {
 	}
 }
 
+// TestPlanDeletesIncludesOwnedDesktopEntries covers KOSD-C-105/C-13: an owned
+// DesktopEntry omitted from a scoped desired set is part of the delete plan.
+func TestPlanDeletesIncludesOwnedDesktopEntries(t *testing.T) {
+	server := planServer(
+		map[string]any{
+			"apiVersion": "desktop.kos.tsic.top/v1",
+			"kind":       "DesktopEntry",
+			"metadata": map[string]any{
+				"name": "entry-old", "namespace": "kos-system",
+				"labels": map[string]any{markers.OwnerUID: "install-1"},
+			},
+			"spec": map[string]any{},
+		},
+		object("SystemComponent", "", "kept", map[string]any{markers.OwnerUID: "install-1"}, nil),
+	)
+	server.extensions = extensionKinds{
+		{Group: "desktop.kos.tsic.top", Kind: "DesktopEntry"}: {
+			Versions: []string{"v1"}, Resource: "desktopentries", Namespaced: true,
+		},
+	}
+
+	plan, _, _, failure := server.buildPlan(context.Background(), context.Background(), VerbPlan, SetRequest{
+		Scope: &Scope{OwnerUID: "install-1"},
+		Objects: []map[string]any{
+			object("SystemComponent", "", "kept", map[string]any{markers.OwnerUID: "install-1"}, nil),
+		},
+	})
+	if failure != nil {
+		t.Fatalf("build plan: %v", failure)
+	}
+	if len(plan.Delete) != 1 || plan.Delete[0].Ref.Kind != "DesktopEntry" || plan.Delete[0].Ref.Name != "entry-old" {
+		t.Fatalf("delete = %+v, want the owned DesktopEntry", plan.Delete)
+	}
+}
+
 // TestBuildPlanRejectsDuplicatesAndEmptySets checks the request bounds.
 func TestBuildPlanRejectsDuplicatesAndEmptySets(t *testing.T) {
 	server := planServer()

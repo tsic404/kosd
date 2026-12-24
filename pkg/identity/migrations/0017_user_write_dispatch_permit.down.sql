@@ -1,0 +1,4 @@
+DROP INDEX IF EXISTS legacy_removal_admitted_writes_write_id;
+
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN dispatch_generation;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN failure_dispatch_generation;

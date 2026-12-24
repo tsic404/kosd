@@ -1,0 +1,17 @@
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN cleanup_dispatch_generation;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN cleanup_write_id;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN cleanup_state;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN prepare_failure_message;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN prepare_failure_code;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN prepare_refused;
+
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN updated_at;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN failure_requires_user_action;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN failure_retryable;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN failure_side_effects;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN failure_stage;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN failure_message;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN failure_code;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN failure_status;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN publish_blocked;
+ALTER TABLE legacy_removal_admitted_batches DROP COLUMN state;

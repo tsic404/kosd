@@ -58,6 +58,9 @@ const (
 type Session struct {
 	// Username is the account's login name.
 	Username string
+	// AccountID is the immutable account identity bound to this session
+	// (KOSD-C-139). It is never serialized into a public response.
+	AccountID string
 	// Role is the account's current role.
 	Role write.Role
 	// MustChangePassword marks a one-time password still in use.
@@ -108,6 +111,9 @@ type Account struct {
 type Login struct {
 	// Token is the bearer token; it is returned once and never stored in clear.
 	Token string
+	// Cookie is the original console session cookie value when the console
+	// origin is configured (KOSD-C-136); empty otherwise.
+	Cookie string
 	// Session is the identity the token now carries.
 	Session Session
 }
@@ -171,31 +177,36 @@ type Config struct {
 	// away, so a sign-out and a disabled or removed account cannot leave a
 	// window's token usable (KOSD-C-75).
 	AppTokens *AppTokens
+	// ConsoleSessions issues the original console session cookie on login
+	// when KOSD_CONSOLE_ORIGIN is configured (KOSD-C-136).
+	ConsoleSessions bool
 }
 
 // Service is the account and session layer of the control plane (C-63).
 type Service struct {
-	store       *Store
-	now         func() time.Time
-	log         *slog.Logger
-	owned       OwnedObjects
-	preferences PreferenceSchemas
-	auditor     controlplane.Auditor
-	cache       *sessionCache
-	appTokens   *AppTokens
+	store           *Store
+	now             func() time.Time
+	log             *slog.Logger
+	owned           OwnedObjects
+	preferences     PreferenceSchemas
+	auditor         controlplane.Auditor
+	cache           *sessionCache
+	appTokens       *AppTokens
+	consoleSessions bool
 }
 
 // New builds the service over a store.
 func New(store *Store, config Config) *Service {
 	service := &Service{
-		store:       store,
-		now:         config.Now,
-		log:         config.Log,
-		owned:       config.Owned,
-		preferences: config.Preferences,
-		auditor:     config.Auditor,
-		appTokens:   config.AppTokens,
-		cache:       newSessionCache(),
+		store:           store,
+		now:             config.Now,
+		log:             config.Log,
+		owned:           config.Owned,
+		preferences:     config.Preferences,
+		auditor:         config.Auditor,
+		appTokens:       config.AppTokens,
+		cache:           newSessionCache(),
+		consoleSessions: config.ConsoleSessions,
 	}
 	if service.now == nil {
 		service.now = time.Now
@@ -273,12 +284,23 @@ func (s *Service) startSession(ctx context.Context, user User, now time.Time) (L
 		IdleExpiresAt:     idle,
 		AbsoluteExpiresAt: absolute,
 	}
+	cookie := ""
+	if s.consoleSessions {
+		value, hash, err := newConsoleCookie()
+		if err != nil {
+			s.log.Error("issue console session cookie", "error", err)
+			return Login{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		cookie = value
+		record.CookieHash = hash
+	}
 	if err := s.store.CreateSession(ctx, record); err != nil {
 		return Login{}, s.storeFailure("create session", err)
 	}
 	session := sessionFrom(StoredSession{
 		TokenHash:          record.TokenHash,
 		UserID:             user.ID,
+		AccountID:          user.AccountID,
 		Username:           user.Username,
 		Role:               user.Role,
 		Disabled:           user.Disabled,
@@ -289,8 +311,50 @@ func (s *Service) startSession(ctx context.Context, user User, now time.Time) (L
 		AbsoluteExpiresAt:  record.AbsoluteExpiresAt,
 	}, now)
 	s.cache.put(record.TokenHash, session)
-	return Login{Token: token, Session: session}, nil
+	return Login{Token: token, Cookie: cookie, Session: session}, nil
 }
+
+// AuthenticateCookie resolves the original console session cookie to the same
+// KOSD-C-63 session its bearer token names (KOSD-C-136). The value is not a
+// bearer token: only its stored hash is looked up, and a malformed, duplicate,
+// unknown, expired or revoked reference is unauthenticated.
+func (s *Service) AuthenticateCookie(ctx context.Context, value string) (Session, error) {
+	hash, ok := consoleCookieHash(value)
+	if !ok {
+		return Session{}, ErrUnauthenticated
+	}
+	now := s.now()
+	stored, err := s.store.SessionByCookie(ctx, hash)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return Session{}, ErrUnauthenticated
+		}
+		return Session{}, s.storeFailure("read cookie session", err)
+	}
+	if stored.Disabled || !now.Before(stored.IdleExpiresAt) || !now.Before(stored.AbsoluteExpiresAt) {
+		if err := s.store.DeleteSession(ctx, stored.TokenHash); err != nil {
+			s.log.Warn("delete unusable cookie session", "error", err)
+		}
+		s.cache.remove(stored.TokenHash)
+		return Session{}, ErrUnauthenticated
+	}
+	idle := now.Add(SessionIdleTimeout)
+	if idle.After(stored.AbsoluteExpiresAt) {
+		idle = stored.AbsoluteExpiresAt
+	}
+	if err := s.store.TouchSession(ctx, stored.TokenHash, now, idle); err != nil {
+		s.log.Warn("cookie session touch failed", "error", err)
+		session := sessionFrom(stored, now)
+		session.Degraded = true
+		return session, nil
+	}
+	stored.LastSeenAt = now
+	stored.IdleExpiresAt = idle
+	return sessionFrom(stored, now), nil
+}
+
+// ConsoleSessions reports whether login issues the console cookie.
+func (s *Service) ConsoleSessions() bool { return s.consoleSessions }
 
 // Authenticate resolves a bearer token. The account's role and state are read
 // from the database on every request, so a role change applies to the next
@@ -487,8 +551,14 @@ func (s *Service) CreateAccount(ctx context.Context, actor Session, input NewAcc
 		return CreatedAccount{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	now := s.now()
+	accountID, err := newAccountID()
+	if err != nil {
+		s.log.Error("generate account id", "error", err)
+		return CreatedAccount{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
 	user := User{
 		ID:                 id,
+		AccountID:          accountID,
 		Username:           input.Username,
 		Role:               input.Role,
 		PasswordHash:       digest,
@@ -632,8 +702,14 @@ func (s *Service) bootstrapOwner(ctx context.Context, username string, reveal bo
 		return Bootstrap{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	now := s.now()
+	accountID, err := newAccountID()
+	if err != nil {
+		s.log.Error("generate account id", "error", err)
+		return Bootstrap{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
 	user := User{
 		ID:                 id,
+		AccountID:          accountID,
 		Username:           username,
 		Role:               write.RoleOwner,
 		PasswordHash:       digest,
@@ -801,6 +877,7 @@ func sessionFrom(stored StoredSession, now time.Time) Session {
 	}
 	return Session{
 		Username:           stored.Username,
+		AccountID:          stored.AccountID,
 		Role:               stored.Role,
 		MustChangePassword: stored.MustChangePassword,
 		ExpiresAt:          effective,

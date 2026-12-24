@@ -71,8 +71,19 @@ func RecordableName(name string) bool {
 type AuditRecord struct {
 	// Actor names the principal the write is attributed to.
 	Actor string `json:"actor"`
+	// ActorAccountID is the immutable account identity behind the actor
+	// (KOSD-C-139).
+	ActorAccountID string `json:"actorAccountId,omitempty"`
 	// Object is the object the write concerns.
 	Object ObjectRef `json:"object"`
+	// ObjectUID is the storage-assigned UID of the object.
+	ObjectUID string `json:"objectUID,omitempty"`
+	// ObjectGroup, ObjectResource, ObjectNamespace and ObjectName carry the
+	// structured object identity for ownership evidence (KOSD-C-139).
+	ObjectGroup     string `json:"objectGroup,omitempty"`
+	ObjectResource  string `json:"objectResource,omitempty"`
+	ObjectNamespace string `json:"objectNamespace,omitempty"`
+	ObjectName      string `json:"objectName,omitempty"`
 	// Verb is the operation the write performed; application lifecycle actions
 	// use stop, start, restart and scale.
 	Verb string `json:"verb"`

@@ -82,6 +82,9 @@ type Warning struct {
 // PlannedObject is one object a plan creates or deletes.
 type PlannedObject struct {
 	Ref ObjectRef `json:"ref"`
+	// ResultPath is the opaque readback reference of a placeholder-free write
+	// (KOSD-C-105); placeholder creates omit it.
+	ResultPath string `json:"resultPath,omitempty"`
 	// objectType is the class the object belongs to; a plan answer does not
 	// carry it, the execution uses it.
 	objectType ObjectType
@@ -91,6 +94,9 @@ type PlannedObject struct {
 type PlannedUpdate struct {
 	Ref     ObjectRef `json:"ref"`
 	Changes []Change  `json:"changes"`
+	// ResultPath is the placeholder-free update's opaque readback reference
+	// (KOSD-C-105).
+	ResultPath string `json:"resultPath,omitempty"`
 }
 
 // Plan is the answer to a plan request: the three deviation classes, a rendered
@@ -123,7 +129,15 @@ type SetRequest struct {
 // (C-59), and ctx carries the reads: a caller that outlives its client — an
 // accepted apply, C-12 — passes a context of its own for those.
 func (s *Server) buildPlan(ctx context.Context, judge context.Context, verb Verb, request SetRequest) (*Plan, []desiredObject, map[string]Grant, *Error) {
-	if len(request.Objects) == 0 {
+	return s.buildPlanWith(ctx, judge, verb, request, false)
+}
+
+// buildPlanWith is buildPlan with the choice to accept an empty desired set.
+// A retried accepted set whose every object already has an admitted write has
+// no new objects to plan, but still returns the original plan entries
+// (KOSD-C-12).
+func (s *Server) buildPlanWith(ctx context.Context, judge context.Context, verb Verb, request SetRequest, allowEmpty bool) (*Plan, []desiredObject, map[string]Grant, *Error) {
+	if len(request.Objects) == 0 && !allowEmpty {
 		return nil, nil, nil, invalidField("请求必须至少给出一个对象")
 	}
 	if len(request.Objects) > maxSetObjects {
@@ -329,15 +343,30 @@ func (s *Server) planDeletes(ctx context.Context, judge context.Context, verb Ve
 		return 0, nil
 	}
 	retained := 0
+	types := make([]ObjectType, 0, len(api.Kinds())+1)
 	for _, kind := range api.Kinds() {
 		objectType, known := kernelType(kind)
 		if !known {
 			continue
 		}
+		types = append(types, objectType)
+	}
+	if s.extensions != nil {
+		if class, ok := s.extensions.ObjectClass(DesktopEntryEvidenceGroup, DesktopEntryEvidenceKind); ok && len(class.Versions) > 0 {
+			types = append(types, ObjectType{
+				Group: DesktopEntryEvidenceGroup, Version: class.Versions[0],
+				Kind: DesktopEntryEvidenceKind, Resource: class.Resource, Namespaced: class.Namespaced,
+			})
+		}
+	}
+	for _, objectType := range types {
+		kind := objectType.Kind
 		observed, err := s.source.List(ctx, objectType, "")
 		if err != nil {
 			s.log.Error("plan read failed", "kind", kind, "error", err)
-			return 0, internal(StagePlan, "读取 "+kind+" 失败").about(kernelRef(kind, "", ""))
+			return 0, internal(StagePlan, "读取 "+kind+" 失败").about(ObjectRef{
+				Group: objectType.Group, Kind: kind, Namespace: "", Name: "",
+			})
 		}
 		for _, item := range observed {
 			if text(labelOf(item.Object, markers.OwnerUID)) != scope.OwnerUID {
@@ -628,10 +657,20 @@ func planIdentity(desired []desiredObject) string {
 // reference, then materializes it once the reference basis still holds. A refused
 // object keeps its placeholder with the failure condition and reason, and never
 // carries the reference (C-13, C-97).
-func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObject, grants map[string]Grant) {
+func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObject, grants map[string]Grant, leaseMaps ...map[string]UserWriteLease) {
+	var leases map[string]UserWriteLease
+	if len(leaseMaps) > 0 {
+		leases = leaseMaps[0]
+	}
 	byRef := make(map[string]desiredObject, len(desired))
 	for _, object := range desired {
 		byRef[object.Ref.String()] = object
+	}
+	leaseFor := func(ref ObjectRef) UserWriteLease {
+		if leases == nil {
+			return nil
+		}
+		return leases[ref.String()]
 	}
 	// The placeholder each accepted create took, so only that object's own
 	// staging state is turned into the desired object (C-05, C-13).
@@ -639,10 +678,27 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 	staged := make(map[string]types.UID, len(plan.Create))
 	for _, planned := range plan.Create {
 		object := byRef[planned.Ref.String()]
+		lease := leaseFor(object.Ref)
+		objectCtx := withUserWriteLease(ctx, lease)
 		if object.Type.IsKernel() {
 			continue
 		}
-		uid, failure := s.stagePlaceholder(ctx, object, identity)
+		if lease != nil {
+			record, found, readErr := lease.Current(objectCtx)
+			if readErr != nil || !found {
+				s.log.Error("read the admitted create stage", "object", object.Ref.String(), "error", readErr)
+				continue
+			}
+			if record.FinishedAt != nil || record.Stage != UserWriteStagePlaceholderIntent {
+				if record.PlaceholderUID != "" {
+					staged[object.Ref.String()] = types.UID(record.PlaceholderUID)
+				}
+				continue
+			}
+			grant := grants[planned.Ref.String()]
+			objectCtx = withUserWriteStageMeta(objectCtx, stageMetaForGrant(identity, grant))
+		}
+		uid, failure := s.stagePlaceholder(objectCtx, object, identity)
 		if failure != nil {
 			s.log.Error("stage the accepted object", "object", object.Ref.String(), "error", failure.Message)
 			continue
@@ -651,8 +707,13 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 	}
 	for _, planned := range plan.Create {
 		object := byRef[planned.Ref.String()]
+		lease := leaseFor(object.Ref)
+		objectCtx := withUserWriteLease(ctx, lease)
 		grant := grants[planned.Ref.String()]
 		actor := s.actorOfGrant(ctx, grant)
+		if lease != nil {
+			objectCtx = withUserWriteStageMeta(objectCtx, stageMetaForGrant(identity, grant))
+		}
 		if object.Type.IsKernel() {
 			// The decision judged these references; the objects must still
 			// support it. A volume whose owner moved, or one that appeared
@@ -677,12 +738,31 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
 				continue
 			}
-			if failure := s.create(ctx, object); failure != nil {
+			uid, created, failure := s.createTracked(objectCtx, object)
+			if failure != nil {
 				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
 				continue
 			}
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultAccepted)
+			if created {
+				s.recordDesktopEntryOwnership(ctx, actor, grant, object, string(uid))
+			}
 			continue
+		}
+		if lease != nil {
+			record, found, readErr := lease.Current(objectCtx)
+			if readErr == nil && found && (record.FinishedAt != nil || record.Stage == UserWriteStageFailedConfirmed) {
+				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultAccepted)
+				continue
+			}
+			if readErr == nil && found && (record.Stage == UserWriteStageFormalizationIntent ||
+				record.Stage == UserWriteStageFormalizationConfirmed || record.Stage == UserWriteStageOwnershipConfirmed) {
+				if _, err := s.settleSuccessfulUserWrite(objectCtx, lease, firstNonEmpty(record.ResultUID, record.PlaceholderUID)); err != nil {
+					s.log.Error("settle admitted create ownership evidence", "object", object.Ref.String(), "error", err)
+				}
+				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultAccepted)
+				continue
+			}
 		}
 		uid, ok := staged[object.Ref.String()]
 		if !ok {
@@ -695,28 +775,51 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 		// again at the write: an accepted write does not land on a stale basis
 		// (C-97).
 		if failure := s.judgeReferences(ctx, object.Object, nil); failure != nil {
-			s.recordFailure(ctx, object, uid, failure)
+			if lease != nil && failure.SideEffects != SideEffectsUnknown {
+				s.failCreateAtPlaceholder(objectCtx, lease, object, failure)
+			} else {
+				s.recordFailure(ctx, object, uid, failure)
+			}
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
 			continue
 		}
-		if failure := s.materializePlaceholder(ctx, object, uid); failure != nil {
-			s.recordFailure(ctx, object, uid, failure)
+		formalUID, created, failure := s.materializePlaceholderTracked(objectCtx, object, uid)
+		if failure != nil {
+			if lease == nil {
+				s.recordFailure(ctx, object, uid, failure)
+			}
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultFailed)
 			continue
+		}
+		if lease != nil {
+			if _, err := s.settleSuccessfulUserWrite(objectCtx, lease, string(formalUID)); err != nil {
+				s.log.Error("settle admitted create ownership evidence", "object", object.Ref.String(), "error", err)
+			}
+		} else if created {
+			s.recordDesktopEntryOwnership(ctx, actor, grant, object, string(formalUID))
 		}
 		s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbCreate), ResultAccepted)
 	}
 	for _, planned := range plan.Update {
 		object := byRef[planned.Ref.String()]
+		lease := leaseFor(object.Ref)
+		objectCtx := withUserWriteLease(ctx, lease)
 		grant := grants[planned.Ref.String()]
 		actor := s.actorOfGrant(ctx, grant)
 		current, err := resourceOf(s.dynamic, object.Type, object.Ref.Namespace).Get(ctx, object.Ref.Name, metav1.GetOptions{})
 		if err != nil {
+			s.abandonUnplannedUserWrite(objectCtx, lease)
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue
 		}
+		if lease != nil {
+			meta := stageMetaForGrant(identity, grant)
+			meta.AnchorUID = string(current.GetUID())
+			meta.AnchorResourceVersion = current.GetResourceVersion()
+			objectCtx = withUserWriteStageMeta(objectCtx, meta)
+		}
 		if failure := s.judgeReferences(ctx, object.Object, current); failure != nil {
-			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.failLocalAdmittedWrite(objectCtx, lease, object, current.GetUID(), current.GetResourceVersion(), failure)
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue
 		}
@@ -730,23 +833,23 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 		// version just read.
 		decided, failure := volumeNamesOfObject(object.Object)
 		if failure != nil {
-			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.failLocalAdmittedWrite(objectCtx, lease, object, current.GetUID(), current.GetResourceVersion(), failure)
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue
 		}
 		if failure := mergeStoredApplicationVolumes(object.Object, current.Object); failure != nil {
-			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.failLocalAdmittedWrite(objectCtx, lease, object, current.GetUID(), current.GetResourceVersion(), failure)
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue
 		}
 		effective, failure := volumeNamesOfObject(object.Object)
 		if failure != nil {
-			s.recordFailure(ctx, object, current.GetUID(), failure)
+			s.failLocalAdmittedWrite(objectCtx, lease, object, current.GetUID(), current.GetResourceVersion(), failure)
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue
 		}
 		if !slices.Equal(decided, effective) {
-			s.recordFailure(ctx, object, current.GetUID(), (&Error{
+			s.failLocalAdmittedWrite(objectCtx, lease, object, current.GetUID(), current.GetResourceVersion(), (&Error{
 				Code:      CodeConflict,
 				Message:   "对象 " + object.Ref.String() + " 在计划后新增了未经判定的卷引用，需重新计划",
 				Stage:     StageApply,
@@ -761,25 +864,63 @@ func (s *Server) execute(ctx context.Context, plan *Plan, desired []desiredObjec
 		// the write instead of being lost.
 		if object.stored != nil {
 			if path, shared := firstSharedChange(object.stored.Object, object.Object.Object, current.Object); shared {
-				s.recordFailure(ctx, object, current.GetUID(), stalePlanConflict(object, path))
+				s.failLocalAdmittedWrite(objectCtx, lease, object, current.GetUID(), current.GetResourceVersion(), stalePlanConflict(object, path))
 				s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 				continue
 			}
 			object = mergeConcurrentFields(object, current)
 		}
-		if _, failure := s.updateAt(ctx, object, current, current.GetResourceVersion()); failure != nil {
-			s.recordFailure(ctx, object, current.GetUID(), failure)
+		if _, failure := s.updateAt(objectCtx, object, current, current.GetResourceVersion()); failure != nil {
+			if lease != nil {
+				s.failDispatchStage(objectCtx, lease, object, current.GetUID(), current.GetResourceVersion(), failure)
+			} else {
+				s.recordFailure(ctx, object, current.GetUID(), failure)
+			}
 			s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultFailed)
 			continue
+		}
+		if lease != nil {
+			if _, err := s.settleSuccessfulUserWrite(objectCtx, lease, string(current.GetUID())); err != nil {
+				s.log.Error("settle admitted update", "object", object.Ref.String(), "error", err)
+			}
 		}
 		s.audit(ctx, actor, grant.Extension, object.Ref, string(VerbUpdate), ResultAccepted)
 	}
 	for _, planned := range plan.Delete {
+		lease := leaseFor(planned.Ref)
+		objectCtx := withUserWriteLease(ctx, lease)
 		grant := grants[planned.Ref.String()]
 		actor := s.actorOfGrant(ctx, grant)
-		if failure := s.delete(ctx, planned.objectType, planned.Ref, ""); failure != nil {
+		current, err := s.authoritativeGet(ctx, planned.objectType, planned.Ref)
+		if apierrors.IsNotFound(err) {
+			s.abandonUnplannedUserWrite(objectCtx, lease)
+			s.audit(ctx, actor, grant.Extension, planned.Ref, string(VerbDelete), ResultAccepted)
+			continue
+		}
+		if err != nil {
+			s.abandonUnplannedUserWrite(objectCtx, lease)
 			s.audit(ctx, actor, grant.Extension, planned.Ref, string(VerbDelete), ResultFailed)
 			continue
+		}
+		if lease != nil {
+			meta := stageMetaForGrant(identity, grant)
+			meta.AnchorUID = string(current.GetUID())
+			meta.AnchorResourceVersion = current.GetResourceVersion()
+			objectCtx = withUserWriteStageMeta(objectCtx, meta)
+		}
+		if failure := s.delete(objectCtx, planned.objectType, planned.Ref, current.GetResourceVersion()); failure != nil {
+			if lease != nil {
+				s.failDispatchStage(objectCtx, lease, desiredObject{Ref: planned.Ref, Type: planned.objectType}, current.GetUID(), current.GetResourceVersion(), failure)
+			} else {
+				s.recordFailure(ctx, desiredObject{Ref: planned.Ref, Type: planned.objectType}, current.GetUID(), failure)
+			}
+			s.audit(ctx, actor, grant.Extension, planned.Ref, string(VerbDelete), ResultFailed)
+			continue
+		}
+		if lease != nil {
+			if _, err := s.settleSuccessfulUserWrite(objectCtx, lease, string(current.GetUID())); err != nil {
+				s.log.Error("settle admitted delete", "object", planned.Ref.String(), "error", err)
+			}
 		}
 		s.audit(ctx, actor, grant.Extension, planned.Ref, string(VerbDelete), ResultAccepted)
 	}

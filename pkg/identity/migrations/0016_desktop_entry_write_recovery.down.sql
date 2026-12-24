@@ -1,0 +1,11 @@
+DROP TABLE legacy_removal_admitted_batches;
+DROP INDEX legacy_removal_admitted_writes_batch;
+DROP INDEX legacy_removal_admitted_writes_binding_key;
+
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN result_resource_version;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN failure_result_id;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN batch_key;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN binding_key;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN executor;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN extension;
+ALTER TABLE legacy_removal_admitted_writes DROP COLUMN declaration;
