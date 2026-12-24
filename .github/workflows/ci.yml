@@ -12,13 +12,17 @@ on:
     branches: [main]
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded pull-request runs, but give every pushed commit its own
+  # group: on a branch a shared group keeps only one pending run, so a burst
+  # of A/B/C pushes would silently drop B and it would never publish sha-B.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -54,3 +58,138 @@ jobs:
 
       - name: Integration suite
         run: make integration
+
+  publish:
+    name: Publish image to GHCR
+    needs: check
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Publish commit or version image
+        env:
+          IMAGE: ghcr.io/tsic404/kos-control-plane
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          metadata="$RUNNER_TEMP/image-metadata.json"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            # A version tag reuses the manifest the main push already published
+            # for this commit: rebuilding would stamp a new created time and
+            # yield a different digest, while the release must equal main's.
+            tags=("$GITHUB_REF_NAME")
+            docker buildx imagetools create \
+              --prefer-index=false \
+              -t "$IMAGE:$GITHUB_REF_NAME" "$IMAGE:sha-$short_sha"
+            digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          else
+            tags=("sha-$short_sha")
+            # A commit tag is immutable: a rerun or a second dispatch of the
+            # same commit must reuse the first manifest instead of rebuilding.
+            if inspect_out="$(docker buildx imagetools inspect "$IMAGE:sha-$short_sha" --format '{{json .Manifest.Digest}}' 2>&1)"; then
+              digest="$(printf '%s' "$inspect_out" | tr -d '"\n')"
+              echo "Reusing existing $IMAGE:sha-$short_sha"
+            else
+              case "$inspect_out" in
+                *"not found"*)
+                  docker buildx build \
+                    --push \
+                    --provenance=false \
+                    -t "$IMAGE:sha-$short_sha" \
+                    --metadata-file "$metadata" \
+                    .
+                  digest="$(jq -r '."containerimage.digest" // empty' "$metadata")"
+                  ;;
+                *)
+                  printf '%s\n' "$inspect_out" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+          fi
+          if [ -z "$digest" ]; then
+            echo "::error::publish did not report a manifest digest"
+            exit 1
+          fi
+          echo "Published $IMAGE@$digest"
+          for tag in "${tags[@]}"; do
+            echo "  $IMAGE:$tag"
+          done
+          {
+            echo "### Published $IMAGE"
+            echo ""
+            echo "| tag | manifest digest |"
+            echo "| --- | --- |"
+            for tag in "${tags[@]}"; do
+              printf '| `%s` | `%s` |\n' "$tag" "$digest"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-main:
+    name: Advance main tag
+    needs: publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # This group has one pending slot and replaces pending jobs in enqueue
+    # order, not by commit age. Each run therefore reconciles main to the
+    # default-branch head at its start instead of trusting its own commit, so
+    # whichever run survives converges main to the head and can never regress.
+    concurrency:
+      group: publish-main-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Move main to the default branch head
+        env:
+          IMAGE: ghcr.io/tsic404/kos-control-plane
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          tip_short="${tip_sha:0:7}"
+          if ! inspect_out="$(docker buildx imagetools inspect "$IMAGE:sha-$tip_short" --format '{{json .Manifest.Digest}}' 2>&1)"; then
+            case "$inspect_out" in
+              *"not found"*)
+                echo "main left unchanged: default branch head $tip_short has no published sha-$tip_short yet"
+                {
+                  echo "### main tag left unchanged for $IMAGE"
+                  echo ""
+                  echo "Default branch head \`$tip_short\` has no published \`sha-$tip_short\` image yet."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              *)
+                printf '%s\n' "$inspect_out" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          tip_digest="$(printf '%s' "$inspect_out" | tr -d '"\n')"
+          docker buildx imagetools create --prefer-index=false -t "$IMAGE:main" "$IMAGE:sha-$tip_short"
+          digest="$(docker buildx imagetools inspect "$IMAGE:main" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [ -z "$digest" ] || [ "$digest" != "$tip_digest" ]; then
+            echo "::error::main digest '$digest' does not match sha-$tip_short digest '$tip_digest'"
+            exit 1
+          fi
+          echo "Published $IMAGE@$digest"
+          echo "  $IMAGE:main (from $IMAGE:sha-$tip_short, default branch head $tip_short)"
+          {
+            echo "### Published $IMAGE"
+            echo ""
+            echo "| tag | manifest digest |"
+            echo "| --- | --- |"
+            printf '| `main` | `%s` |\n' "$digest"
+            printf '\nSource: `sha-%s` (default branch head %s).\n' "$tip_short" "$tip_short"
+          } >> "$GITHUB_STEP_SUMMARY"

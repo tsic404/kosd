@@ -22,8 +22,11 @@ KOS 是运行在 Kubernetes 上的 homelab 操作系统。「kosd」有两种用
   按形态交付：已有集群与引导安装的新账号从安装输出取得一次性口令，已存在账号不再发新口令，
   只有外置控制面形态用一次性领取窗口。卸载输出六类遗留清单，救援只读。具体形态见
   [运维页](docs/operations.md#安装形态)。
-- 本仓不发布预构建二进制或镜像：仓库没有 release 制品，`pkg/install` 渲染的默认镜像
-  `ghcr.io/tsic404/kos-control-plane:v0.1.0` 需由发布方提供，匿名拉取不可用。安装由 `kosadm` 交付。
+- 本仓不发布预构建二进制。控制面镜像由 CI 在 `main` 推送时发布
+  `ghcr.io/tsic404/kos-control-plane:sha-<7 位提交>` 与 `:main`，显式推送 `v*` 标签时再改挂同名
+  版本标签；`pkg/install` 渲染的默认引用 `ghcr.io/tsic404/kos-control-plane:v0.1.0` 需要
+  `v0.1.0` 标签已发布。首次推送后还需由维护者把 GHCR 包设为 public，匿名拉取才成立；标签、
+  digest 与这一步见[发布页](docs/release.md)。安装由 `kosadm` 交付。
 - 完整行为、字段和契约见[参考页](docs/reference.md)；本页只给读者入口和最小安全操作。
 
 ## 取得与前置
@@ -203,4 +206,5 @@ C-02 的归属、放弃、释放与有效性标记见[参考页](docs/reference.
 
 ## 控制面制品
 
-镜像、部署清单、扩展包目录与健康探针见[运维页](docs/operations.md#控制面制品)。
+镜像、部署清单、扩展包目录与健康探针见[运维页](docs/operations.md#控制面制品)；镜像的 GHCR
+发布、标签与 digest 见[发布页](docs/release.md)。
