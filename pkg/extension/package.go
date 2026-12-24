@@ -88,12 +88,24 @@ func (p Package) Verify() (Artifact, error) {
 	if !ok {
 		return Artifact{}, fmt.Errorf("package digest %q is not sha256:<hex>", p.Digest)
 	}
-	artifact, err := Read(p.Content)
+	artifact, digest, err := readArtifact(p.Content)
 	if err != nil {
+		var appFailure *appFieldError
+		if errors.As(err, &appFailure) {
+			// The digest decides whether the package content itself is the
+			// artifact named; an App field omission is a declaration class
+			// failure the install pipeline reports against its version
+			// (KOSD-C-73).
+			if named != digest {
+				return Artifact{}, fmt.Errorf("package artifact is %s, the request names %s", digest, named)
+			}
+			appFailure.digest = digest
+			appFailure.assets = artifact.Assets
+		}
 		return Artifact{}, err
 	}
-	if named != artifact.Digest {
-		return Artifact{}, fmt.Errorf("package artifact is %s, the request names %s", artifact.Digest, named)
+	if named != digest {
+		return Artifact{}, fmt.Errorf("package artifact is %s, the request names %s", digest, named)
 	}
 	return artifact, nil
 }
@@ -105,16 +117,27 @@ var ErrDeclaration = errors.New("package declaration is invalid")
 // declaration and every UI asset exactly as carried. It does not judge the
 // declaration's content: that is Load's job, class by class (C-28).
 func Read(content []byte) (Artifact, error) {
-	manifest, carried, err := readEntries(content)
+	artifact, _, err := readArtifact(content)
 	if err != nil {
 		return Artifact{}, err
+	}
+	return artifact, nil
+}
+
+// readArtifact decodes a package and returns the digest it computed beside the
+// declaration, so Package.Verify can tell a digest mismatch from an invalid App
+// field without parsing the archive twice.
+func readArtifact(content []byte) (Artifact, string, error) {
+	manifest, carried, err := readEntries(content)
+	if err != nil {
+		return Artifact{}, "", err
 	}
 	digest := DigestOf(manifest, carried)
 	declaration, err := Parse(manifest)
 	if err != nil {
-		return Artifact{}, fmt.Errorf("%w: %v", ErrDeclaration, err)
+		return Artifact{Assets: carried, Digest: digest}, digest, fmt.Errorf("%w: %w", ErrDeclaration, err)
 	}
-	return Artifact{Declaration: declaration, Assets: carried, Digest: digest}, nil
+	return Artifact{Declaration: declaration, Assets: carried, Digest: digest}, digest, nil
 }
 
 // DigestOf returns the package digest over the declaration and every asset.
@@ -354,6 +377,15 @@ type ArtifactSource interface {
 	Fetch(ctx context.Context, reference string) ([]byte, error)
 }
 
+// DigestArtifacts resolves a package artifact by the digest its verified
+// content carries. A contribution inventory written before the served
+// framework range and permissions were recorded names only that digest, so
+// recovering those facts needs a source that can prove the bytes belong to the
+// served artifact (KOSD-C-73:19, KOSD-C-102).
+type DigestArtifacts interface {
+	FetchDigest(ctx context.Context, digest string) ([]byte, error)
+}
+
 // MemoryArtifacts is an in-memory artifact source: it serves the artifacts a
 // process already holds, which is how an install request is resolved before a
 // registry client exists.
@@ -366,4 +398,19 @@ func (m MemoryArtifacts) Fetch(_ context.Context, reference string) ([]byte, err
 		return nil, fmt.Errorf("artifact %q is not available", reference)
 	}
 	return content, nil
+}
+
+// FetchDigest returns the stored artifact whose verified digest is digest.
+func (m MemoryArtifacts) FetchDigest(_ context.Context, digest string) ([]byte, error) {
+	named, ok := parseDigest(digest)
+	if !ok {
+		return nil, fmt.Errorf("package digest %q is not sha256:<hex>", digest)
+	}
+	for _, content := range m {
+		artifact, err := Read(content)
+		if err == nil && artifact.Digest == named {
+			return content, nil
+		}
+	}
+	return nil, fmt.Errorf("artifact %s is not available", named)
 }

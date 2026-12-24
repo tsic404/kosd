@@ -2,6 +2,7 @@ package extension
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -117,8 +118,14 @@ func reservedAssetPath(path string) bool {
 // may reuse the console origin or its host, and no two active applications may
 // claim the same entry or backend origin. A rejected application is removed
 // from the effective contributions and reported as an Apps class problem; the
-// component's other classes stay active.
-func applyAppOrigins(active []activated, effective map[string]Contributions, conflicts map[string][]ClassProblem, consoleOrigin string, enforce bool) (map[string]map[string]string, map[string]map[string]string, map[string]map[string]string, map[string]bool) {
+// component's other classes stay active. The applications of a component in
+// previous already hold their origins in the authoritative registry, so a
+// candidate of another component cannot take an origin a served version still
+// holds before the registry judges either of them (KOSD-C-130). The ownership
+// comes from the served inventory, not only from versions already rolled back
+// this round, so an earlier competitor cannot claim it while the component's
+// candidate is still being judged.
+func applyAppOrigins(active []activated, effective map[string]Contributions, conflicts map[string][]ClassProblem, consoleOrigin string, enforce bool, previous map[string]Registered) (map[string]map[string]string, map[string]map[string]string, map[string]map[string]string, map[string]bool) {
 	origins := map[string]map[string]string{}
 	backends := map[string]map[string]string{}
 	instances := map[string]map[string]string{}
@@ -152,10 +159,34 @@ func applyAppOrigins(active []activated, effective map[string]Contributions, con
 	}
 	consoleHost := originHost(consoleOrigin)
 	type claim struct {
-		owner string
-		field string
+		key     string
+		display string
 	}
 	claimed := map[string]claim{}
+	for _, component := range active {
+		served, ok := previous[component.name]
+		if !ok || !served.ServedFacts() || served.Identifier == "" {
+			continue
+		}
+		for _, app := range served.Loaded().Contributions.Apps {
+			resolved, problems := resolveAppOrigins(app)
+			if len(problems) > 0 {
+				continue
+			}
+			owner := claim{
+				key:     component.uid + "|" + app.ID,
+				display: served.Identifier + "/" + app.ID,
+			}
+			for _, origin := range []string{claimOrigin(resolved.entryOrigin), claimOrigin(resolved.backendOrigin)} {
+				if origin == "" {
+					continue
+				}
+				if _, taken := claimed[origin]; !taken {
+					claimed[origin] = owner
+				}
+			}
+		}
+	}
 	for _, component := range active {
 		entry := effective[component.name]
 		if len(entry.Apps) == 0 {
@@ -164,7 +195,10 @@ func applyAppOrigins(active []activated, effective map[string]Contributions, con
 		kept := make([]App, 0, len(entry.Apps))
 		for _, app := range entry.Apps {
 			resolved, problems := resolveAppOrigins(app)
-			owner := component.loaded.Identifier + "/" + app.ID
+			owner := claim{
+				key:     component.uid + "|" + app.ID,
+				display: component.loaded.Identifier + "/" + app.ID,
+			}
 			if consoleOrigin == "" {
 				problems = append(problems, ConsoleOriginEnv+" is not configured, so no App contribution can activate")
 			} else {
@@ -179,15 +213,15 @@ func applyAppOrigins(active []activated, effective map[string]Contributions, con
 				name   string
 				origin string
 			}{
-				{"entry", resolved.entryOrigin},
-				{"backend.health", resolved.backendOrigin},
+				{"entry", claimOrigin(resolved.entryOrigin)},
+				{"backend.health", claimOrigin(resolved.backendOrigin)},
 			}
 			for _, candidate := range fields {
 				if candidate.origin == "" {
 					continue
 				}
-				if existing, taken := claimed[candidate.origin]; taken && existing.owner != owner {
-					problems = append(problems, candidate.name+" origin "+candidate.origin+" is already used by "+existing.owner)
+				if existing, taken := claimed[candidate.origin]; taken && existing.key != owner.key {
+					problems = append(problems, candidate.name+" origin "+candidate.origin+" is already used by "+existing.display)
 				}
 			}
 			if len(problems) > 0 {
@@ -203,23 +237,23 @@ func applyAppOrigins(active []activated, effective map[string]Contributions, con
 					continue
 				}
 				if _, taken := claimed[candidate.origin]; !taken {
-					claimed[candidate.origin] = claim{owner: owner, field: candidate.name}
+					claimed[candidate.origin] = owner
 				}
 			}
 			kept = append(kept, app)
 			if origins[component.loaded.Identifier] == nil {
 				origins[component.loaded.Identifier] = map[string]string{}
 			}
-			origins[component.loaded.Identifier][app.ID] = resolved.entryOrigin
+			origins[component.loaded.Identifier][app.ID] = claimOrigin(resolved.entryOrigin)
 			if instances[component.loaded.Identifier] == nil {
 				instances[component.loaded.Identifier] = map[string]string{}
 			}
 			instances[component.loaded.Identifier][app.ID] = component.uid
-			if resolved.backendOrigin != "" {
+			if backend := claimOrigin(resolved.backendOrigin); backend != "" {
 				if backends[component.loaded.Identifier] == nil {
 					backends[component.loaded.Identifier] = map[string]string{}
 				}
-				backends[component.loaded.Identifier][app.ID] = resolved.backendOrigin
+				backends[component.loaded.Identifier][app.ID] = backend
 			}
 		}
 		entry.Apps = kept
@@ -228,17 +262,35 @@ func applyAppOrigins(active []activated, effective map[string]Contributions, con
 	return origins, backends, instances, rejected
 }
 
+// claimOrigin normalises one resolved origin with the registry's canonical
+// rule, so local admission and the authoritative snapshot agree on what one
+// origin is (KOSD-C-130).
+func claimOrigin(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if canonical, err := windowrouting.CanonicalOrigin(raw); err == nil {
+		return canonical
+	}
+	return raw
+}
+
+// claimAppRef names one application a claim request belongs to.
+type claimAppRef struct {
+	component string
+	uid       string
+	appID     string
+}
+
 // reconcileAppClaims commits the candidate origins to the authoritative
 // registry (KOSD-C-130). Only applications the registry accepts remain in
 // effect; a conflict or an unreadable registry is a ClassApps problem naming
-// the field and the owning application.
-func reconcileAppClaims(ctx context.Context, store windowrouting.ClaimStore, active []activated, effective map[string]Contributions, conflicts map[string][]ClassProblem, origins, backends, instances map[string]map[string]string, rejected map[string]bool) (map[string]map[string]string, map[string]map[string]string, map[string]map[string]string) {
-	type appRef struct {
-		component string
-		uid       string
-		appID     string
-	}
-	refs := map[string]appRef{}
+// the field and the owning application. A component in atomic is admitted as a
+// whole: when the authoritative snapshot refuses any of its applications,
+// nothing is written and withheld names it so the caller rolls the whole
+// upgrade back before any claim is published.
+func reconcileAppClaims(ctx context.Context, store windowrouting.ClaimStore, active []activated, effective map[string]Contributions, conflicts map[string][]ClassProblem, origins, backends, instances map[string]map[string]string, rejected map[string]bool, atomic map[string]bool, hold map[string]bool) (map[string]map[string]string, map[string]map[string]string, map[string]map[string]string, map[string]bool, error) {
+	refs := map[string]claimAppRef{}
 	requests := make([]windowrouting.ClaimRequest, 0)
 	identifiers := map[string]string{}
 	for _, component := range active {
@@ -246,7 +298,7 @@ func reconcileAppClaims(ctx context.Context, store windowrouting.ClaimStore, act
 		identifiers[component.uid] = identifier
 		for _, app := range effective[component.name].Apps {
 			key := component.uid + "|" + app.ID
-			refs[key] = appRef{component: component.name, uid: component.uid, appID: app.ID}
+			refs[key] = claimAppRef{component: component.name, uid: component.uid, appID: app.ID}
 			requests = append(requests, windowrouting.ClaimRequest{
 				ComponentUID:  component.uid,
 				PackageDigest: component.digest,
@@ -267,49 +319,93 @@ func reconcileAppClaims(ctx context.Context, store windowrouting.ClaimStore, act
 			Rejected:     true,
 		})
 	}
-	accepted, claimConflicts, err := windowrouting.ReconcileClaims(ctx, store, requests)
+	for uid := range hold {
+		requests = append(requests, windowrouting.ClaimRequest{ComponentUID: uid, Hold: true})
+	}
+	accepted, claimConflicts, withheldUIDs, err := windowrouting.ReconcileClaimsWithAtomicComponents(ctx, store, requests, atomic)
 	if err != nil {
-		if len(refs) == 0 {
-			return origins, backends, instances
-		}
-		byComponent := map[string][]string{}
-		for _, ref := range refs {
-			byComponent[ref.component] = append(byComponent[ref.component],
-				fmt.Sprintf("app %s: origin claim registry is unavailable: %v", ref.appID, err))
-			dropApp(effective, ref.component, ref.appID)
-		}
-		appendClaimProblems(conflicts, byComponent)
-		o, b, i, _ := applyAppOrigins(active, effective, conflicts, "", false)
-		return o, b, i
+		return origins, backends, instances, nil, err
 	}
 	byComponent := map[string][]string{}
+	if len(withheldUIDs) > 0 {
+		for key, ref := range refs {
+			if accepted[key] {
+				continue
+			}
+			byComponent[ref.component] = append(byComponent[ref.component],
+				fmt.Sprintf("app %s: %s", ref.appID, strings.Join(claimConflictItems(ref, claimConflicts, identifiers), "; ")))
+		}
+		appendClaimProblems(conflicts, byComponent)
+		withheld := map[string]bool{}
+		for _, component := range active {
+			if withheldUIDs[component.uid] {
+				withheld[component.name] = true
+			}
+		}
+		return origins, backends, instances, withheld, nil
+	}
 	for key, ref := range refs {
 		if accepted[key] {
 			continue
 		}
-		items := make([]string, 0)
-		for _, conflict := range claimConflicts {
-			if conflict.ComponentUID == ref.uid && conflict.AppID == ref.appID {
-				owner := conflict.Owner
-				if parts := strings.SplitN(conflict.Owner, "/", 2); len(parts) == 2 {
-					if identifier, known := identifiers[parts[0]]; known {
-						owner = identifier + "/" + parts[1]
-					}
-				}
-				items = append(items, fmt.Sprintf("%s origin %s is already used by %s", conflict.Field, conflict.Origin, owner))
-			}
-		}
-		if len(items) == 0 {
-			items = append(items, "origin claim was not accepted")
-		}
-		sort.Strings(items)
 		byComponent[ref.component] = append(byComponent[ref.component],
-			fmt.Sprintf("app %s: %s", ref.appID, strings.Join(items, "; ")))
+			fmt.Sprintf("app %s: %s", ref.appID, strings.Join(claimConflictItems(ref, claimConflicts, identifiers), "; ")))
 		dropApp(effective, ref.component, ref.appID)
 	}
 	appendClaimProblems(conflicts, byComponent)
-	o, b, i, _ := applyAppOrigins(active, effective, conflicts, "", false)
-	return o, b, i
+	o, b, i, _ := applyAppOrigins(active, effective, conflicts, "", false, nil)
+	return o, b, i, nil, nil
+}
+
+// claimConflictItems renders the authoritative conflicts of one rejected
+// application, naming the field and the owning application.
+func claimConflictItems(ref claimAppRef, claimConflicts []windowrouting.ClaimConflict, identifiers map[string]string) []string {
+	items := make([]string, 0)
+	for _, conflict := range claimConflicts {
+		if conflict.ComponentUID != ref.uid || conflict.AppID != ref.appID {
+			continue
+		}
+		owner := conflict.Owner
+		if parts := strings.SplitN(conflict.Owner, "/", 2); len(parts) == 2 {
+			if identifier, known := identifiers[parts[0]]; known {
+				owner = identifier + "/" + parts[1]
+			}
+		}
+		items = append(items, fmt.Sprintf("%s origin %s is already used by %s", conflict.Field, conflict.Origin, owner))
+	}
+	if len(items) == 0 {
+		items = append(items, "origin claim was not accepted")
+	}
+	sort.Strings(items)
+	return items
+}
+
+// claimFailureProblems names every active application whose admission the
+// registry read or commit refused this round.
+func claimFailureProblems(active []activated, effective map[string]Contributions, err error) map[string][]string {
+	byComponent := map[string][]string{}
+	reason := claimFailureReason(err)
+	for _, component := range active {
+		apps := effective[component.name].Apps
+		if len(apps) == 0 {
+			continue
+		}
+		items := make([]string, 0, len(apps))
+		for _, app := range apps {
+			items = append(items, fmt.Sprintf("app %s: %s", app.ID, reason))
+		}
+		sort.Strings(items)
+		byComponent[component.name] = items
+	}
+	return byComponent
+}
+
+// claimFailureReason states why the authoritative claim admission failed.
+func claimFailureReason(err error) string {
+	if errors.Is(err, windowrouting.ErrClaimsConflict) {
+		return fmt.Sprintf("origin claim registry changed before the commit: %v", err)
+	}
+	return fmt.Sprintf("origin claim registry is unavailable: %v", err)
 }
 
 func dropApp(effective map[string]Contributions, component, appID string) {
@@ -329,4 +425,50 @@ func appendClaimProblems(conflicts map[string][]ClassProblem, byComponent map[st
 		sort.Strings(items)
 		conflicts[component] = append(conflicts[component], ClassProblem{Class: ClassApps, Items: items})
 	}
+}
+
+// appOriginConflicts collects the App problems applyAppOrigins recorded while
+// it admitted the active set's applications.
+func appOriginConflicts(conflicts map[string][]ClassProblem) map[string][]ClassProblem {
+	problems := map[string][]ClassProblem{}
+	for component, entries := range conflicts {
+		for _, entry := range entries {
+			if entry.Class != ClassApps || len(entry.Items) == 0 {
+				continue
+			}
+			problems[component] = append(problems[component], entry)
+		}
+	}
+	return problems
+}
+
+// mergeClassProblems appends incoming items to the matching class problem
+// without repeating an item applyAppOrigins and the registry preview both
+// reported.
+func mergeClassProblems(existing, incoming []ClassProblem) []ClassProblem {
+	for _, problem := range incoming {
+		merged := false
+		for index := range existing {
+			if existing[index].Class != problem.Class {
+				continue
+			}
+			seen := make(map[string]bool, len(existing[index].Items))
+			for _, item := range existing[index].Items {
+				seen[item] = true
+			}
+			for _, item := range problem.Items {
+				if seen[item] {
+					continue
+				}
+				seen[item] = true
+				existing[index].Items = append(existing[index].Items, item)
+			}
+			merged = true
+			break
+		}
+		if !merged {
+			existing = append(existing, ClassProblem{Class: problem.Class, Items: append([]string(nil), problem.Items...)})
+		}
+	}
+	return existing
 }

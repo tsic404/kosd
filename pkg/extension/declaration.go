@@ -987,12 +987,177 @@ func Parse(content []byte) (Declaration, error) {
 	decoder.DisallowUnknownFields()
 	declaration := Declaration{}
 	if err := decoder.Decode(&declaration); err != nil {
+		// A type error inside one App entry is that entry's declaration
+		// failure: the package stays refused, but the other classes and the
+		// valid App entries still load and an upgrade keeps its active version
+		// (KOSD-C-73:18, :19). Every other decode error stays a declaration
+		// error.
+		if declaration, problems, ok := decodeAppFieldTypes(content); ok {
+			return Declaration{}, fmt.Errorf("read declaration: %w", &appFieldError{
+				problems:    problems,
+				declaration: declaration,
+			})
+		}
 		return Declaration{}, fmt.Errorf("read declaration: %w", err)
 	}
-	if err := checkAppFields(content); err != nil {
-		return Declaration{}, fmt.Errorf("read declaration: %w", err)
+	if problems := checkAppFields(content, nil); len(problems) > 0 {
+		return Declaration{}, fmt.Errorf("read declaration: %w", &appFieldError{
+			problems:    problems,
+			declaration: declaration,
+		})
 	}
 	return declaration, nil
+}
+
+// decodeAppFieldTypes extracts the App entries whose JSON values have the
+// wrong type while keeping every other class strictly decoded. It reports false
+// when the document cannot be explained by App-local type errors alone, so
+// package validation stays as strict as the typed decoder made it.
+func decodeAppFieldTypes(content []byte) (Declaration, []appFieldProblem, bool) {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(content, &document); err != nil {
+		return Declaration{}, nil, false
+	}
+	var contributions map[string]json.RawMessage
+	rawContributions, present := document["contributions"]
+	if !present {
+		return Declaration{}, nil, false
+	}
+	if err := json.Unmarshal(rawContributions, &contributions); err != nil {
+		return Declaration{}, nil, false
+	}
+	rawApps, present := contributions["apps"]
+	if !present {
+		return Declaration{}, nil, false
+	}
+	var entries []json.RawMessage
+	var apps []App
+	var problems []appFieldProblem
+	if err := json.Unmarshal(rawApps, &entries); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			return Declaration{}, nil, false
+		}
+		problems = append(problems, appFieldProblem{
+			index:   -1,
+			message: fmt.Sprintf("contributions.apps has the wrong type (KOSD-C-73): %v", err),
+		})
+	} else {
+		apps = make([]App, 0, len(entries))
+		for index, entry := range entries {
+			var app App
+			appDecoder := json.NewDecoder(bytes.NewReader(entry))
+			appDecoder.DisallowUnknownFields()
+			if err := appDecoder.Decode(&app); err != nil {
+				var typeErr *json.UnmarshalTypeError
+				if !errors.As(err, &typeErr) {
+					return Declaration{}, nil, false
+				}
+				field := fmt.Sprintf("contributions.apps[%d]", index)
+				if typeErr.Field != "" {
+					field += "." + typeErr.Field
+				}
+				problems = append(problems, appFieldProblem{
+					index:   index,
+					message: fmt.Sprintf("%s has the wrong type (KOSD-C-73): %v", field, err),
+				})
+				apps = append(apps, App{})
+				continue
+			}
+			apps = append(apps, app)
+		}
+	}
+	if len(problems) == 0 {
+		return Declaration{}, nil, false
+	}
+	// Decode every other class strictly with the App entries removed, so an
+	// unknown field or a type error outside `apps` still fails the package.
+	delete(contributions, "apps")
+	encodedContributions, err := json.Marshal(contributions)
+	if err != nil {
+		return Declaration{}, nil, false
+	}
+	document["contributions"] = encodedContributions
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		return Declaration{}, nil, false
+	}
+	rest := json.NewDecoder(bytes.NewReader(encoded))
+	rest.DisallowUnknownFields()
+	declaration := Declaration{}
+	if err := rest.Decode(&declaration); err != nil {
+		return Declaration{}, nil, false
+	}
+	declaration.Contributions.Apps = apps
+	// A type-refused entry already names its own field, so the required-field
+	// scan skips it instead of reporting the same entry twice.
+	typed := make(map[int]bool, len(problems))
+	for _, problem := range problems {
+		typed[problem.index] = true
+	}
+	problems = append(problems, checkAppFields(content, typed)...)
+	return declaration, problems, true
+}
+
+// errAppFields marks an App declaration that omits a required field. The
+// package validation still rejects it, but the install pipeline can route it to
+// the App class failure instead of rejecting the whole declaration (KOSD-C-73).
+var errAppFields = errors.New("App declaration omits a required field")
+
+// appFieldError carries the parsed declaration beside the missing-field
+// problem, so a first install can still load the package's other classes while
+// an upgrade keeps the previously served version (KOSD-C-73:18, :19).
+type appFieldError struct {
+	problems    []appFieldProblem
+	declaration Declaration
+	digest      string
+	assets      []Asset
+}
+
+// appFieldProblem locates one App entry that omitted a required field.
+type appFieldProblem struct {
+	index   int
+	message string
+}
+
+// Error renders the missing-field problems.
+func (e *appFieldError) Error() string {
+	messages := make([]string, 0, len(e.problems))
+	for _, problem := range e.problems {
+		messages = append(messages, problem.message)
+	}
+	return strings.Join(messages, "; ")
+}
+
+// Unwrap reports the App field category.
+func (e *appFieldError) Unwrap() error {
+	return errAppFields
+}
+
+// loaded projects the declaration without the invalid App entries and records
+// the missing-field problems in the App class (KOSD-C-73:18).
+func (e *appFieldError) loaded() (Loaded, error) {
+	declaration := e.declaration
+	invalid := map[int]bool{}
+	items := make([]string, 0, len(e.problems))
+	for _, problem := range e.problems {
+		invalid[problem.index] = true
+		items = append(items, problem.message)
+	}
+	apps := make([]App, 0, len(declaration.Contributions.Apps))
+	for index, app := range declaration.Contributions.Apps {
+		if invalid[index] {
+			continue
+		}
+		apps = append(apps, app)
+	}
+	declaration.Contributions.Apps = apps
+	loaded, err := declaration.Load()
+	if err != nil {
+		return Loaded{}, err
+	}
+	loaded.Problems = append(loaded.Problems, ClassProblem{Class: ClassApps, Items: items})
+	return loaded, nil
 }
 
 // appFields is the App declaration's required field set (KOSD-C-73).
@@ -1001,23 +1166,41 @@ var appFields = []string{"id", "name", "version", "icon", "entry", "window", "pe
 // appWindowFields is the window declaration's required field set (KOSD-C-73).
 var appWindowFields = []string{"width", "height", "minWidth", "minHeight", "resizable", "mode", "defaultState"}
 
-// checkAppFields reports the first App entry that omits a required field. A
+// checkAppFields reports every App entry that omits a required field. A
 // required field with a null value is present: KOSD-C-73 lets permissions be
-// empty, and a null size is judged invalid by the class loader.
-func checkAppFields(content []byte) error {
+// empty, and a null size is judged invalid by the class loader. Each raw entry
+// is judged on its own, so one non-object entry neither aborts the scan nor
+// hides another entry's missing field; skip names entries a type check already
+// reported.
+func checkAppFields(content []byte, skip map[int]bool) []appFieldProblem {
 	var raw struct {
 		Contributions struct {
-			Apps []map[string]json.RawMessage `json:"apps"`
+			Apps []json.RawMessage `json:"apps"`
 		} `json:"contributions"`
 	}
 	if err := json.Unmarshal(content, &raw); err != nil {
 		// The typed decode already reported an invalid document.
 		return nil
 	}
-	for index, app := range raw.Contributions.Apps {
+	var problems []appFieldProblem
+	for index, entry := range raw.Contributions.Apps {
+		if skip[index] {
+			continue
+		}
+		var app map[string]json.RawMessage
+		if err := json.Unmarshal(entry, &app); err != nil || app == nil {
+			problems = append(problems, appFieldProblem{
+				index:   index,
+				message: fmt.Sprintf("contributions.apps[%d] must be a JSON object (KOSD-C-73)", index),
+			})
+			continue
+		}
 		for _, field := range appFields {
 			if _, present := app[field]; !present {
-				return fmt.Errorf("contributions.apps[%d] has no %s (KOSD-C-73)", index, field)
+				problems = append(problems, appFieldProblem{
+					index:   index,
+					message: fmt.Sprintf("contributions.apps[%d] has no %s (KOSD-C-73)", index, field),
+				})
 			}
 		}
 		var window map[string]json.RawMessage
@@ -1026,11 +1209,14 @@ func checkAppFields(content []byte) error {
 		}
 		for _, field := range appWindowFields {
 			if _, present := window[field]; !present {
-				return fmt.Errorf("contributions.apps[%d].window has no %s (KOSD-C-73)", index, field)
+				problems = append(problems, appFieldProblem{
+					index:   index,
+					message: fmt.Sprintf("contributions.apps[%d].window has no %s (KOSD-C-73)", index, field),
+				})
 			}
 		}
 	}
-	return nil
+	return problems
 }
 
 // Load validates a declaration class by class (C-28). A declaration-level

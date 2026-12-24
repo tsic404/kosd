@@ -17,6 +17,10 @@ type testClaimStore struct {
 	readErr   error
 	updates   int
 	conflicts int
+	// history records every claims snapshot a successful CAS commit wrote, so
+	// a test can assert what each committed version contained, not only the
+	// final map.
+	history []map[string]windowrouting.OriginClaim
 }
 
 func newTestClaimStore(claims map[string]windowrouting.OriginClaim) *testClaimStore {
@@ -52,9 +56,12 @@ func (s *testClaimStore) CASUpdate(_ context.Context, expectedUID, expectedResou
 	}
 	s.updates++
 	s.claims = make(map[string]windowrouting.OriginClaim, len(claims.Claims))
+	snapshot := make(map[string]windowrouting.OriginClaim, len(claims.Claims))
 	for origin, claim := range claims.Claims {
 		s.claims[origin] = claim
+		snapshot[origin] = claim
 	}
+	s.history = append(s.history, snapshot)
 	s.version += "x"
 	return windowrouting.OriginClaims{Claims: s.claims, UID: s.uid, ResourceVersion: s.version}, nil
 }
