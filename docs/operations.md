@@ -51,8 +51,11 @@ C-54 的三种形态共用一条流程（`pkg/install`）：预检、命名空�
 docker build -t kos-control-plane:local .
 ```
 
-镜像需要以 `pkg/install` 渲染的引用（`install.DefaultImage`）提供，安装才会直接拉取；本仓
-当前不发布该引用，安装时用 `--image` 指定实际可拉的镜像。节点没有出网时，镜像经
+镜像需要以 `pkg/install` 渲染的引用（`install.DefaultImage`，即
+`ghcr.io/tsic404/kos-control-plane:v0.1.0`）提供，安装才会直接拉取。`main` 推送只写
+`sha-<7 位提交>` 与 `main`；要使用这个固定版本引用，须在对应提交已由 `main` 推送发布后再显式
+推送 `v0.1.0` 标签，并按[发布页](release.md)完成首次公开设置。尚未发布的版本用 `--image` 指定
+实际可拉的镜像。节点没有出网时，镜像经
 `docker save | ctr import` 旁路导入，`imagePullPolicy` 取默认的 `IfNotPresent` 即可命中。
 
 同一个镜像还带 `kos-backup`：策略的 CronJob 以 `kos-backup trigger --namespace … --policy …`
