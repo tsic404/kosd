@@ -2444,6 +2444,7 @@ const (
 	DesktopEntryEvidenceGroup    = "desktop.kos.tsic.top"
 	DesktopEntryEvidenceKind     = "DesktopEntry"
 	DesktopEntryEvidenceResource = "desktopentries"
+	DesktopEntryOwnerRecorded    = "desktop_entry_owner_recorded"
 )
 
 // recordDesktopEntryOwnership appends the ownership evidence of one confirmed

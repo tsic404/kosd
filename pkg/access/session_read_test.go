@@ -154,6 +154,56 @@ func TestSessionExtensionRead__follows_the_current_class_scope_and_role(t *testi
 	}
 }
 
+// TestSessionExtensionRead__collectionReadUsesTheClassGrantBeforeTheDesktopEntryRule
+// pins KOSD-C-18 with DASH-C-84: a collection read names the class and no
+// object, so the declared class read scope admits it and DASH-C-84 filters the
+// returned items; the per-object desktop rule cannot reject the class itself.
+func TestSessionExtensionRead__collectionReadUsesTheClassGrantBeforeTheDesktopEntryRule(t *testing.T) {
+	const extension = "demo.desktop"
+	declarations := sessionClasses{
+		declares: map[string]string{
+			access.DesktopEntryGroup + "/" + access.DesktopEntryKind: extension,
+		},
+		reads: map[string][]access.DeclaredRead{extension: {
+			{
+				Grants:     []apptoken.Grant{{Group: access.DesktopEntryGroup, Kind: access.DesktopEntryKind}},
+				Namespaces: []string{"apps"},
+			},
+		}},
+		writers: map[string][]write.Role{
+			access.DesktopEntryGroup + "/" + access.DesktopEntryKind: {write.RoleOwner},
+		},
+		declared: map[string]bool{
+			access.DesktopEntryGroup + "/" + access.DesktopEntryKind: true,
+		},
+	}
+	policy := &access.Policy{Extensions: declarations}
+	owner := access.Session{Username: "alice", Role: write.RoleOwner}
+
+	collection := func(session access.Session, namespace string) error {
+		_, err := policy.Decide(context.Background(), session, controlplane.Request{
+			Verb: controlplane.VerbRead,
+			Ref:  controlplane.ObjectRef{Group: access.DesktopEntryGroup, Kind: access.DesktopEntryKind, Namespace: namespace},
+		})
+		return err
+	}
+	if err := collection(owner, "apps"); err != nil {
+		t.Fatalf("an in-scope desktop entry collection read = %v", err)
+	}
+	if err := collection(owner, "elsewhere"); !errors.Is(err, controlplane.ErrHidden) {
+		t.Fatalf("an out-of-scope desktop entry collection read = %v, want hidden", err)
+	}
+
+	// A named reference still asks DASH-C-84's per-object rule: an object the
+	// projection cannot read (object nil) stays hidden even for its Owner.
+	if _, err := policy.Decide(context.Background(), owner, controlplane.Request{
+		Verb: controlplane.VerbRead,
+		Ref:  controlplane.ObjectRef{Group: access.DesktopEntryGroup, Kind: access.DesktopEntryKind, Namespace: "apps", Name: "one"},
+	}); !errors.Is(err, controlplane.ErrHidden) {
+		t.Fatalf("an unverifiable named desktop entry = %v, want hidden", err)
+	}
+}
+
 // TestSessionExtensionRead__hidesReferencesWithoutACurrentDeclaration pins
 // KOSD-C-18/33's fail-closed rule for a blocker check that carries only the
 // reference: when the class declaration is missing or the registry cannot be
@@ -214,5 +264,110 @@ func TestSessionExtensionRead__hidesReferencesWithoutACurrentDeclaration(t *test
 		if err != nil {
 			t.Fatalf("%s core Event collection read = %v, want readable", name, err)
 		}
+	}
+}
+
+// sessionOwnership serves the confirmed DesktopEntry ownership evidence one
+// policy case reads (KOSD-C-139).
+type sessionOwnership struct {
+	records map[string][]controlplane.AuditRecord
+	err     error
+}
+
+func (s sessionOwnership) OwnershipEvidence(_ context.Context, uid string) ([]controlplane.AuditRecord, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.records[uid], nil
+}
+
+// desktopOwnershipRecord builds one confirmed DesktopEntry ownership record.
+func desktopOwnershipRecord(name, owner, accountID, uid string) controlplane.AuditRecord {
+	return controlplane.AuditRecord{
+		Actor:           owner,
+		ActorAccountID:  accountID,
+		Object:          controlplane.ObjectRef{Group: access.DesktopEntryGroup, Kind: access.DesktopEntryKind, Namespace: "apps", Name: name},
+		ObjectUID:       uid,
+		ObjectGroup:     access.DesktopEntryGroup,
+		ObjectResource:  controlplane.DesktopEntryEvidenceResource,
+		ObjectNamespace: "apps",
+		ObjectName:      name,
+		Verb:            controlplane.DesktopEntryOwnerRecorded,
+		Result:          controlplane.ResultAccepted,
+	}
+}
+
+// TestSessionExtensionRead__desktopEntryListItemsRequireOwnershipEvidence pins
+// DASH-C-84 with KOSD-C-139: the collection filter discloses a desktop entry
+// only when authoritative ownership evidence proves it belongs to this session's
+// immutable account; missing, conflicting or unreadable evidence stays hidden.
+// Named reads keep their existing per-object rule.
+func TestSessionExtensionRead__desktopEntryListItemsRequireOwnershipEvidence(t *testing.T) {
+	const extension = "demo.desktop"
+	const accountID = "11111111-1111-4111-8111-111111111111"
+	declarations := sessionClasses{
+		declares: map[string]string{
+			access.DesktopEntryGroup + "/" + access.DesktopEntryKind: extension,
+		},
+		reads: map[string][]access.DeclaredRead{extension: {{
+			Grants:     []apptoken.Grant{{Group: access.DesktopEntryGroup, Kind: access.DesktopEntryKind}},
+			Namespaces: []string{"apps"},
+		}}},
+		writers: map[string][]write.Role{
+			access.DesktopEntryGroup + "/" + access.DesktopEntryKind: {write.RoleOwner},
+		},
+		declared: map[string]bool{
+			access.DesktopEntryGroup + "/" + access.DesktopEntryKind: true,
+		},
+	}
+	owner := access.Session{Username: "alice", AccountID: accountID, Role: write.RoleOwner}
+	entry := func(name, uid string) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"name": name, "namespace": "apps", "uid": uid},
+			"spec":     map[string]any{"owner": "alice"},
+		}
+	}
+	decide := func(policy *access.Policy, name, uid string, filter bool) error {
+		_, err := policy.Decide(context.Background(), owner, controlplane.Request{
+			Verb:   controlplane.VerbRead,
+			Ref:    controlplane.ObjectRef{Group: access.DesktopEntryGroup, Kind: access.DesktopEntryKind, Namespace: "apps", Name: name},
+			Object: entry(name, uid),
+			Filter: filter,
+		})
+		return err
+	}
+
+	verified := desktopOwnershipRecord("entry", "alice", accountID, "uid-entry")
+	policy := &access.Policy{
+		Extensions: declarations,
+		Ownership:  sessionOwnership{records: map[string][]controlplane.AuditRecord{"uid-entry": {verified}}},
+	}
+	if err := decide(policy, "entry", "uid-entry", true); err != nil {
+		t.Fatalf("verified own desktop entry item = %v", err)
+	}
+
+	otherAccount := desktopOwnershipRecord("entry", "alice", "22222222-2222-4222-8222-222222222222", "uid-entry")
+	mismatched := desktopOwnershipRecord("other-entry", "alice", accountID, "uid-entry")
+	for _, testCase := range []struct {
+		name    string
+		records map[string][]controlplane.AuditRecord
+		err     error
+	}{
+		{"missing evidence", nil, nil},
+		{"evidence of another account", map[string][]controlplane.AuditRecord{"uid-entry": {otherAccount}}, nil},
+		{"evidence of another object", map[string][]controlplane.AuditRecord{"uid-entry": {mismatched}}, nil},
+		{"conflicting evidence", map[string][]controlplane.AuditRecord{"uid-entry": {verified, verified}}, nil},
+		{"unreadable evidence", nil, errors.New("audit store unavailable")},
+	} {
+		hidden := &access.Policy{Extensions: declarations, Ownership: sessionOwnership{records: testCase.records, err: testCase.err}}
+		if err := decide(hidden, "entry", "uid-entry", true); !errors.Is(err, controlplane.ErrHidden) {
+			t.Fatalf("%s = %v, want hidden", testCase.name, err)
+		}
+	}
+
+	// A named read keeps the pre-existing per-object rule; the list-only
+	// evidence check does not change it.
+	if err := decide(&access.Policy{Extensions: declarations}, "entry", "uid-entry", false); err != nil {
+		t.Fatalf("named desktop entry read = %v, want unchanged", err)
 	}
 }

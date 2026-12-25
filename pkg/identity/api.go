@@ -631,7 +631,9 @@ func (a Authorizer) Decide(ctx context.Context, request controlplane.Request) (c
 		}
 		return grant, nil
 	}
-	grant, err := a.Policy.Decide(ctx, access.Session{Username: session.Username, Role: session.Role}, request)
+	grant, err := a.Policy.Decide(ctx, access.Session{
+		Username: session.Username, AccountID: session.AccountID, Role: session.Role,
+	}, request)
 	grant.AccountID = session.AccountID
 	grant.Role = string(session.Role)
 	grant.SessionHash = session.TokenHash()
