@@ -9,6 +9,8 @@ import (
 
 	"github.com/tsic404/kosd/pkg/controlplane"
 	"github.com/tsic404/kosd/pkg/extension"
+	"github.com/tsic404/kosd/pkg/identity"
+	"github.com/tsic404/kosd/pkg/write"
 )
 
 // pageFailure is the C-12 failure envelope as a write refusal carries it.
@@ -235,5 +237,62 @@ func TestPageReadRouteUsesServeMuxEscapedSegments(t *testing.T) {
 			t.Errorf("pageReadRoute(%q) = (%q, %v), want (%q, %v): %s",
 				testCase.path, id, route, testCase.id, testCase.route, testCase.reason)
 		}
+	}
+}
+
+// TestPageAPI__emitsTerminalPresentationOnTheKosConsoleSinglePageOnly checks
+// KOSD-C-53 at the HTTP surface: the terminal marker is present on the
+// kos-console single page, omitted from its list entry and from a same-ID page
+// another component contributes.
+func TestPageAPI__emitsTerminalPresentationOnTheKosConsoleSinglePageOnly(t *testing.T) {
+	service := New(ownedDeclarations{
+		pages: declarations{
+			{
+				ID: "terminal", Title: "Terminal", Location: "native", ReadOnly: true,
+				ReadOnlyReason: "只读展示",
+				Items:          []extension.PageItem{localItem("sessions")},
+			},
+			{
+				ID: "overview", Title: "Overview", Location: "panel", ReadOnly: true,
+				ReadOnlyReason: "只读展示",
+				Items:          []extension.PageItem{localItem("fields")},
+			},
+		},
+		owners: map[string]string{"terminal": "kos-console", "overview": "kos-console"},
+	}, Config{})
+	api := NewAPI(service, nil)
+	session := identity.Session{Username: "owner", Role: write.RoleOwner}
+
+	page := serviceSessionCall(t, api, session, "/api/v1/pages/terminal")
+	if page["id"] != "terminal" || page["presentation"] != "terminal-v1" {
+		t.Fatalf("terminal page = %v, want id terminal and presentation terminal-v1", page)
+	}
+	overview := serviceSessionCall(t, api, session, "/api/v1/pages/overview")
+	if _, present := overview["presentation"]; present {
+		t.Fatalf("non-terminal page carries presentation: %v", overview)
+	}
+	list := serviceSessionCall(t, api, session, "/api/v1/pages")
+	items, ok := list["items"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("list items = %v, want two summaries", list["items"])
+	}
+	for _, raw := range items {
+		summary, _ := raw.(map[string]any)
+		if _, present := summary["presentation"]; present {
+			t.Fatalf("list summary carries presentation: %v", summary)
+		}
+	}
+
+	other := New(ownedDeclarations{
+		pages: declarations{{
+			ID: "terminal", Title: "Terminal", Location: "native", ReadOnly: true,
+			ReadOnlyReason: "只读展示",
+			Items:          []extension.PageItem{localItem("sessions")},
+		}},
+		owners: map[string]string{"terminal": "another-component"},
+	}, Config{})
+	otherPage := serviceSessionCall(t, NewAPI(other, nil), session, "/api/v1/pages/terminal")
+	if _, present := otherPage["presentation"]; present {
+		t.Fatalf("another contributor's terminal page carries presentation: %v", otherPage)
 	}
 }

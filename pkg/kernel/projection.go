@@ -95,6 +95,11 @@ func (p *Projection) PageFor(id string, role write.Role) (extension.Page, bool) 
 	return p.Registry().PageFor(id, role)
 }
 
+// PageContributor implements the pages ownership seam (KOSD-C-53).
+func (p *Projection) PageContributor(id string, role write.Role) (string, bool) {
+	return p.Registry().PageContributor(id, role)
+}
+
 // Apps implements apps.Declarations.
 func (p *Projection) Apps() []extension.InstalledApp { return p.Registry().Apps() }
 

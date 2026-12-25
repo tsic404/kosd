@@ -250,6 +250,9 @@ func TestProjection__serves_the_baseline_contract_before_the_first_install(t *te
 	if _, ok := projection.PageFor("id", write.RoleMember); ok {
 		t.Fatal("a fresh projection serves a page")
 	}
+	if _, ok := projection.PageContributor("id", write.RoleMember); ok {
+		t.Fatal("a fresh projection names a page contributor")
+	}
 	if apps := projection.Apps(); len(apps) != 0 {
 		t.Fatalf("apps = %v, want none", apps)
 	}
