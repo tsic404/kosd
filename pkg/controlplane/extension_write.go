@@ -1935,7 +1935,7 @@ func (s *Server) ensureOwnershipEvidence(ctx context.Context, actor, accountID, 
 		ObjectResource:  objectType.Resource,
 		ObjectNamespace: ref.Namespace,
 		ObjectName:      ref.Name,
-		Verb:            "desktop_entry_owner_recorded",
+		Verb:            DesktopEntryOwnerRecorded,
 		Result:          ResultAccepted,
 		Source:          SourceAPI,
 		Extension:       extension,
@@ -1953,7 +1953,7 @@ func (s *Server) ensureOwnershipEvidence(ctx context.Context, actor, accountID, 
 		return fmt.Errorf("ownership evidence for %s has %d records, want 1", uid, len(records))
 	}
 	evidence := records[0]
-	if evidence.Verb != "desktop_entry_owner_recorded" || evidence.Result != ResultAccepted ||
+	if evidence.Verb != DesktopEntryOwnerRecorded || evidence.Result != ResultAccepted ||
 		evidence.Actor != actor || evidence.ActorAccountID != accountID ||
 		evidence.ObjectUID != uid || evidence.ObjectGroup != objectType.Group ||
 		evidence.ObjectResource != objectType.Resource || evidence.ObjectNamespace != ref.Namespace ||

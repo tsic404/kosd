@@ -70,7 +70,7 @@ func (p *Policy) visibleObjects(ctx context.Context, session Session) ([]apptoke
 		if !ok {
 			continue
 		}
-		visible, err := p.visible(ctx, session, ref, item.Object)
+		visible, err := p.visible(ctx, session, ref, item.Object, false)
 		if err != nil {
 			return nil, err
 		}

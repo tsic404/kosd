@@ -314,7 +314,11 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		}
 		return minutes, nil
 	}
-	authorizer := identity.Authorizer{Policy: &access.Policy{Objects: controlplane.NewClusterSource(dynamicClient), Extensions: projection}}
+	authorizer := identity.Authorizer{Policy: &access.Policy{
+		Objects:    controlplane.NewClusterSource(dynamicClient),
+		Extensions: projection,
+		Ownership:  trail,
+	}}
 	extensionWriter, err := extensionWriterClient(options)
 	if err != nil {
 		windowTokens.Close()

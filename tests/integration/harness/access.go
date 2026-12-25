@@ -57,12 +57,18 @@ func (c *Cluster) StartAccessWithAppTokens(t *testing.T, extensions access.Exten
 	t.Cleanup(func() { _ = store.Close() })
 
 	logs := &bytes.Buffer{}
+	trail := identity.AuditTrail{Store: store}
 	config := controlplane.Config{
-		Dynamic:    c.Dynamic,
-		Authorizer: identity.Authorizer{Policy: &access.Policy{Objects: controlplane.NewClusterSource(c.Dynamic), Extensions: extensions}},
-		Auditor:    identity.AuditTrail{Store: store},
-		Log:        slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Now:        clock.Now,
+		Dynamic: c.Dynamic,
+		Authorizer: identity.Authorizer{Policy: &access.Policy{
+			Objects:    controlplane.NewClusterSource(c.Dynamic),
+			Extensions: extensions,
+			Ownership:  trail,
+		}},
+		Auditor:   trail,
+		Ownership: trail,
+		Log:       slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Now:       clock.Now,
 	}
 	if configure != nil {
 		configure(&config)

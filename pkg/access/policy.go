@@ -27,6 +27,9 @@ type Session struct {
 	// Username is the login name; it is what spec.owner and the visibility
 	// member list carry.
 	Username string
+	// AccountID is the immutable local account identity bound to the session
+	// (KOSD-C-139).
+	AccountID string
 	// Role is the account's current role.
 	Role write.Role
 	// App is the application identity when the request carries an application
@@ -150,6 +153,12 @@ type ExtensionRoles interface {
 	AppOrigin(identifier, appID string) (string, bool)
 }
 
+// OwnershipEvidenceSource reads the confirmed formal DesktopEntry ownership
+// records of one storage-assigned object UID (KOSD-C-139).
+type OwnershipEvidenceSource interface {
+	OwnershipEvidence(ctx context.Context, uid string) ([]controlplane.AuditRecord, error)
+}
+
 // Policy is the C-59/C-60 rule set over control-plane requests.
 type Policy struct {
 	// Objects reads the objects an ownership rule resolves through. A nil
@@ -158,6 +167,10 @@ type Policy struct {
 	// Extensions resolves declared extension write roles; nil means no class is
 	// declared, so only the global Owner writes extension objects (C-59).
 	Extensions ExtensionRoles
+	// Ownership reads confirmed DesktopEntry ownership evidence (KOSD-C-139).
+	// A nil source leaves desktop entries unverifiable, so a list read discloses
+	// none of them.
+	Ownership OwnershipEvidenceSource
 }
 
 // Decide judges one request. The grant carries the actor for the audit stream
@@ -187,7 +200,7 @@ func (p *Policy) Decide(ctx context.Context, session Session, request controlpla
 		if request.Object == nil && (request.Ref.Group == api.Group || request.Ref.Group == "") {
 			return grant, nil
 		}
-		visible, err := p.visible(ctx, session, request.Ref, request.Object)
+		visible, err := p.visible(ctx, session, request.Ref, request.Object, request.Filter)
 		if err != nil {
 			return grant, err
 		}
@@ -254,7 +267,7 @@ func (p *Policy) decideApp(ctx context.Context, session Session, request control
 	if request.Object == nil {
 		return grant, nil
 	}
-	visible, err := p.visible(ctx, session, request.Ref, request.Object)
+	visible, err := p.visible(ctx, session, request.Ref, request.Object, request.Filter)
 	if err != nil {
 		return grant, err
 	}
@@ -434,9 +447,9 @@ func roleSatisfies(role, required write.Role) bool {
 // An extension class is readable only when its current declaration carries a
 // read scope that covers the class, its namespace and a role the session holds
 // (KOSD-C-18).
-func (p *Policy) visible(ctx context.Context, session Session, ref controlplane.ObjectRef, object map[string]any) (bool, error) {
+func (p *Policy) visible(ctx context.Context, session Session, ref controlplane.ObjectRef, object map[string]any, filter bool) (bool, error) {
 	if ref.Group != api.Group {
-		return p.extensionVisible(session, ref, object), nil
+		return p.extensionVisible(ctx, session, ref, object, filter), nil
 	}
 	if ref.Kind != "Application" {
 		return true, nil
@@ -472,7 +485,7 @@ const (
 // a role the session holds. A desktop entry is then narrowed to the session's
 // own entry, which is the domain rule DASH-C-84 adds; an unverifiable entry is
 // unreadable rather than disclosed.
-func (p *Policy) extensionVisible(session Session, ref controlplane.ObjectRef, object map[string]any) bool {
+func (p *Policy) extensionVisible(ctx context.Context, session Session, ref controlplane.ObjectRef, object map[string]any, filter bool) bool {
 	if p.Extensions == nil {
 		return false
 	}
@@ -490,8 +503,17 @@ func (p *Policy) extensionVisible(session Session, ref controlplane.ObjectRef, o
 		if !roleSatisfies(session.Role, read.RequiredRole) || !declaredReadCovers(read, ref) {
 			continue
 		}
-		if isDesktopEntry(ref) && !desktopEntryVisible(session, object, p.Extensions) {
-			continue
+		// A collection read names the class, not one object: KOSD-C-18's
+		// class grant is the whole admission there, and DASH-C-84 narrows the
+		// page item by item. Only a reference that names an object can ask the
+		// desktop rule, and one whose object cannot be read stays hidden.
+		if isDesktopEntry(ref) && ref.Name != "" {
+			if !desktopEntryVisible(session, object, p.Extensions) {
+				continue
+			}
+			if filter && !p.desktopEntryOwned(ctx, session, ref, object) {
+				continue
+			}
 		}
 		return true
 	}
@@ -527,6 +549,39 @@ func desktopEntryVisible(session Session, object map[string]any, declarations Ex
 	return false
 }
 
+// desktopEntryOwned verifies KOSD-C-139 ownership evidence for one desktop
+// entry a collection read is filtering: the object must carry exactly one
+// confirmed ownership record matching the session's immutable account and the
+// full object identity. Missing, conflicting or unreadable evidence is not
+// verifiable ownership, so DASH-C-84 keeps the entry out of the page.
+func (p *Policy) desktopEntryOwned(ctx context.Context, session Session, ref controlplane.ObjectRef, object map[string]any) bool {
+	if p.Ownership == nil || session.AccountID == "" || session.Username == "" {
+		return false
+	}
+	uid := nestedString(object, "metadata", "uid")
+	if uid == "" {
+		return false
+	}
+	records, err := p.Ownership.OwnershipEvidence(ctx, uid)
+	if err != nil {
+		return false
+	}
+	matches := 0
+	for _, record := range records {
+		if record.Verb != controlplane.DesktopEntryOwnerRecorded || record.Result != controlplane.ResultAccepted {
+			continue
+		}
+		matches++
+		if record.Actor != session.Username || record.ActorAccountID != session.AccountID ||
+			record.ObjectUID != uid || record.ObjectGroup != DesktopEntryGroup ||
+			record.ObjectResource != controlplane.DesktopEntryEvidenceResource ||
+			record.ObjectNamespace != ref.Namespace || record.ObjectName != ref.Name {
+			return false
+		}
+	}
+	return matches == 1
+}
+
 // namesMember reports whether a member list names one username.
 func namesMember(visibility map[string]any, username string) bool {
 	if username == "" {
@@ -549,7 +604,7 @@ func namesMember(visibility map[string]any, username string) bool {
 func (p *Policy) eventVisible(ctx context.Context, session Session, request controlplane.Request) error {
 	ref := request.Ref
 	if ref.Group == api.Group && ref.Kind == "Application" {
-		visible, err := p.visible(ctx, session, ref, request.Object)
+		visible, err := p.visible(ctx, session, ref, request.Object, false)
 		if err != nil {
 			return err
 		}
