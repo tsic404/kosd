@@ -183,9 +183,10 @@ func TestLegacyCatalog__ResolvesInstallationApprovedNamespacesEntriesAndEvidence
 		Group: legacyremoval.DesktopEntryGroup, Resource: legacyremoval.DesktopEntryResource, Namespace: "apps-b",
 	}
 	runtimeMgr := &RuntimeManager{
+		namespace: api.SystemNamespace,
 		registrations: []ControllerRegistration{{
 			Component: "kos-dashboard", ComponentUID: "install-uid-1", Identifier: "kos-dashboard",
-			Controller: "desktop-entry", Install: "kos-dashboard", PackageDigest: digest,
+			Controller: "desktop-entry", Install: api.SystemNamespace, PackageDigest: digest,
 			ServiceAccount: "kos-dashboard-desktop-entry", PermissionsVerified: true,
 		}},
 		ledger: &approval.Ledger{
@@ -270,6 +271,89 @@ func TestLegacyCatalog__ResolvesInstallationApprovedNamespacesEntriesAndEvidence
 	}
 	if _, err := catalog.Role(ctx, legacyremoval.SessionIdentity{Username: "owner", AccountID: "wrong-account-id"}); !errors.Is(err, legacyremoval.ErrAuthorityDenied) {
 		t.Fatalf("Role(wrong accountId) = %v, want ErrAuthorityDenied", err)
+	}
+}
+
+// TestLegacyCatalog__AdmitsTheRegistrationOfTheInstallationNamespace covers
+// KOSD-C-128 / KOSD-TC-209: the install command and the resident loop register
+// the desktop controller with the installation namespace as the install
+// instance. Only that registration drives the approved delete namespaces and
+// opens the cutover gate; a registration naming another install instance or
+// the extension identifier must not.
+func TestLegacyCatalog__AdmitsTheRegistrationOfTheInstallationNamespace(t *testing.T) {
+	projection, digest := desktopProjectionForTest(t)
+	entry := approval.Entry{
+		Component: "kos-dashboard", PackageDigest: digest, Controller: "desktop-entry",
+		Group: legacyremoval.DesktopEntryGroup, Resource: legacyremoval.DesktopEntryResource, Namespace: "apps-a",
+	}
+	tests := []struct {
+		name                  string
+		installationNamespace string
+		registrationInstall   string
+		wantApproved          string
+	}{
+		{
+			name:                  "installation namespace",
+			installationNamespace: api.SystemNamespace,
+			registrationInstall:   api.SystemNamespace,
+			wantApproved:          "apps-a",
+		},
+		{
+			name:                  "non-default installation namespace",
+			installationNamespace: "ops-system",
+			registrationInstall:   "ops-system",
+			wantApproved:          "apps-a",
+		},
+		{
+			name:                  "legacy registration without install instance",
+			installationNamespace: api.SystemNamespace,
+			registrationInstall:   "",
+			wantApproved:          "apps-a",
+		},
+		{
+			name:                  "extension identifier as install instance",
+			installationNamespace: api.SystemNamespace,
+			registrationInstall:   "kos-dashboard",
+		},
+		{
+			name:                  "another installation instance",
+			installationNamespace: api.SystemNamespace,
+			registrationInstall:   "ops-system",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cluster := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+				map[schema.GroupVersionResource]string{
+					desktopEntryResource: "DesktopEntryList",
+					applicationResource:  "ApplicationList",
+				})
+			runtimeMgr := &RuntimeManager{
+				namespace: test.installationNamespace,
+				registrations: []ControllerRegistration{{
+					Component: "kos-dashboard", ComponentUID: "install-uid-1", Identifier: "kos-dashboard",
+					Controller: "desktop-entry", Install: test.registrationInstall, PackageDigest: digest,
+					ServiceAccount: "kos-dashboard-desktop-entry", PermissionsVerified: true,
+				}},
+				ledger: &approval.Ledger{
+					Entries: []approval.Entry{entry},
+					States:  map[string]string{entry.CanonicalKey(): approval.StateActive},
+					Bindings: []approval.Binding{{
+						Entry: entry, ComponentUID: "install-uid-1", PackageDigest: digest,
+						Controller: "desktop-entry", ServiceAccount: "kos-dashboard-desktop-entry",
+						Namespace: "apps-a", Enabled: true,
+					}},
+				},
+			}
+			catalog := newLegacyCatalog(nil, projection, cluster, nil, runtimeMgr)
+			install, err := catalog.Installation(context.Background())
+			if err != nil {
+				t.Fatalf("Installation: %v", err)
+			}
+			if got := strings.Join(install.ApprovedDeleteNamespaces, ","); got != test.wantApproved {
+				t.Fatalf("approved delete namespaces = %q, want %q", got, test.wantApproved)
+			}
+		})
 	}
 }
 
