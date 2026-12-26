@@ -151,7 +151,7 @@ func (c *legacyCatalog) desktopRegistrationLocked(install extension.ClassInstall
 		if registration.Identifier != install.Identifier || !controllers[registration.Controller] {
 			continue
 		}
-		if registration.Install != "" && registration.Install != install.Identifier {
+		if registration.Install != "" && registration.Install != c.installIdentity() {
 			continue
 		}
 		if registration.ComponentUID != "" && registration.ComponentUID != install.UID {
@@ -166,6 +166,16 @@ func (c *legacyCatalog) desktopRegistrationLocked(install extension.ClassInstall
 		return ControllerRegistration{}, false
 	}
 	return matched[0], true
+}
+
+// installIdentity names the install instance the installation writes into its
+// run registration and approval bindings. The install command and the resident
+// loop both use the installation namespace (KOSD-C-115, KOSD-C-116).
+func (c *legacyCatalog) installIdentity() string {
+	if c.runtime != nil && c.runtime.namespace != "" {
+		return c.runtime.namespace
+	}
+	return api.SystemNamespace
 }
 
 // readableNamespaces derives the namespaces the current declaration declares
