@@ -2,6 +2,8 @@ package kernel
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -70,6 +72,23 @@ func TestWebhookEndpoint__publishes_a_service_and_a_token_path(t *testing.T) {
 	}
 	if webhookOf(endpoint) == nil {
 		t.Fatal("the install pass was not handed the published endpoint")
+	}
+}
+
+// TestWebhookEndpoint__service_reference_serves_its_published_path covers
+// KOSD-TC-198 and KOSD-C-99/C-100: the standard deployment publishes a Service
+// reference, and the running kernel calls the path in Service.Path. That call
+// must reach the judgement rather than be refused by the endpoint itself.
+func TestWebhookEndpoint__service_reference_serves_its_published_path(t *testing.T) {
+	endpoint, _, err := webhookEndpoint(":8443", "", "kos-system/kos-control-plane:9443")
+	if err != nil {
+		t.Fatalf("build the service endpoint: %v", err)
+	}
+	handler := reference.NewService(&reference.Service{Endpoint: endpoint}).AdmissionHandler()
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, endpoint.Service.Path, nil))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("the published Service path answered %d, want the handler's 400", recorder.Code)
 	}
 }
 

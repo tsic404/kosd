@@ -323,6 +323,39 @@ func TestAdmissionHandler__serves_only_its_published_path(t *testing.T) {
 	}
 }
 
+// TestAdmissionHandler__serves_the_published_service_path covers KOSD-TC-198 /
+// KOSD-C-99/C-100: the standard deployment publishes an in-cluster Service
+// whose path lives in Endpoint.Service.Path while Endpoint.URL is empty. A
+// matching call must reach the judgement (a malformed body is the handler's
+// 400, not a 404), and a call on another path must still be refused.
+func TestAdmissionHandler__serves_the_published_service_path(t *testing.T) {
+	published := NewService(&Service{Endpoint: WebhookEndpoint{Service: &WebhookService{
+		Namespace: "kos-system", Name: "kos-control-plane", Port: 9443,
+		Path: WebhookPath + "/secret",
+	}}}).AdmissionHandler()
+
+	recorder := httptest.NewRecorder()
+	published.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, WebhookPath+"/secret", nil))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("the published Service path answered %d, want the handler's 400", recorder.Code)
+	}
+
+	recorder = httptest.NewRecorder()
+	published.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, WebhookPath+"/other", nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("an unpublished Service path answered %d, want 404", recorder.Code)
+	}
+
+	withoutPath := NewService(&Service{Endpoint: WebhookEndpoint{Service: &WebhookService{
+		Namespace: "kos-system", Name: "kos-control-plane", Port: 9443,
+	}}}).AdmissionHandler()
+	recorder = httptest.NewRecorder()
+	withoutPath.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, WebhookPath+"/", nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("a Service endpoint without a published path answered %d, want 404", recorder.Code)
+	}
+}
+
 // TestJudgementReason__explains_each_refusal_kind covers KOSD-TC-197's error
 // surface: each judgement the gate can reach names its own cause, and an
 // unknown cause is reported verbatim.

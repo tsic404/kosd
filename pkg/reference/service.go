@@ -166,8 +166,13 @@ func (s *Service) AdmissionHandler() http.Handler {
 
 // serves reports whether a request reaches the endpoint this process published.
 // An unconfigured endpoint serves nothing, and a request without the endpoint's
-// path is not the running kernel's admission call.
+// path is not the running kernel's admission call. A cluster deployment
+// publishes a Service reference whose path is Service.Path rather than a URL,
+// so the published path is read from whichever shape the endpoint carries.
 func (s *Service) serves(path string) bool {
+	if s.Endpoint.Service != nil {
+		return s.Endpoint.Service.Path != "" && s.Endpoint.Service.Path == path
+	}
 	if s.Endpoint.URL == "" {
 		return false
 	}
