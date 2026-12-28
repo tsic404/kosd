@@ -35,6 +35,10 @@ const WriteFailureAnnotation = "kos.tsic.top/write-failure"
 // same-code annotation written by someone else (KOSD-C-105, KOSD-C-128).
 const WriteFailureResultAnnotation = "kos.tsic.top/write-failure-result"
 
+// WriteSuccessAnnotation is the KOSD-C-138 success terminal marker. Failure
+// projection never adds a failure next to an existing success terminal.
+const WriteSuccessAnnotation = "kos.tsic.top/write-success"
+
 // Persisted stages of one admitted ordinary DesktopEntry write (KOSD-C-128).
 // Each transition is a compare-and-set expecting the stage that performs it.
 // ErrUserWriteModeConflict reports a concurrent create that used the same

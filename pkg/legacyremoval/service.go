@@ -1331,9 +1331,9 @@ func (s *Service) confirmSuccess(ctx context.Context, accepted Accepted, install
 		return false
 	}
 	placeholder, placeholderFound, placeholderErr := s.catalog.ReadDesktopEntry(ctx, accepted.Namespace, accepted.PlaceholderName)
+	_, placeholderHasFailure := placeholder.Annotations[WriteFailureAnnotation]
 	if placeholderErr != nil || !placeholderFound || placeholder.UID != accepted.PlaceholderUID ||
-		!placeholderMatches(placeholder, accepted.PlaceholderUID) ||
-		placeholder.Annotations[WriteFailureAnnotation] != "" {
+		!placeholderMatches(placeholder, accepted.PlaceholderUID) || placeholderHasFailure {
 		return false
 	}
 	target, found, err := s.catalog.ReadDesktopEntry(ctx, accepted.Namespace, accepted.Name)
@@ -1345,16 +1345,21 @@ func (s *Service) confirmSuccess(ctx context.Context, accepted Accepted, install
 		return false
 	}
 	bind := executionBindingFromAccepted(accepted, install)
-	if placeholder.Annotations[WriteSuccessAnnotation] != "true" {
+	success, hasSuccess := placeholder.Annotations[WriteSuccessAnnotation]
+	if hasSuccess && success != "true" {
+		return false
+	}
+	if !hasSuccess {
 		if err := s.executor.WriteTerminal(ctx, bind, accepted.Namespace, accepted.PlaceholderName,
 			accepted.PlaceholderUID, placeholder.ResourceVersion, WriteSuccessAnnotation, "true"); err != nil {
 			return false
 		}
 		placeholder, placeholderFound, placeholderErr = s.catalog.ReadDesktopEntry(ctx, accepted.Namespace, accepted.PlaceholderName)
+		_, placeholderHasFailure = placeholder.Annotations[WriteFailureAnnotation]
 		if placeholderErr != nil || !placeholderFound || placeholder.UID != accepted.PlaceholderUID ||
 			!placeholderMatches(placeholder, accepted.PlaceholderUID) ||
 			placeholder.Annotations[WriteSuccessAnnotation] != "true" ||
-			placeholder.Annotations[WriteFailureAnnotation] != "" {
+			placeholderHasFailure {
 			return false
 		}
 	}
@@ -1407,9 +1412,9 @@ func (s *Service) reclaimAccepted(ctx context.Context, accepted Accepted) bool {
 		// original placeholder UID.
 		return s.store.MarkSuccessReclaimed(ctx, accepted.SessionHash, accepted.RequestID, s.clock()) == nil
 	}
+	_, placeholderHasFailure := placeholder.Annotations[WriteFailureAnnotation]
 	if !placeholderMatches(placeholder, accepted.PlaceholderUID) ||
-		placeholder.Annotations[WriteSuccessAnnotation] != "true" ||
-		placeholder.Annotations[WriteFailureAnnotation] != "" {
+		placeholder.Annotations[WriteSuccessAnnotation] != "true" || placeholderHasFailure {
 		return false
 	}
 	if err := s.executor.ReclaimPlaceholder(ctx, bind, accepted.Namespace, accepted.PlaceholderName,
@@ -1437,16 +1442,17 @@ func (s *Service) recordFailure(ctx context.Context, accepted Accepted, install 
 		return
 	}
 	placeholder, found, err := s.catalog.ReadDesktopEntry(ctx, accepted.Namespace, accepted.PlaceholderName)
+	_, placeholderHasSuccess := placeholder.Annotations[WriteSuccessAnnotation]
 	if err != nil || !found || placeholder.UID != accepted.PlaceholderUID ||
-		!placeholderMatches(placeholder, accepted.PlaceholderUID) ||
-		placeholder.Annotations[WriteSuccessAnnotation] != "" {
+		!placeholderMatches(placeholder, accepted.PlaceholderUID) || placeholderHasSuccess {
 		return
 	}
 	bind := executionBindingFromAccepted(accepted, install)
-	if existing := placeholder.Annotations[WriteFailureAnnotation]; existing != "" && existing != code {
+	existing, hasFailure := placeholder.Annotations[WriteFailureAnnotation]
+	if hasFailure && existing != code {
 		return
 	}
-	if placeholder.Annotations[WriteFailureAnnotation] == "" {
+	if !hasFailure {
 		if err := s.executor.WriteTerminal(ctx, bind, accepted.Namespace, accepted.PlaceholderName,
 			accepted.PlaceholderUID, placeholder.ResourceVersion, WriteFailureAnnotation, code); err != nil {
 			return
@@ -1456,7 +1462,8 @@ func (s *Service) recordFailure(ctx context.Context, accepted Accepted, install 
 			return
 		}
 	}
-	if placeholder.Annotations[WriteFailureAnnotation] != code || placeholder.Annotations[WriteSuccessAnnotation] != "" {
+	_, placeholderHasSuccess = placeholder.Annotations[WriteSuccessAnnotation]
+	if placeholder.Annotations[WriteFailureAnnotation] != code || placeholderHasSuccess {
 		return
 	}
 	evidence := terminalEvidence(placeholder, accepted.TargetUID, false)

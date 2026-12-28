@@ -744,15 +744,7 @@ func (s *Server) submit(ctx context.Context, request Request) (submitResult, *re
 	case VerbSuccess:
 		return submitResult{}, s.recordSuccess(ctx, request)
 	case VerbPlaceholderCreate:
-		uid, failure := s.createPlaceholder(ctx, request)
-		if failure != nil {
-			return submitResult{}, failure
-		}
-		current, err := s.resource(request).Get(ctx, request.Name, metav1.GetOptions{})
-		if err == nil {
-			return submitResult{UID: uid, ResourceVersion: current.GetResourceVersion()}, nil
-		}
-		return submitResult{UID: uid}, nil
+		return s.createPlaceholder(ctx, request)
 	case VerbPlaceholderReclaim:
 		return submitResult{}, s.reclaimPlaceholder(ctx, request)
 	}
@@ -761,27 +753,19 @@ func (s *Server) submit(ctx context.Context, request Request) (submitResult, *re
 
 // recordFailure writes the stable failure reason onto the accepted placeholder
 // (KOSD-C-105). It changes metadata.annotations only: neither the business spec
-// nor status is touched.
+// nor status is touched. The executor holds no read on the class (KOSD-C-103):
+// the merge patch names the admitted UID and version, and the API server
+// refuses a different object or a moved version. The trusted entry reads the
+// placeholder before and after the patch and retains the confirmed result.
 func (s *Server) recordFailure(ctx context.Context, request Request) *refusal {
-	// A merge patch writes the one annotation and nothing else: the executor
-	// holds no read on the class and must not rewrite the business spec or the
-	// status (KOSD-C-105).
-	resourceVersion := request.PlaceholderResourceVersion
 	annotations := map[string]string{controlplane.WriteFailureAnnotation: request.Failure}
-	if request.PlaceholderUID != "" {
-		var failure *refusal
-		resourceVersion, failure = s.verifyFailureTarget(ctx, request)
-		if failure != nil {
-			return failure
-		}
+	if request.PlaceholderUID != "" && request.WriteID != "" {
 		// The internal result identity is written in the same patch as the
 		// public reason so a later recovery can prove this result projected
 		// the annotation (KOSD-C-105, KOSD-C-128).
-		if request.WriteID != "" {
-			annotations[controlplane.WriteFailureResultAnnotation] = request.WriteID
-		}
+		annotations[controlplane.WriteFailureResultAnnotation] = request.WriteID
 	}
-	patch, err := terminalPatch(annotations, request.PlaceholderUID, resourceVersion)
+	patch, err := terminalPatch(annotations, request.PlaceholderUID, request.PlaceholderResourceVersion)
 	if err != nil {
 		return submitFailure(err)
 	}
@@ -793,60 +777,13 @@ func (s *Server) recordFailure(ctx context.Context, request Request) *refusal {
 	return nil
 }
 
-// verifyFailureTarget pins an ordinary placeholder failure annotation to the
-// exact object and version the control plane admitted (KOSD-C-105,
-// KOSD-C-128). A legacy removal placeholder keeps the stricter KOSD-C-138
-// terminal verification.
-func (s *Server) verifyFailureTarget(ctx context.Context, request Request) (string, *refusal) {
-	current, err := s.resource(request).Get(ctx, request.Placeholder, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return "", &refusal{http.StatusNotFound, "not_found", "占位对象不存在"}
-	}
-	if err != nil {
-		return "", submitFailure(err)
-	}
-	if current.GetAnnotations()[legacyremoval.WriteOperationLabel] == legacyremoval.WriteOperationRemoval {
-		return s.verifyLegacyTerminal(ctx, request, controlplane.WriteFailureAnnotation, request.Failure)
-	}
-	if string(current.GetUID()) != request.PlaceholderUID {
-		return "", &refusal{http.StatusConflict, "conflict", "占位对象身份已变化"}
-	}
-	annotations := current.GetAnnotations()
-	if success, present := annotations[legacyremoval.WriteSuccessAnnotation]; present && success != "" {
-		return "", &refusal{http.StatusConflict, "conflict", "占位已记录成功终态"}
-	}
-	existingReason := annotations[controlplane.WriteFailureAnnotation]
-	existingResult := annotations[controlplane.WriteFailureResultAnnotation]
-	if existingReason != "" {
-		// A same-reason annotation is only this result's projection when it
-		// carries the bound result identity; an isolated same-code annotation
-		// never settles or re-labels it (KOSD-C-105).
-		if existingReason != request.Failure || existingResult != request.WriteID {
-			return "", &refusal{http.StatusConflict, "conflict", "占位失败注解不可修改"}
-		}
-		// The annotation is already the confirmed projection of this result;
-		// the patch that wrote it advanced the version, so the original
-		// precondition no longer applies.
-		return current.GetResourceVersion(), nil
-	}
-	if existingResult != "" {
-		return "", &refusal{http.StatusConflict, "conflict", "占位失败注解不可修改"}
-	}
-	if request.PlaceholderResourceVersion != "" && current.GetResourceVersion() != request.PlaceholderResourceVersion {
-		return "", &refusal{http.StatusConflict, "conflict", "占位对象版本已变化"}
-	}
-	return current.GetResourceVersion(), nil
-}
-
 // recordSuccess writes the success annotation on the exact placeholder object
-// after storage confirmed the original target UID is gone (KOSD-C-138).
+// after storage confirmed the original target UID is gone (KOSD-C-138). Like
+// recordFailure it relies on the UID and version preconditions the API server
+// enforces on the merge patch rather than reading the object first.
 func (s *Server) recordSuccess(ctx context.Context, request Request) *refusal {
-	resourceVersion, failure := s.verifyLegacyTerminal(ctx, request, legacyremoval.WriteSuccessAnnotation, "true")
-	if failure != nil {
-		return failure
-	}
 	patch, err := terminalPatch(map[string]string{legacyremoval.WriteSuccessAnnotation: "true"},
-		request.PlaceholderUID, resourceVersion)
+		request.PlaceholderUID, request.PlaceholderResourceVersion)
 	if err != nil {
 		return submitFailure(err)
 	}
@@ -854,54 +791,6 @@ func (s *Server) recordSuccess(ctx context.Context, request Request) *refusal {
 		return submitFailure(err)
 	}
 	return nil
-}
-
-// verifyLegacyTerminal reads the exact placeholder before a legacy removal
-// terminal annotation is written and refuses a different object, a moved
-// version, a conflicting terminal annotation or a non-placeholder
-// (KOSD-C-138). It returns the version the patch must name as its
-// precondition.
-func (s *Server) verifyLegacyTerminal(ctx context.Context, request Request, annotation, value string) (string, *refusal) {
-	current, err := s.resource(request).Get(ctx, request.Placeholder, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return "", &refusal{http.StatusNotFound, "not_found", "占位对象不存在"}
-	}
-	if err != nil {
-		return "", submitFailure(err)
-	}
-	if string(current.GetUID()) != request.PlaceholderUID {
-		return "", &refusal{http.StatusConflict, "conflict", "占位对象身份已变化"}
-	}
-	if request.PlaceholderResourceVersion != "" && current.GetResourceVersion() != request.PlaceholderResourceVersion {
-		return "", &refusal{http.StatusConflict, "conflict", "占位对象版本已变化"}
-	}
-	labels := current.GetLabels()
-	annotations := current.GetAnnotations()
-	if labels[legacyremoval.PlaceholderLabel] != "true" ||
-		annotations[legacyremoval.WriteOperationLabel] != legacyremoval.WriteOperationRemoval {
-		return "", &refusal{http.StatusConflict, "conflict", "目标对象不是本次受理的占位"}
-	}
-	success, hasSuccess := annotations[legacyremoval.WriteSuccessAnnotation]
-	failure, hasFailure := annotations[legacyremoval.WriteFailureAnnotation]
-	if hasSuccess && hasFailure {
-		return "", &refusal{http.StatusConflict, "conflict", "占位已存在冲突的终态注解"}
-	}
-	if annotation == legacyremoval.WriteSuccessAnnotation {
-		if hasFailure {
-			return "", &refusal{http.StatusConflict, "conflict", "占位已记录失败终态"}
-		}
-		if hasSuccess && success != value {
-			return "", &refusal{http.StatusConflict, "conflict", "占位成功注解不可修改"}
-		}
-	} else {
-		if hasSuccess {
-			return "", &refusal{http.StatusConflict, "conflict", "占位已记录成功终态"}
-		}
-		if hasFailure && failure != value {
-			return "", &refusal{http.StatusConflict, "conflict", "占位失败注解不可修改"}
-		}
-	}
-	return current.GetResourceVersion(), nil
 }
 
 func terminalPatch(annotations map[string]string, uid, resourceVersion string) ([]byte, error) {
@@ -920,7 +809,7 @@ func terminalPatch(annotations map[string]string, uid, resourceVersion string) (
 // createPlaceholder creates the independent KOSD-C-138 placeholder object.
 // Only the executor builds its labels, annotations and empty spec; a caller
 // cannot submit marker labels or business fields.
-func (s *Server) createPlaceholder(ctx context.Context, request Request) (types.UID, *refusal) {
+func (s *Server) createPlaceholder(ctx context.Context, request Request) (submitResult, *refusal) {
 	object := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": request.Group + "/" + request.Version,
 		"kind":       request.Kind,
@@ -939,38 +828,21 @@ func (s *Server) createPlaceholder(ctx context.Context, request Request) (types.
 	created, err := s.resource(request).Create(ctx, object, metav1.CreateOptions{FieldManager: FieldManager})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			return "", &refusal{http.StatusConflict, "name_taken", "占位名称已被占用"}
+			return submitResult{}, &refusal{http.StatusConflict, "name_taken", "占位名称已被占用"}
 		}
-		return "", submitFailure(err)
+		return submitResult{}, submitFailure(err)
 	}
-	return created.GetUID(), nil
+	return submitResult{UID: created.GetUID(), ResourceVersion: created.GetResourceVersion()}, nil
 }
 
 // reclaimPlaceholder removes a successful placeholder by its own UID and
-// version precondition (KOSD-C-138).
+// version precondition (KOSD-C-138). The trusted entry has already verified
+// the placeholder carries the confirmed success terminal and no failure
+// annotation; the API server refuses the delete if the object changed.
 func (s *Server) reclaimPlaceholder(ctx context.Context, request Request) *refusal {
-	current, err := s.resource(request).Get(ctx, request.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return submitFailure(err)
-	}
-	if string(current.GetUID()) != request.UID || current.GetResourceVersion() != request.ResourceVersion {
-		return &refusal{http.StatusConflict, "conflict", "占位对象身份或版本已变化"}
-	}
-	annotations := current.GetAnnotations()
-	if current.GetLabels()[legacyremoval.PlaceholderLabel] != "true" ||
-		annotations[legacyremoval.WriteOperationLabel] != legacyremoval.WriteOperationRemoval ||
-		annotations[legacyremoval.WriteFailureAnnotation] != "" {
-		return &refusal{http.StatusConflict, "conflict", "不能回收失败占位或非占位对象"}
-	}
-	if success, present := annotations[legacyremoval.WriteSuccessAnnotation]; present && success != "true" {
-		return &refusal{http.StatusConflict, "conflict", "占位成功注解不合法"}
-	}
 	version := request.ResourceVersion
 	uid := types.UID(request.UID)
-	err = s.resource(request).Delete(ctx, request.Name, metav1.DeleteOptions{
+	err := s.resource(request).Delete(ctx, request.Name, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version},
 	})
 	if err != nil && !apierrors.IsNotFound(err) {

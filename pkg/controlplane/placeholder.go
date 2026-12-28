@@ -508,9 +508,33 @@ func (s *Server) projectFailure(ctx context.Context, object desiredObject, stage
 			// not be re-checked (KOSD-C-105, KOSD-C-128).
 			return true
 		}
+		if success, present := existing[WriteSuccessAnnotation]; present && success != "" {
+			s.log.Warn("skip recording a failure on an object with a success terminal", "object", object.Ref.String())
+			return false
+		}
+		existingReason := existing[WriteFailureAnnotation]
+		existingResult := existing[WriteFailureResultAnnotation]
+		if existingReason != "" {
+			// The terminal annotation is immutable once written: the executor
+			// holds no read on the class, so the trusted entry refuses a
+			// different failure or a different bound result here (KOSD-C-105).
+			if existingReason != reason || existingResult != resultID {
+				s.log.Warn("skip recording a failure over another failure annotation", "object", object.Ref.String())
+				return false
+			}
+		} else if existingResult != "" {
+			s.log.Warn("skip recording a failure over a bound failure result", "object", object.Ref.String())
+			return false
+		}
 		if anchorRV != "" && current.GetResourceVersion() != anchorRV {
 			s.log.Warn("skip recording a failure on a changed object version", "object", object.Ref.String())
 			return false
+		}
+		if anchorRV == "" {
+			// The executor writes the failure annotation with the object
+			// version as a precondition; the admitted version is the one just
+			// read.
+			anchorRV = current.GetResourceVersion()
 		}
 		if err := s.recordFailureResult(ctx, object, staged, anchorRV, resultID, reason, failure, userWriteStageMetaFrom(ctx)); err != nil {
 			s.log.Error("record the failure result through the executor", "object", object.Ref.String(), "error", err.Message)
