@@ -55,6 +55,50 @@ func (d DirectoryArtifacts) Fetch(_ context.Context, reference string) ([]byte, 
 	return content, nil
 }
 
+// FetchDigest returns the package in the directory whose verified digest is
+// the named one. A legacy contribution inventory names only the served
+// artifact's digest, so locating it proves the recovered declaration belongs
+// to the version that was served (KOSD-C-73:19, KOSD-C-102).
+func (d DirectoryArtifacts) FetchDigest(_ context.Context, digest string) ([]byte, error) {
+	named, ok := parseDigest(digest)
+	if !ok {
+		return nil, fmt.Errorf("package digest %q is not sha256:<hex>", digest)
+	}
+	if strings.TrimSpace(d.Root) == "" {
+		return nil, errors.New("no package directory is configured")
+	}
+	var found []byte
+	err := filepath.WalkDir(d.Root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil || info.Size() > maxArtifactBytes {
+			return nil
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		artifact, err := Read(content)
+		if err != nil || artifact.Digest != named {
+			return nil
+		}
+		found = content
+		return fs.SkipAll
+	})
+	if err != nil {
+		return nil, fmt.Errorf("search the package directory: %w", err)
+	}
+	if found == nil {
+		return nil, fmt.Errorf("artifact %s is not available under %s", named, d.Root)
+	}
+	return found, nil
+}
+
 // file resolves one reference inside Root. A component names a clean relative
 // path; an absolute path or one that climbs out of Root is refused, so a
 // component can only read a package the directory holds.

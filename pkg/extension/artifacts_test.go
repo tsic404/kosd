@@ -102,6 +102,43 @@ func TestDirectoryArtifactsReportsUnreadableArtifacts(t *testing.T) {
 	}
 }
 
+// TestDirectoryArtifactsResolvesAnArtifactByVerifiedDigest pins the lookup a
+// legacy inventory needs: the artifact is found by the digest its content
+// carries, so the recovered declaration provably belongs to the served package
+// (KOSD-C-73:19, KOSD-C-102).
+func TestDirectoryArtifactsResolvesAnArtifactByVerifiedDigest(t *testing.T) {
+	root := t.TempDir()
+	first, firstDigest, err := Pack(Declaration{Identifier: "kos.first", Version: "1.0.0"}, nil)
+	if err != nil {
+		t.Fatalf("pack first: %v", err)
+	}
+	second, secondDigest, err := Pack(Declaration{Identifier: "kos.second", Version: "2.0.0"}, nil)
+	if err != nil {
+		t.Fatalf("pack second: %v", err)
+	}
+	writeArtifactFile(t, root, "dist/first.tar.gz", first)
+	writeArtifactFile(t, root, "dist/nested/second.tar.gz", second)
+	source := DirectoryArtifacts{Root: root}
+
+	found, err := source.FetchDigest(context.Background(), secondDigest)
+	if err != nil {
+		t.Fatalf("fetch digest: %v", err)
+	}
+	if !bytes.Equal(found, second) {
+		t.Fatal("fetch digest returned bytes for another artifact")
+	}
+	if _, err := source.FetchDigest(context.Background(), "sha256:"+strings.Repeat("0", 64)); err == nil ||
+		!strings.Contains(err.Error(), "is not available under") {
+		t.Fatalf("absent digest error = %v, want it reported as unavailable", err)
+	}
+	if _, err := source.FetchDigest(context.Background(), "sha:"+firstDigest); err == nil {
+		t.Fatal("a malformed digest was accepted")
+	}
+	if _, err := (DirectoryArtifacts{}).FetchDigest(context.Background(), firstDigest); err == nil {
+		t.Fatal("an unconfigured directory source served a digest lookup")
+	}
+}
+
 // writeArtifactFile writes one package entry below root.
 func writeArtifactFile(t *testing.T, root, reference string, content []byte) {
 	t.Helper()

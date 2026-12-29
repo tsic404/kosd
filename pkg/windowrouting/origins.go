@@ -256,6 +256,10 @@ type ClaimRequest struct {
 	// not claim new origins and must not revoke the version of the same
 	// application that is still active in the registry (KOSD-C-130).
 	Rejected bool
+	// Hold keeps every existing claim of ComponentUID unchanged for this pass:
+	// a served version whose recovery temporarily failed is neither withdrawn
+	// nor replaced, and its origins stay reserved (KOSD-C-73:19, KOSD-C-130).
+	Hold bool
 }
 
 // ClaimConflict reports why one application could not claim its origins.
@@ -280,32 +284,56 @@ func (c ClaimConflict) String() string {
 // plane only updates it, so a missing object is reported instead of created
 // (KOSD-C-115, KOSD-C-130).
 func ReconcileClaims(ctx context.Context, store ClaimStore, requests []ClaimRequest) (map[string]bool, []ClaimConflict, error) {
+	accepted, conflicts, _, err := ReconcileClaimsWithAtomicComponents(ctx, store, requests, nil)
+	return accepted, conflicts, err
+}
+
+// ReconcileClaimsWithAtomicComponents applies one loader pass to the
+// authoritative registry and admits every component named in atomicComponents
+// as a whole. When the snapshot refuses any application of an atomic component,
+// none of the candidate claims are written and the component is returned in
+// withheld: the caller rolls that component back and retries against a fresh
+// snapshot, so a successful commit never carries a claim for part of a refused
+// candidate version (KOSD-C-130). Components outside atomicComponents keep the
+// per-application admission ReconcileClaims documents.
+func ReconcileClaimsWithAtomicComponents(ctx context.Context, store ClaimStore, requests []ClaimRequest, atomicComponents map[string]bool) (map[string]bool, []ClaimConflict, map[string]bool, error) {
 	if store == nil {
-		return nil, nil, fmt.Errorf("windowrouting: no claim store")
+		return nil, nil, nil, fmt.Errorf("windowrouting: no claim store")
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		current, err := store.Read(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		next, accepted, conflicts, err := computeClaims(current, requests)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
+		}
+		withheld := map[string]bool{}
+		for _, conflict := range conflicts {
+			if atomicComponents[conflict.ComponentUID] {
+				withheld[conflict.ComponentUID] = true
+			}
+		}
+		if len(withheld) > 0 {
+			// The snapshot refuses part of an atomic component, so nothing is
+			// committed: the caller rolls it back before the next attempt.
+			return accepted, conflicts, withheld, nil
 		}
 		if claimsEqual(current.Claims, next) {
-			return accepted, conflicts, nil
+			return accepted, conflicts, nil, nil
 		}
 		updated, err := store.CASUpdate(ctx, current.UID, current.ResourceVersion, OriginClaims{Claims: next})
 		if errors.Is(err, ErrClaimsConflict) || errors.Is(err, ErrClaimsMissing) {
 			continue
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		_ = updated
-		return accepted, conflicts, nil
+		return accepted, conflicts, nil, nil
 	}
-	return nil, nil, ErrClaimsConflict
+	return nil, nil, nil, ErrClaimsConflict
 }
 
 func computeClaims(current OriginClaims, requests []ClaimRequest) (map[string]OriginClaim, map[string]bool, []ClaimConflict, error) {
@@ -315,6 +343,7 @@ func computeClaims(current OriginClaims, requests []ClaimRequest) (map[string]Or
 	}
 	accepted := map[string]bool{}
 	rejectedApps := map[string]bool{}
+	protected := map[string]bool{}
 	conflicts := make([]ClaimConflict, 0)
 
 	// Order requests deterministically so concurrent contenders resolve the
@@ -328,6 +357,10 @@ func computeClaims(current OriginClaims, requests []ClaimRequest) (map[string]Or
 	})
 	for _, request := range ordered {
 		key := request.ComponentUID + "|" + request.AppID
+		if request.Hold {
+			protected[request.ComponentUID] = true
+			continue
+		}
 		if request.Rejected {
 			rejectedApps[key] = true
 			continue
@@ -399,6 +432,12 @@ func computeClaims(current OriginClaims, requests []ClaimRequest) (map[string]Or
 	}
 	for origin, claim := range next {
 		if held[origin] {
+			continue
+		}
+		// A component whose served version could not be confirmed this pass is
+		// neither disabled nor withdrawn: keep its existing claims, including
+		// their digest, state and binding (KOSD-C-73:19, KOSD-C-130).
+		if protected[claim.ComponentUID] {
 			continue
 		}
 		// A rejected upgrade must not revoke the version of the same

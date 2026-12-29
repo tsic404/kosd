@@ -194,12 +194,16 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// the only state a rollback can restore: a snapshot taken after the
 	// pre-registration would restore the pre-registration itself (C-102).
 	previousRecords, snapshotErrors := i.readInventories(ctx, live.requests)
+	previousActive, previousErrors, previousUnconfirmed := i.activatedInventories(ctx, previousRecords, live.requests)
 	for index := range live.requests {
 		// A component whose standing record cannot be read cannot be taken back:
 		// it is not recorded and not served this round, so nothing it would have
 		// written can escape a rollback (C-102).
 		if failure, failed := snapshotErrors[live.requests[index].Name]; failed {
 			live.requests[index].RecordError = failure
+		}
+		if failure, failed := previousErrors[live.requests[index].Name]; failed {
+			live.requests[index].PreviousError = failure
 		}
 	}
 	recordErrors := i.recordInstallations(ctx, live.requests)
@@ -220,7 +224,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// their dependents, so a failure never leaves a downstream fact behind. The
 	// records standing before the pass are kept, because this first evaluation
 	// cannot see a held instance the gate may prefer over a live candidate.
-	_, serving, err := i.serve(ctx, live, live.requests, nil)
+	_, serving, err := i.serve(ctx, live, live.requests, nil, previousActive, previousUnconfirmed)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +258,8 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// restore what the pass is about to write for it (C-102).
 	added := make([]Request, 0, len(read.requests))
 	for _, request := range read.requests {
-		if _, known := previousRecords[request.Name]; !known {
+		before, known := previousRecords[request.Name]
+		if !known || before.uid != types.UID(request.UID) {
 			added = append(added, request)
 		}
 	}
@@ -272,6 +277,12 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 					read.requests[index].RecordError = failure
 				}
 			}
+		}
+	}
+	previousActive, previousErrors, previousUnconfirmed = i.activatedInventories(ctx, previousRecords, read.requests)
+	for index := range read.requests {
+		if failure, failed := previousErrors[read.requests[index].Name]; failed {
+			read.requests[index].PreviousError = failure
 		}
 	}
 	// The second read builds fresh requests; keep the record outcome the gate
@@ -313,7 +324,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 	// keeps is served here too, so every instance in the projection has the fact
 	// that names it and a failed write removes it from the projection instead of
 	// publishing it unrecorded (C-28, C-102).
-	assessment, _, err := i.serve(ctx, read, requests, heldContributions)
+	assessment, _, err := i.serve(ctx, read, requests, heldContributions, previousActive, previousUnconfirmed)
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +358,7 @@ func (i *Installer) Install(ctx context.Context) (*Installation, error) {
 				}
 			}
 		}
-		releasedAssessment, err = i.serveAssessment(ctx, read, requests, remaining, i.evaluate(ctx, requests, remaining))
+		releasedAssessment, err = i.serveAssessment(ctx, read, requests, remaining, previousActive, previousUnconfirmed, i.evaluate(ctx, requests, remaining, previousActive, previousUnconfirmed))
 		if err != nil {
 			return nil, err
 		}
@@ -1053,8 +1064,8 @@ func sameJSON(left, right any) bool {
 // cannot be written leaves the served set for this round, because the next
 // evaluation no longer admits it, and the projection is rebuilt from that
 // reduced set before it is published.
-func (i *Installer) serve(ctx context.Context, read componentRead, requests []Request, held map[string]Loaded) (Assessment, map[string]bool, error) {
-	assessment, err := i.serveAssessment(ctx, read, requests, held, i.evaluate(ctx, requests, held))
+func (i *Installer) serve(ctx context.Context, read componentRead, requests []Request, held map[string]Loaded, previous map[string]Registered, unconfirmed map[string]error) (Assessment, map[string]bool, error) {
+	assessment, err := i.serveAssessment(ctx, read, requests, held, previous, unconfirmed, i.evaluate(ctx, requests, held, previous, unconfirmed))
 	if err != nil {
 		return Assessment{}, nil, err
 	}
@@ -1070,7 +1081,7 @@ func (i *Installer) serve(ctx context.Context, read componentRead, requests []Re
 // the set, the projection is rebuilt and the remaining facts are recorded again
 // (C-28, C-102). Both the pass and the projection a release publishes run
 // through it, so neither can publish an instance it did not record.
-func (i *Installer) serveAssessment(ctx context.Context, read componentRead, requests []Request, held map[string]Loaded, assessment Assessment) (Assessment, error) {
+func (i *Installer) serveAssessment(ctx context.Context, read componentRead, requests []Request, held map[string]Loaded, previous map[string]Registered, unconfirmed map[string]error, assessment Assessment) (Assessment, error) {
 	for round := 0; ; round++ {
 		if err := i.withholdUnservedClasses(ctx, &assessment); err != nil {
 			return Assessment{}, err
@@ -1084,28 +1095,154 @@ func (i *Installer) serveAssessment(ctx context.Context, read componentRead, req
 				requests[index].RecordError = failure
 			}
 		}
-		assessment = i.evaluate(ctx, requests, held)
+		assessment = i.evaluate(ctx, requests, held, previous, unconfirmed)
 	}
 	return assessment, nil
 }
 
 // evaluate runs the install rules with this process's deployment facts.
-func (i *Installer) evaluate(ctx context.Context, requests []Request, held map[string]Loaded) Assessment {
-	return i.evaluateWithClaims(ctx, requests, held, i.Claims)
+func (i *Installer) evaluate(ctx context.Context, requests []Request, held map[string]Loaded, previous map[string]Registered, unconfirmed map[string]error) Assessment {
+	return i.evaluateWithClaims(ctx, requests, held, i.Claims, previous, unconfirmed)
 }
 
 // evaluateReadOnly runs the same rules for the upgrade preflight, which must
 // not write the origin claim registry (KOSD-C-130).
 func (i *Installer) evaluateReadOnly(ctx context.Context, requests []Request, held map[string]Loaded) Assessment {
-	return i.evaluateWithClaims(ctx, requests, held, nil)
+	return i.evaluateWithClaims(ctx, requests, held, nil, nil, nil)
 }
 
-func (i *Installer) evaluateWithClaims(ctx context.Context, requests []Request, held map[string]Loaded, claims windowrouting.ClaimStore) Assessment {
+func (i *Installer) evaluateWithClaims(ctx context.Context, requests []Request, held map[string]Loaded, claims windowrouting.ClaimStore, previous map[string]Registered, unconfirmed map[string]error) Assessment {
 	return EvaluateWithOptions(ctx, requests, i.frameworks(), held, EvaluationOptions{
-		ConsoleOrigin:     i.ConsoleOrigin,
-		EnforceAppOrigins: true,
-		Claims:            claims,
+		ConsoleOrigin:       i.ConsoleOrigin,
+		EnforceAppOrigins:   true,
+		Claims:              claims,
+		Previous:            previous,
+		PreviousUnconfirmed: unconfirmed,
 	})
+}
+
+// activatedInventories selects the served contribution records a pass reads as
+// the versions active before it (KOSD-C-73:19, KOSD-C-102). A snapshot only
+// applies to the same component UID, and a record that does not carry the
+// complete declaration facts recovers its version from the existing Provider
+// registration (when it names none) and its framework range and permissions
+// from the artifact whose verified digest the record carries. A non-empty
+// version alone is not enough: a record written before the framework range and
+// permissions were stored still lacks them and must not stand in as a complete
+// served snapshot. A component whose served version cannot be confirmed is
+// reported in failures instead of failing the whole pass: only that component
+// and its dependents lose service while its inventory stays.
+func (i *Installer) activatedInventories(ctx context.Context, records map[string]inventoryBefore, requests []Request) (map[string]Registered, map[string]error, map[string]error) {
+	current := make(map[string]types.UID, len(requests))
+	withdrawing := make(map[string]bool, len(requests))
+	for _, request := range requests {
+		current[request.Name] = types.UID(request.UID)
+		// A disable or deletion withdraws contributions; it publishes no
+		// candidate, so it does not need the served version to roll back
+		// (KOSD-C-28, KOSD-C-130).
+		withdrawing[request.Name] = request.IsDisabled || request.IsTerminating
+	}
+	active := make(map[string]Registered, len(records))
+	failures := make(map[string]error)
+	unconfirmed := make(map[string]error)
+	for name, before := range records {
+		if !before.found || !before.registered.ServedFacts() {
+			continue
+		}
+		if uid, known := current[name]; !known || before.uid != uid {
+			continue
+		}
+		registered := before.registered
+		if !registered.FactsRecorded && !withdrawing[name] {
+			if registered.Version == "" {
+				version, err := i.providerVersion(ctx, name, before.uid)
+				if err != nil {
+					failures[name] = fmt.Errorf("served version could not be confirmed: %w", err)
+					continue
+				}
+				registered.Version = version
+			}
+			recovered, err := i.recoverLegacyDeclaration(ctx, registered)
+			if err != nil {
+				unconfirmed[name] = fmt.Errorf("served declaration could not be recovered and is retried next pass: %w", err)
+				continue
+			}
+			registered = recovered
+		}
+		active[name] = registered
+	}
+	return active, failures, unconfirmed
+}
+
+// recoverLegacyDeclaration fills the served version, framework range and
+// permissions a contribution inventory written before those fields existed did
+// not record (KOSD-C-73:19, KOSD-C-102). The artifact must verify to the digest
+// the inventory names and declare the same identifier (and version when known),
+// so the recovered facts provably belong to the served artifact instead of a
+// candidate or a default. A record that cannot be recovered stays untouched and
+// out of service; the next pass tries again instead of storing defaults.
+func (i *Installer) recoverLegacyDeclaration(ctx context.Context, registered Registered) (Registered, error) {
+	if registered.Digest == "" || i.Artifacts == nil {
+		return registered, errors.New("the served inventory names no package digest")
+	}
+	source, ok := i.Artifacts.(DigestArtifacts)
+	if !ok {
+		return registered, errors.New("the artifact source cannot resolve a package by digest")
+	}
+	content, err := source.FetchDigest(ctx, registered.Digest)
+	if err != nil {
+		return registered, fmt.Errorf("read the served artifact %s: %w", registered.Digest, err)
+	}
+	artifact, err := (Package{Digest: registered.Digest, Content: content}).Verify()
+	if err != nil {
+		return registered, fmt.Errorf("verify the served artifact %s: %w", registered.Digest, err)
+	}
+	loaded, err := artifact.Declaration.Load()
+	if err != nil {
+		return registered, fmt.Errorf("load the served declaration of %s: %w", registered.Digest, err)
+	}
+	if loaded.Identifier != registered.Identifier {
+		return registered, fmt.Errorf("the served artifact %s declares %s, not %s", registered.Digest, loaded.Identifier, registered.Identifier)
+	}
+	if registered.Version != "" && loaded.Version != registered.Version {
+		return registered, fmt.Errorf("the served artifact %s declares version %s, not %s", registered.Digest, loaded.Version, registered.Version)
+	}
+	registered.Version = loaded.Version
+	registered.FrameworkVersion = loaded.FrameworkVersion
+	registered.Permissions = append([]Permission(nil), loaded.Permissions...)
+	return registered, nil
+}
+
+// providerVersion recovers the served version of a legacy inventory from the
+// Provider registration written for the same component instance (KOSD-C-47,
+// KOSD-C-73:19). It never falls back to the candidate's version.
+func (i *Installer) providerVersion(ctx context.Context, name string, uid types.UID) (string, error) {
+	resource, err := i.providerResource()
+	if err != nil {
+		return "", nil
+	}
+	provider, err := resource.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read provider %s: %w", name, err)
+	}
+	if owner := provider.GetLabels()[markers.OwnerUID]; owner != "" && owner != string(uid) {
+		return "", nil
+	}
+	componentRef, _, err := unstructured.NestedString(provider.Object, "spec", "componentRef")
+	if err != nil {
+		return "", fmt.Errorf("provider %s: read spec.componentRef: %w", name, err)
+	}
+	if componentRef != "" && componentRef != name {
+		return "", nil
+	}
+	version, _, err := unstructured.NestedString(provider.Object, "spec", "version")
+	if err != nil {
+		return "", fmt.Errorf("provider %s: read spec.version: %w", name, err)
+	}
+	return version, nil
 }
 
 // readInventories reads the inventory standing before the pass for every
@@ -1193,14 +1330,7 @@ func (i *Installer) rollbackUnpublished(ctx context.Context, previous map[string
 		if !kept[result.Name] {
 			continue
 		}
-		expected[result.Name] = Registered{
-			Identifier:    result.Identifier,
-			Contributions: result.Contributions,
-			Dependencies:  result.Dependencies,
-			Retention:     result.Retention,
-			Served:        true,
-			Digest:        result.Digest,
-		}
+		expected[result.Name] = servedRegistered(result)
 	}
 	for name, before := range previous {
 		if want, publishedNow := expected[name]; publishedNow {
@@ -1464,15 +1594,33 @@ func servedDependencyState(result ComponentResult, pending map[string]ComponentR
 // and the served flag that keeps a later release from attributing more
 // (C-102). An unchanged record is not rewritten.
 func (i *Installer) recordServedFacts(ctx context.Context, object *unstructured.Unstructured, result ComponentResult) error {
-	registered := Registered{
-		Identifier:    result.Identifier,
-		Contributions: result.Contributions,
-		Dependencies:  result.Dependencies,
-		Retention:     result.Retention,
-		Served:        true,
-		Digest:        result.Digest,
-	}
+	registered := servedRegistered(result)
 	return writeRegistered(ctx, i.Status, i.systemNamespace(), object.GetUID(), registered)
+}
+
+// servedRegistered is the inventory one evaluated component records. When the
+// pass only filtered the public projection of a restored version, the complete
+// served snapshot stands in storage instead of the trimmed projection, so a
+// failed upgrade cannot erase historical served facts (KOSD-C-73:19,
+// KOSD-C-102).
+func servedRegistered(result ComponentResult) Registered {
+	if result.preserved != nil {
+		preserved := *result.preserved
+		preserved.Served = true
+		preserved.FactsRecorded = true
+		return preserved
+	}
+	return Registered{
+		Identifier:       result.Identifier,
+		Version:          result.Version,
+		FrameworkVersion: result.FrameworkVersion,
+		Permissions:      append([]Permission(nil), result.Permissions...),
+		Contributions:    result.Contributions,
+		Dependencies:     result.Dependencies,
+		Retention:        result.Retention,
+		Served:           true,
+		Digest:           result.Digest,
+	}
 }
 
 // recordInstallations writes the pre-registration of every package that
@@ -1503,11 +1651,14 @@ func (i *Installer) recordInstallations(ctx context.Context, requests []Request)
 			continue
 		}
 		registered := Registered{
-			Identifier:    loaded.Identifier,
-			Contributions: loaded.Contributions,
-			Dependencies:  loaded.Dependencies,
-			Retention:     loaded.Retention,
-			Digest:        artifact.Digest,
+			Identifier:       loaded.Identifier,
+			Version:          loaded.Version,
+			FrameworkVersion: loaded.FrameworkVersion,
+			Permissions:      append([]Permission(nil), loaded.Permissions...),
+			Contributions:    loaded.Contributions,
+			Dependencies:     loaded.Dependencies,
+			Retention:        loaded.Retention,
+			Digest:           artifact.Digest,
 		}
 		if err := writeRegistered(ctx, i.Status, i.systemNamespace(), types.UID(request.UID), registered); err != nil {
 			// A record that cannot carry this round's facts keeps the component

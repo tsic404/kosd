@@ -60,16 +60,19 @@ const (
 	ReasonPackageMissing         = "PackageMissing"
 	ReasonPackageUnavailable     = "PackageUnavailable"
 	ReasonInstallationUnrecorded = "InstallationUnrecorded"
-	ReasonInvalidDeclaration     = "InvalidDeclaration"
-	ReasonDuplicateIdentifier    = "DuplicateIdentifier"
-	ReasonIncompatibleFramework  = "IncompatibleFramework"
-	ReasonDependencyMissing      = "DependencyMissing"
-	ReasonContributionFailed     = "ContributionFailed"
-	ReasonLoaded                 = "Loaded"
-	ReasonMet                    = "Met"
-	ReasonDisabled               = "Disabled"
-	ReasonInstalled              = "Installed"
-	ReasonTerminating            = "Terminating"
+	// ReasonServedVersionUnavailable reports an installation whose served
+	// version could not be confirmed before this pass judged its candidate.
+	ReasonServedVersionUnavailable = "ServedVersionUnavailable"
+	ReasonInvalidDeclaration       = "InvalidDeclaration"
+	ReasonDuplicateIdentifier      = "DuplicateIdentifier"
+	ReasonIncompatibleFramework    = "IncompatibleFramework"
+	ReasonDependencyMissing        = "DependencyMissing"
+	ReasonContributionFailed       = "ContributionFailed"
+	ReasonLoaded                   = "Loaded"
+	ReasonMet                      = "Met"
+	ReasonDisabled                 = "Disabled"
+	ReasonInstalled                = "Installed"
+	ReasonTerminating              = "Terminating"
 	// ReasonUnmanagedComponent reports a component the reconciler cannot install
 	// because it carries no attribution marker (KOSD-C-02, KOSD-C-17).
 	ReasonUnmanagedComponent = "UnmanagedComponent"
@@ -123,6 +126,10 @@ type Request struct {
 	// written. The kernel serves a component only once its record exists, so a
 	// missing record never coexists with a served component (C-102).
 	RecordError error
+	// PreviousError explains why the version this component served before the
+	// pass could not be confirmed (KOSD-C-73:19). Its inventory stays and the
+	// candidate is not published while the confirmation is missing.
+	PreviousError error
 }
 
 // ComponentResult is what the install pipeline concluded about one component.
@@ -167,6 +174,9 @@ type ComponentResult struct {
 	// registers them, so a later unreadable package still answers the
 	// dependency scan (C-28, C-102).
 	Dependencies Dependencies
+	// Permissions are the read scopes and object writer sets the served
+	// declaration registered (C-18, C-59, C-85).
+	Permissions []Permission
 	// Reason and Message explain a phase other than Ready.
 	Reason  string
 	Message string
@@ -174,6 +184,11 @@ type ComponentResult struct {
 	// component's declared controllers (KOSD-C-110); nil leaves the stored
 	// condition untouched.
 	ControllerReady *metav1.Condition
+	// preserved is the complete served inventory this pass keeps in storage
+	// when it only filters the public projection of a restored version
+	// (KOSD-C-73:19, KOSD-C-102). It is nil when the round serves a new
+	// declaration.
+	preserved *Registered
 }
 
 // Assessment is the outcome of one install evaluation over every live
@@ -228,6 +243,20 @@ type EvaluationOptions struct {
 	// App contributions are reconciled against it with CAS before activation,
 	// and a registry that cannot be read activates no App contribution.
 	Claims windowrouting.ClaimStore
+	// Previous maps each component name to the contribution inventory its last
+	// served version registered (KOSD-C-102). A candidate whose App
+	// declaration fails leaves that active version in service instead of
+	// publishing the candidate (KOSD-C-73:19).
+	Previous map[string]Registered
+	// PreviousUnconfirmed describes the components whose served inventory could
+	// not be recovered this pass. A candidate whose App declaration fails
+	// cannot restore the unknown version: the component stays out of service,
+	// its inventory and claims stay untouched, and the next pass retries
+	// instead of writing defaults (KOSD-C-73:19, KOSD-C-102).
+	// No candidate may be published over an unconfirmed served version, whether
+	// its declaration is valid or it collides on an origin or claim: the pass
+	// cannot prove what it would replace (KOSD-C-73:19, KOSD-C-130).
+	PreviousUnconfirmed map[string]error
 }
 
 // EvaluateWithOptions evaluates the install requests with the deployment facts
@@ -245,6 +274,30 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 	order := make([]string, 0, len(ordered))
 	candidates := make([]candidate, 0, len(ordered))
 	identifiers := map[string]string{}
+	failedUpgrades := make(map[string]*upgradeFailure)
+	diagnosticVersions := make(map[string]string)
+	rolledBack := make(map[string]bool)
+	// A component whose served version could not be confirmed this pass is not
+	// disabled or withdrawn: its existing origin claims stay reserved as
+	// ownership instead of being retired or handed to a competitor
+	// (KOSD-C-73:19, KOSD-C-130).
+	hold := make(map[string]bool)
+	for _, request := range ordered {
+		// A withdrawal publishes no candidate, so it needs no served-version
+		// fact and leaves the inventory and claims on their normal path.
+		if request.IsDisabled || request.IsTerminating || request.UID == "" {
+			continue
+		}
+		_, unconfirmed := options.PreviousUnconfirmed[request.Name]
+		if request.PreviousError == nil && !unconfirmed {
+			continue
+		}
+		hold[request.UID] = true
+	}
+	// servedRejected names the applications of a restored served version that
+	// no longer comply with the current permission rules: they must neither
+	// start a window nor have their existing claim revoked (KOSD-C-73, KOSD-C-75).
+	servedRejected := make(map[string]bool)
 
 	for _, request := range ordered {
 		result := &ComponentResult{Name: request.Name, UID: request.UID, Generation: request.Generation}
@@ -265,6 +318,7 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 			result.Version = loaded.Version
 			result.FrameworkVersion = loaded.FrameworkVersion
 			result.Dependencies = loaded.Dependencies
+			result.Permissions = append([]Permission(nil), loaded.Permissions...)
 			if owner, taken := identifiers[loaded.Identifier]; taken {
 				unavailable(result, ReasonDuplicateIdentifier, "标识 "+loaded.Identifier+" 已由组件 "+owner+" 安装")
 				continue
@@ -288,22 +342,43 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 			unavailable(result, ReasonInstallationUnrecorded, "安装事实无法登记，组件本轮不生效："+request.RecordError.Error())
 			continue
 		}
+		if request.PreviousError != nil {
+			// Without the served version the pass cannot tell an upgrade from
+			// a first install, so the component stays out of service and its
+			// inventory is kept instead of being replaced by the candidate
+			// (KOSD-C-73:19, KOSD-C-102).
+			unavailable(result, ReasonServedVersionUnavailable, "已服务版本无法确认，组件本轮不生效："+request.PreviousError.Error())
+			continue
+		}
 		if request.Package == nil || request.Package.Reference == "" {
 			unavailable(result, ReasonPackageMissing, "组件没有声明扩展包")
 			continue
 		}
 		artifact, err := request.Package.Verify()
+		var appFailure *appFieldError
 		if err != nil {
-			reason := ReasonDigestMismatch
-			if errors.Is(err, ErrDeclaration) {
-				reason = ReasonInvalidDeclaration
+			if !errors.As(err, &appFailure) {
+				reason := ReasonDigestMismatch
+				if errors.Is(err, ErrDeclaration) {
+					reason = ReasonInvalidDeclaration
+				}
+				unavailable(result, reason, err.Error())
+				continue
 			}
-			unavailable(result, reason, err.Error())
-			continue
+			artifact = Artifact{
+				Declaration: appFailure.declaration,
+				Assets:      appFailure.assets,
+				Digest:      appFailure.digest,
+			}
 		}
 		result.HasVerifiedPackage = true
 		result.Digest = artifact.Digest
-		loaded, err := artifact.Declaration.Load()
+		var loaded Loaded
+		if appFailure != nil {
+			loaded, err = appFailure.loaded()
+		} else {
+			loaded, err = artifact.Declaration.Load()
+		}
 		if err != nil {
 			unavailable(result, ReasonInvalidDeclaration, err.Error())
 			continue
@@ -318,6 +393,8 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 		result.Version = loaded.Version
 		result.FrameworkVersion = loaded.FrameworkVersion
 		result.Dependencies = loaded.Dependencies
+		result.Permissions = append([]Permission(nil), loaded.Permissions...)
+		diagnosticVersions[request.Name] = loaded.Version
 		// The role set raises the floor above what the served-versions
 		// intersection alone says, so it is judged first and again even when the
 		// range already overlaps this kernel (KOSD-C-16, KOSD-C-28).
@@ -341,6 +418,34 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 			incompatibleFramework(result, incompatible)
 			continue
 		}
+		// A candidate whose App declaration failed cannot replace an active
+		// version: keep serving the version the inventory registered while the
+		// component reports the candidate's failure (KOSD-C-73:19, KOSD-C-130).
+		if hasAppProblems(loaded.Problems) {
+			if previous, active := options.Previous[request.Name]; active && previous.ServedFacts() && previous.Identifier != "" {
+				restored, historical, rejected := servedLoaded(previous)
+				for _, appID := range rejected {
+					servedRejected[request.UID+"|"+appID] = true
+				}
+				failedUpgrades[request.Name] = &upgradeFailure{
+					problems: mergeClassProblems(append([]ClassProblem(nil), loaded.Problems...), historical),
+				}
+				loaded = restored
+				result.Digest = previous.Digest
+				result.Identifier = loaded.Identifier
+				result.Version = loaded.Version
+				result.FrameworkVersion = loaded.FrameworkVersion
+				result.Dependencies = loaded.Dependencies
+				result.Permissions = append([]Permission(nil), loaded.Permissions...)
+				rolledBack[request.Name] = true
+				preserved := previous
+				result.preserved = &preserved
+			} else if reason, unconfirmed := options.PreviousUnconfirmed[request.Name]; unconfirmed {
+				hold[request.UID] = true
+				unavailable(result, ReasonServedVersionUnavailable, unconfirmedMessage(loaded.Version, loaded.Problems, reason))
+				continue
+			}
+		}
 		if owner, taken := identifiers[loaded.Identifier]; taken {
 			unavailable(result, ReasonDuplicateIdentifier, "标识 "+loaded.Identifier+" 已由组件 "+owner+" 安装")
 			continue
@@ -356,34 +461,239 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 			isTerminating: request.IsTerminating,
 		})
 	}
+	for name := range failedUpgrades {
+		rolledBack[name] = true
+	}
+	var (
+		active       []activated
+		pending      []candidate
+		disabled     []candidate
+		registry     *Registry
+		effective    map[string]Contributions
+		conflicts    map[string][]ClassProblem
+		rejectedApps map[string]bool
+	)
+	rollbackCandidate := func(name string, problems []ClassProblem) {
+		previous := options.Previous[name]
+		loaded, historical, rejected := servedLoaded(previous)
+		for _, appID := range rejected {
+			servedRejected[outcomes[name].UID+"|"+appID] = true
+		}
+		for index := range candidates {
+			if candidates[index].name != name {
+				continue
+			}
+			candidates[index].loaded = loaded
+			candidates[index].digest = previous.Digest
+			break
+		}
+		result := outcomes[name]
+		result.Identifier = loaded.Identifier
+		result.Version = loaded.Version
+		result.FrameworkVersion = loaded.FrameworkVersion
+		result.Dependencies = loaded.Dependencies
+		result.Permissions = append([]Permission(nil), loaded.Permissions...)
+		result.Digest = previous.Digest
+		failedUpgrades[name] = &upgradeFailure{problems: mergeClassProblems(mergeClassProblems(nil, problems), historical)}
+		rolledBack[name] = true
+		preserved := previous
+		outcomes[name].preserved = &preserved
+	}
+	for {
+		// A disable request takes effect only when no component that still runs
+		// depends on the component (C-28). Coverage comes from the components
+		// that stay active, never from the ones being disabled or blocked by
+		// their own dependencies; blocked requests join the running set, so the
+		// outcome is a fixpoint rather than a decision read off the pre-disable
+		// candidates.
+		running := make([]candidate, 0, len(candidates))
+		requested := make([]candidate, 0)
+		keptDisabled := make([]candidate, 0)
+		for _, component := range candidates {
+			switch {
+			case component.isDisabled && component.wasDisabled:
+				// The disable already took effect; it is not a new request and
+				// its withdrawn contributions cover nothing.
+				keptDisabled = append(keptDisabled, component)
+			case component.isDisabled:
+				requested = append(requested, component)
+			default:
+				running = append(running, component)
+			}
+		}
+		blocked, requestedDisabled := resolveDisables(requested, running)
+		disabled = append(requestedDisabled, keptDisabled...)
+		enabled := append(running, blocked...)
+		active, pending = activate(enabled)
+
+		registry, effective, conflicts = buildRegistry(active)
+		registry.appOrigins, registry.appBackendOrigins, registry.appInstances, rejectedApps = applyAppOrigins(active, effective, conflicts, options.ConsoleOrigin, options.EnforceAppOrigins, options.Previous)
+		for key := range servedRejected {
+			rejectedApps[key] = true
+		}
+		originProblems := appOriginConflicts(conflicts)
+		toRollBack := make(map[string]bool)
+		blockUnconfirmed := make(map[string]bool)
+		for _, component := range active {
+			name := component.name
+			if rolledBack[name] || len(originProblems[name]) == 0 {
+				continue
+			}
+			if previous, served := options.Previous[name]; served && previous.ServedFacts() && previous.Identifier != "" {
+				toRollBack[name] = true
+				continue
+			}
+			if reason, unconfirmed := options.PreviousUnconfirmed[name]; unconfirmed {
+				// The served version cannot be restored, so the conflicting
+				// candidate may publish nothing and keeps the standing record
+				// and claims for the next retry (KOSD-C-73:19, KOSD-C-102).
+				hold[component.uid] = true
+				unavailable(outcomes[name], ReasonServedVersionUnavailable, unconfirmedMessage(component.loaded.Version, originProblems[name], reason))
+				blockUnconfirmed[name] = true
+			}
+		}
+		if len(toRollBack) > 0 || len(blockUnconfirmed) > 0 {
+			// An App that fails origin admission rejects the whole upgrade: keep
+			// the previously served version and publish none of the candidate's
+			// contributions or claims (KOSD-C-73:19, KOSD-C-130).
+			for name := range toRollBack {
+				rollbackCandidate(name, originProblems[name])
+			}
+			if len(blockUnconfirmed) > 0 {
+				dropped := candidates[:0]
+				for _, component := range candidates {
+					if blockUnconfirmed[component.name] {
+						continue
+					}
+					dropped = append(dropped, component)
+				}
+				candidates = dropped
+			}
+			continue
+		}
+		if options.EnforceAppOrigins && options.Claims != nil {
+			// A component with a previously served snapshot is admitted as a
+			// whole: the authoritative snapshot either accepts every one of its
+			// applications or the whole upgrade rolls back before any claim is
+			// written (KOSD-C-130).
+			atomic := make(map[string]bool)
+			for _, component := range active {
+				if rolledBack[component.name] {
+					continue
+				}
+				previous, served := options.Previous[component.name]
+				if served && previous.ServedFacts() && previous.Identifier != "" {
+					atomic[component.uid] = true
+					continue
+				}
+				if _, unconfirmed := options.PreviousUnconfirmed[component.name]; unconfirmed {
+					// An unconfirmed served version has no snapshot to roll
+					// back to, so any authoritative refusal withholds the
+					// whole candidate before a partial claim can commit
+					// (KOSD-C-73:19, KOSD-C-130).
+					atomic[component.uid] = true
+				}
+			}
+			origins, backends, instances, withheld, claimErr := reconcileAppClaims(
+				ctx, options.Claims, active, effective, conflicts,
+				registry.appOrigins, registry.appBackendOrigins, registry.appInstances, rejectedApps, atomic, hold,
+			)
+			switch {
+			case claimErr != nil:
+				claimProblems := claimFailureProblems(active, effective, claimErr)
+				var claimRollback []string
+				blockedUnconfirmed := make(map[string]bool)
+				for _, component := range active {
+					name := component.name
+					if rolledBack[name] || len(claimProblems[name]) == 0 {
+						continue
+					}
+					previous, served := options.Previous[name]
+					if served && previous.ServedFacts() && previous.Identifier != "" {
+						claimRollback = append(claimRollback, name)
+						continue
+					}
+					if reason, unconfirmed := options.PreviousUnconfirmed[name]; unconfirmed {
+						hold[component.uid] = true
+						problems := append(append([]ClassProblem(nil), component.loaded.Problems...), ClassProblem{Class: ClassApps, Items: claimProblems[name]})
+						unavailable(outcomes[name], ReasonServedVersionUnavailable, unconfirmedMessage(component.loaded.Version, problems, reason))
+						blockedUnconfirmed[name] = true
+					}
+				}
+				if len(claimRollback) > 0 || len(blockedUnconfirmed) > 0 {
+					for _, name := range claimRollback {
+						rollbackCandidate(name, []ClassProblem{{Class: ClassApps, Items: claimProblems[name]}})
+					}
+					if len(blockedUnconfirmed) > 0 {
+						dropped := candidates[:0]
+						for _, component := range candidates {
+							if blockedUnconfirmed[component.name] {
+								continue
+							}
+							dropped = append(dropped, component)
+						}
+						candidates = dropped
+					}
+					continue
+				}
+				// This round could not read or commit the registry. New
+				// admission is closed, but a previously served version keeps
+				// the snapshot it recorded: the trimmed projection is not a
+				// served fact and must not overwrite its inventory
+				// (KOSD-C-130).
+				for _, component := range active {
+					name := component.name
+					items := claimProblems[name]
+					if len(items) == 0 {
+						continue
+					}
+					if rolledBack[name] {
+						// The candidate was already rolled back above; the
+						// applications of the served version it restored stay
+						// registered and in service.
+						continue
+					}
+					conflicts[name] = append(conflicts[name], ClassProblem{Class: ClassApps, Items: items})
+					for _, app := range append([]App(nil), effective[name].Apps...) {
+						dropApp(effective, name, app.ID)
+					}
+				}
+				registry.appOrigins, registry.appBackendOrigins, registry.appInstances, _ = applyAppOrigins(active, effective, conflicts, "", false, nil)
+			case len(withheld) > 0:
+				blockedUnconfirmed := make(map[string]bool)
+				for _, component := range active {
+					if !withheld[component.name] {
+						continue
+					}
+					if reason, unconfirmed := options.PreviousUnconfirmed[component.name]; unconfirmed {
+						hold[component.uid] = true
+						unavailable(outcomes[component.name], ReasonServedVersionUnavailable, unconfirmedMessage(component.loaded.Version, conflicts[component.name], reason))
+						blockedUnconfirmed[component.name] = true
+						continue
+					}
+					rollbackCandidate(component.name, conflicts[component.name])
+				}
+				if len(blockedUnconfirmed) > 0 {
+					dropped := candidates[:0]
+					for _, component := range candidates {
+						if blockedUnconfirmed[component.name] {
+							continue
+						}
+						dropped = append(dropped, component)
+					}
+					candidates = dropped
+				}
+				continue
+			default:
+				registry.appOrigins, registry.appBackendOrigins, registry.appInstances = origins, backends, instances
+			}
+		}
+		break
+	}
 	declared := make([]ObjectClass, 0, len(candidates))
 	for _, component := range candidates {
 		declared = append(declared, component.loaded.Contributions.ObjectClasses...)
 	}
-
-	// A disable request takes effect only when no component that still runs
-	// depends on the component (C-28). Coverage comes from the components that
-	// stay active, never from the ones being disabled or blocked by their own
-	// dependencies; blocked requests join the running set, so the outcome is a
-	// fixpoint rather than a decision read off the pre-disable candidates.
-	running := make([]candidate, 0, len(candidates))
-	requested := make([]candidate, 0)
-	keptDisabled := make([]candidate, 0)
-	for _, component := range candidates {
-		switch {
-		case component.isDisabled && component.wasDisabled:
-			// The disable already took effect; it is not a new request and its
-			// withdrawn contributions cover nothing.
-			keptDisabled = append(keptDisabled, component)
-		case component.isDisabled:
-			requested = append(requested, component)
-		default:
-			running = append(running, component)
-		}
-	}
-	blocked, disabled := resolveDisables(requested, running)
-	disabled = append(disabled, keptDisabled...)
-	enabled := append(running, blocked...)
 	for _, component := range disabled {
 		result := outcomes[component.name]
 		result.Phase = PhaseDisabled
@@ -391,23 +701,11 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 		result.Reason = ReasonDisabled
 		result.Message = "组件已停用，声明的贡献已撤除，对象与数据保留"
 	}
-
-	active, pending := activate(enabled)
 	for _, inactive := range pending {
 		result := outcomes[inactive.name]
 		result.HasEvaluatedDependencies = true
 		result.Missing = catalogueFor(active).missingDependencies(inactive.loaded.Dependencies)
 		unavailable(result, ReasonDependencyMissing, "依赖未满足："+strings.Join(result.Missing, "; "))
-	}
-
-	registry, effective, conflicts := buildRegistry(active)
-	var rejectedApps map[string]bool
-	registry.appOrigins, registry.appBackendOrigins, registry.appInstances, rejectedApps = applyAppOrigins(active, effective, conflicts, options.ConsoleOrigin, options.EnforceAppOrigins)
-	if options.EnforceAppOrigins && options.Claims != nil {
-		registry.appOrigins, registry.appBackendOrigins, registry.appInstances = reconcileAppClaims(
-			ctx, options.Claims, active, effective, conflicts,
-			registry.appOrigins, registry.appBackendOrigins, registry.appInstances, rejectedApps,
-		)
 	}
 	for _, component := range active {
 		result := outcomes[component.name]
@@ -416,7 +714,12 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 		result.Contributions = effective[component.name]
 		result.Retention = component.loaded.Retention
 		result.DisableBlockedBy = component.disableBlockedBy
-		result.Problems = append(append([]ClassProblem(nil), component.loaded.Problems...), conflicts[component.name]...)
+		if failure := failedUpgrades[component.name]; failure != nil {
+			result.Problems = mergeClassProblems(append([]ClassProblem(nil), failure.problems...), conflicts[component.name])
+		} else {
+			result.Problems = append(append([]ClassProblem(nil), component.loaded.Problems...), conflicts[component.name]...)
+		}
+		result.Problems = nameAppArtifactVersion(diagnosticVersions[component.name], result.Problems)
 		if len(result.Problems) > 0 {
 			result.Phase = PhaseDegraded
 			result.Health = v1beta1.HealthStateDegraded
@@ -593,6 +896,73 @@ type candidate struct {
 	digest           string
 }
 
+// upgradeFailure is a candidate declaration that cannot replace the previously
+// active version (KOSD-C-73:19). The component keeps serving the previous
+// version's contributions while its status reports the candidate's failure.
+type upgradeFailure struct {
+	problems []ClassProblem
+}
+
+// hasAppProblems reports whether a candidate declaration failed its App class.
+func hasAppProblems(problems []ClassProblem) bool {
+	for _, problem := range problems {
+		if problem.Class == ClassApps && len(problem.Items) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// servedLoaded projects the previously served inventory and judges its
+// applications under the same wire-name rules a current declaration goes
+// through (KOSD-C-73, KOSD-C-75). An application that no longer complies is
+// not started and is reported as a served-version problem beside the candidate
+// failure; the remaining contributions still serve, and the rejected app IDs
+// name the ownership claims that must stay reserved.
+func servedLoaded(previous Registered) (Loaded, []ClassProblem, []string) {
+	loaded := previous.Loaded()
+	apps, problems := loadApps(loaded.Contributions.Apps)
+	if len(problems) == 0 {
+		return loaded, nil, nil
+	}
+	kept := make(map[string]bool, len(apps))
+	for _, app := range apps {
+		kept[app.ID] = true
+	}
+	rejected := make([]string, 0)
+	for _, app := range loaded.Contributions.Apps {
+		if kept[app.ID] {
+			continue
+		}
+		rejected = append(rejected, app.ID)
+	}
+	sort.Strings(rejected)
+	loaded.Contributions.Apps = apps
+	return loaded, []ClassProblem{{Class: ClassApps, Items: where("served version", problems)}}, rejected
+}
+
+// nameAppArtifactVersion names the candidate artifact version in every App
+// class problem so the diagnostic points at the failed version as well as the
+// entry and field (KOSD-C-73:18, :19).
+func nameAppArtifactVersion(version string, problems []ClassProblem) []ClassProblem {
+	if version == "" {
+		return problems
+	}
+	named := make([]ClassProblem, len(problems))
+	for index, problem := range problems {
+		if problem.Class != ClassApps || len(problem.Items) == 0 {
+			named[index] = problem
+			continue
+		}
+		items := make([]string, 0, len(problem.Items))
+		for _, item := range problem.Items {
+			items = append(items, "artifact "+version+": "+item)
+		}
+		named[index] = ClassProblem{Class: problem.Class, Items: items}
+	}
+	return named
+}
+
 // activate runs the dependency fixpoint: a component joins the active set only
 // when every edge is met by the baseline or by a component already active
 // (C-28). Everything left over is unavailable, never partially active.
@@ -642,6 +1012,18 @@ func problemMessage(problems []ClassProblem) string {
 		parts = append(parts, problem.Class+": "+strings.Join(problem.Items, ", "))
 	}
 	return "贡献类未生效：" + strings.Join(parts, "; ")
+}
+
+// unconfirmedMessage explains a candidate the pass cannot publish because the
+// version it would replace could not be confirmed (KOSD-C-73:19). The next
+// pass retries the recovery instead of writing defaults.
+func unconfirmedMessage(version string, problems []ClassProblem, reason error) string {
+	message := "已服务版本无法确认，本轮不发布候选贡献（下轮重试）：" + reason.Error()
+	if len(problems) == 0 {
+		return message
+	}
+	candidate := "候选 " + version + " 失败：" + problemMessage(problems)
+	return candidate + "；" + message
 }
 
 // StatusFor renders the component status of one result. existing keeps the
