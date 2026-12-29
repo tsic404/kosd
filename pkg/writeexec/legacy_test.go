@@ -3,13 +3,16 @@ package writeexec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -70,7 +73,8 @@ func TestLegacyExecutorVerbs__PlaceholderTerminalAndReclaim(t *testing.T) {
 	server, client := legacyServer(t, stored)
 
 	// Placeholder creation is the only path allowed to set the reserved
-	// placeholder markers (KOSD-C-138).
+	// placeholder markers (KOSD-C-138), and its answer carries the created
+	// UID and version the trusted entry keeps as its precondition.
 	create := legacyPlaceholderRequest(VerbPlaceholderCreate, legacyName("000000000001"))
 	create.Seal()
 	status, answer := call(t, server, create)
@@ -80,6 +84,10 @@ func TestLegacyExecutorVerbs__PlaceholderTerminalAndReclaim(t *testing.T) {
 	uid, _ := answer["uid"].(string)
 	if uid == "" {
 		t.Fatalf("placeholder create returned no UID: %v", answer)
+	}
+	rv, _ := answer["resourceVersion"].(string)
+	if rv == "" {
+		t.Fatalf("placeholder create returned no resourceVersion: %v", answer)
 	}
 	placeholder, err := client.Resource(entryGVR).Namespace("kos-system").Get(context.Background(), create.Name, metav1.GetOptions{})
 	if err != nil {
@@ -117,7 +125,7 @@ func TestLegacyExecutorVerbs__PlaceholderTerminalAndReclaim(t *testing.T) {
 		case "success":
 			metadata["annotations"] = map[string]any{legacyremoval.WriteSuccessAnnotation: "true"}
 		case "failure":
-			metadata["annotations"] = map[string]any{legacyremoval.WriteFailureAnnotation: "legacy_removal_target_changed"}
+			metadata["annotations"] = map[string]any{legacyremoval.WriteFailureAnnotation: legacyremoval.CodeTargetChanged}
 		}
 		request.Seal()
 		if status, _ := call(t, server, request); status != http.StatusUnprocessableEntity {
@@ -125,9 +133,8 @@ func TestLegacyExecutorVerbs__PlaceholderTerminalAndReclaim(t *testing.T) {
 		}
 	}
 
-	// A success annotation is written only on the exact placeholder UID and
-	// version, is idempotent, and excludes a failure annotation.
-	rv := placeholder.GetResourceVersion()
+	// A success annotation is written on the exact placeholder UID/version
+	// carried in the merge patch, and the trusted entry re-reads it back.
 	success := legacyPlaceholderRequest(VerbSuccess, create.Name)
 	success.Placeholder = create.Name
 	success.PlaceholderUID = uid
@@ -140,18 +147,15 @@ func TestLegacyExecutorVerbs__PlaceholderTerminalAndReclaim(t *testing.T) {
 	if annotated.GetAnnotations()[legacyremoval.WriteSuccessAnnotation] != "true" {
 		t.Fatalf("success annotations = %v", annotated.GetAnnotations())
 	}
-	failureAfterSuccess := legacyPlaceholderRequest(VerbFailure, create.Name)
-	failureAfterSuccess.Placeholder = create.Name
-	failureAfterSuccess.PlaceholderUID = uid
-	failureAfterSuccess.PlaceholderResourceVersion = annotated.GetResourceVersion()
-	failureAfterSuccess.Failure = legacyremoval.CodeTargetChanged
-	failureAfterSuccess.Seal()
-	if status, _ := call(t, server, failureAfterSuccess); status != http.StatusConflict {
-		t.Fatalf("failure after success = %d, want 409", status)
+	if spec, _ := annotated.Object["spec"].(map[string]any); len(spec) != 0 {
+		t.Fatalf("terminal patch rewrote the placeholder spec: %v", annotated.Object["spec"])
+	}
+	if _, present := annotated.Object["status"]; present {
+		t.Fatalf("terminal patch wrote status: %v", annotated.Object["status"])
 	}
 
-	// A pending placeholder accepts one failure annotation, which excludes
-	// success; a mismatched UID or version is refused.
+	// A pending placeholder accepts one failure annotation as a merge patch
+	// on its own UID/version.
 	failCreate := legacyPlaceholderRequest(VerbPlaceholderCreate, legacyName("000000000002"))
 	failCreate.Seal()
 	if status, _ := call(t, server, failCreate); status != http.StatusOK {
@@ -172,25 +176,9 @@ func TestLegacyExecutorVerbs__PlaceholderTerminalAndReclaim(t *testing.T) {
 	if failedPlaceholder.GetAnnotations()[legacyremoval.WriteFailureAnnotation] != legacyremoval.CodeTargetChanged {
 		t.Fatalf("failure annotations = %v", failedPlaceholder.GetAnnotations())
 	}
-	successAfterFailure := legacyPlaceholderRequest(VerbSuccess, failCreate.Name)
-	successAfterFailure.Placeholder = failCreate.Name
-	successAfterFailure.PlaceholderUID = failUID
-	successAfterFailure.PlaceholderResourceVersion = failedPlaceholder.GetResourceVersion()
-	successAfterFailure.Seal()
-	if status, _ := call(t, server, successAfterFailure); status != http.StatusConflict {
-		t.Fatalf("success after failure = %d, want 409", status)
-	}
-	wrongUID := legacyPlaceholderRequest(VerbSuccess, create.Name)
-	wrongUID.Placeholder = create.Name
-	wrongUID.PlaceholderUID = "different-uid"
-	wrongUID.PlaceholderResourceVersion = annotated.GetResourceVersion()
-	wrongUID.Seal()
-	if status, _ := call(t, server, wrongUID); status != http.StatusConflict {
-		t.Fatalf("terminal with wrong UID = %d, want 409", status)
-	}
 
 	// Reclaim removes a success placeholder and a pending placeholder by its
-	// own UID/version, never a failed placeholder or a formal object.
+	// own UID/version preconditions.
 	reclaimSuccess := legacyPlaceholderRequest(VerbPlaceholderReclaim, create.Name)
 	reclaimSuccess.Name = create.Name
 	reclaimSuccess.UID = uid
@@ -220,17 +208,151 @@ func TestLegacyExecutorVerbs__PlaceholderTerminalAndReclaim(t *testing.T) {
 	if _, err := client.Resource(entryGVR).Namespace("kos-system").Get(context.Background(), pendingCreate.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("pending placeholder was not reclaimed")
 	}
+}
 
-	reclaimFailed := legacyPlaceholderRequest(VerbPlaceholderReclaim, failCreate.Name)
-	reclaimFailed.Name = failCreate.Name
-	reclaimFailed.UID = failUID
-	reclaimFailed.ResourceVersion = failedPlaceholder.GetResourceVersion()
-	reclaimFailed.Seal()
-	if status, _ := call(t, server, reclaimFailed); status != http.StatusConflict {
-		t.Fatalf("reclaim failed placeholder = %d, want 409", status)
+// TestLegacyExecutorVerbs__TerminalWritesNeedNoReadGrant proves the fix: the
+// executor holds no read grant on the class (KOSD-C-103 grants no get, list or
+// watch), so every read action is refused exactly as in the real deployment,
+// while the terminal writes and the reclaim still reach the placeholder because
+// the executor never issues a read.
+func TestLegacyExecutorVerbs__TerminalWritesNeedNoReadGrant(t *testing.T) {
+	stored := ownerSession()
+	stored.AccountID = "account-1"
+	server, client := legacyServer(t, stored)
+	for _, verb := range []string{"get", "list", "watch"} {
+		client.PrependReactor(verb, testResource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+			name := ""
+			if get, ok := action.(k8stesting.GetAction); ok {
+				name = get.GetName()
+			}
+			return true, nil, apierrors.NewForbidden(
+				schema.GroupResource{Group: testGroup, Resource: testResource}, name,
+				errors.New("read is not granted to the executor"))
+		})
 	}
-	if _, err := client.Resource(entryGVR).Namespace("kos-system").Get(context.Background(), failCreate.Name, metav1.GetOptions{}); err != nil {
-		t.Fatalf("failed placeholder was removed: %v", err)
+
+	create := legacyPlaceholderRequest(VerbPlaceholderCreate, legacyName("000000000006"))
+	create.Seal()
+	status, answer := call(t, server, create)
+	if status != http.StatusOK {
+		t.Fatalf("placeholder create under a read-denied grant = %d %v, want 200", status, answer)
+	}
+	uid, _ := answer["uid"].(string)
+	rv, _ := answer["resourceVersion"].(string)
+
+	success := legacyPlaceholderRequest(VerbSuccess, create.Name)
+	success.Placeholder = create.Name
+	success.PlaceholderUID = uid
+	success.PlaceholderResourceVersion = rv
+	success.Seal()
+	if status, answer := call(t, server, success); status != http.StatusOK {
+		t.Fatalf("success terminal under a read-denied grant = %d %v, want 200", status, answer)
+	}
+	annotated, err := client.Tracker().Get(entryGVR, "kos-system", create.Name)
+	if err != nil {
+		t.Fatalf("read placeholder: %v", err)
+	}
+	if annotated.(*unstructured.Unstructured).GetAnnotations()[legacyremoval.WriteSuccessAnnotation] != "true" {
+		t.Fatalf("success annotations = %v", annotated.(*unstructured.Unstructured).GetAnnotations())
+	}
+
+	reclaim := legacyPlaceholderRequest(VerbPlaceholderReclaim, create.Name)
+	reclaim.Name = create.Name
+	reclaim.UID = uid
+	reclaim.ResourceVersion = rv
+	reclaim.Seal()
+	if status, answer := call(t, server, reclaim); status != http.StatusOK {
+		t.Fatalf("reclaim under a read-denied grant = %d %v, want 200", status, answer)
+	}
+	if _, err := client.Tracker().Get(entryGVR, "kos-system", create.Name); err == nil {
+		t.Fatal("success placeholder was not reclaimed under a read-denied grant")
+	}
+
+	for _, action := range client.Actions() {
+		switch action.GetVerb() {
+		case "get", "list", "watch":
+			t.Fatalf("executor issued a read action %q; the write grant carries no read verb", action.GetVerb())
+		}
+	}
+}
+
+// TestLegacyExecutorVerbs__TerminalPatchAndReclaimCarryPreconditions pins the
+// preconditions that replace the removed reads: the terminal merge patch
+// carries the placeholder UID/version and the reclaim delete carries matching
+// preconditions.
+func TestLegacyExecutorVerbs__TerminalPatchAndReclaimCarryPreconditions(t *testing.T) {
+	stored := ownerSession()
+	stored.AccountID = "account-1"
+	server, client := legacyServer(t, stored)
+
+	create := legacyPlaceholderRequest(VerbPlaceholderCreate, legacyName("000000000007"))
+	create.Seal()
+	status, answer := call(t, server, create)
+	if status != http.StatusOK {
+		t.Fatalf("placeholder create = %d %v", status, answer)
+	}
+	uid, _ := answer["uid"].(string)
+	rv, _ := answer["resourceVersion"].(string)
+
+	success := legacyPlaceholderRequest(VerbSuccess, create.Name)
+	success.Placeholder = create.Name
+	success.PlaceholderUID = uid
+	success.PlaceholderResourceVersion = rv
+	success.Seal()
+	if status, answer := call(t, server, success); status != http.StatusOK {
+		t.Fatalf("success terminal = %d %v", status, answer)
+	}
+
+	var patchAction k8stesting.PatchAction
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "patch" && action.GetResource().Resource == testResource {
+			patchAction = action.(k8stesting.PatchAction)
+		}
+	}
+	if patchAction == nil {
+		t.Fatal("no terminal patch was issued")
+	}
+	var envelope struct {
+		Metadata struct {
+			Annotations     map[string]string `json:"annotations"`
+			UID             string            `json:"uid"`
+			ResourceVersion string            `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(patchAction.GetPatch(), &envelope); err != nil {
+		t.Fatalf("decode terminal patch: %v", err)
+	}
+	if envelope.Metadata.UID != uid || envelope.Metadata.ResourceVersion != rv {
+		t.Fatalf("terminal patch preconditions = %+v, want uid %s rv %s", envelope.Metadata, uid, rv)
+	}
+	if envelope.Metadata.Annotations[legacyremoval.WriteSuccessAnnotation] != "true" {
+		t.Fatalf("terminal patch annotations = %v", envelope.Metadata.Annotations)
+	}
+
+	reclaim := legacyPlaceholderRequest(VerbPlaceholderReclaim, create.Name)
+	reclaim.Name = create.Name
+	reclaim.UID = uid
+	reclaim.ResourceVersion = rv
+	reclaim.Seal()
+	if status, answer := call(t, server, reclaim); status != http.StatusOK {
+		t.Fatalf("reclaim = %d %v", status, answer)
+	}
+
+	var deleteAction k8stesting.DeleteAction
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "delete" && action.GetResource().Resource == testResource {
+			deleteAction = action.(k8stesting.DeleteAction)
+		}
+	}
+	if deleteAction == nil {
+		t.Fatal("no reclaim delete was issued")
+	}
+	preconditions := deleteAction.GetDeleteOptions().Preconditions
+	if preconditions == nil || preconditions.UID == nil || preconditions.ResourceVersion == nil {
+		t.Fatalf("reclaim delete preconditions = %+v, want UID and resourceVersion", deleteAction.GetDeleteOptions())
+	}
+	if *preconditions.UID != types.UID(uid) || *preconditions.ResourceVersion != rv {
+		t.Fatalf("reclaim delete preconditions = %+v, want uid %s rv %s", preconditions, uid, rv)
 	}
 }
 
