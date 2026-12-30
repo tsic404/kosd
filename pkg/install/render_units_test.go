@@ -56,8 +56,8 @@ func TestRenderWorkload__runsThePinnedImageAsTheControlPlaneIdentity(t *testing.
 	if !hasPackageVolume(volumes) || !hasPackageMount(mounts) {
 		t.Fatalf("volumes = %v mounts = %v, want the read-only package input", volumes, mounts)
 	}
-	if !hasTokenTableVolume(volumes) || !hasTokenTableMount(mounts) {
-		t.Fatalf("volumes = %v mounts = %v, want the published token table", volumes, mounts)
+	if !hasWindowVerificationVolumes(volumes) || !hasWindowVerificationMounts(mounts) {
+		t.Fatalf("volumes = %v mounts = %v, want the window-verification identities", volumes, mounts)
 	}
 	for _, document := range documents {
 		if document.Object.GetKind() == "PodDisruptionBudget" {

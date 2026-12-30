@@ -24,11 +24,13 @@ import (
 // mergeGVRs is every class the merge tests read or write, with the list kind the
 // fake tracker needs.
 var mergeGVRs = map[schema.GroupVersionResource]string{
-	{Group: api.Group, Version: "v1beta1", Resource: "applications"}:   "ApplicationList",
-	{Version: "v1", Resource: "services"}:                              "ServiceList",
-	{Version: "v1", Resource: "configmaps"}:                            "ConfigMapList",
-	{Version: "v1", Resource: "persistentvolumeclaims"}:                "PersistentVolumeClaimList",
-	{Group: "media.example.com", Version: "v1", Resource: "libraries"}: "LibraryList",
+	{Group: api.Group, Version: "v1beta1", Resource: "applications"}:              "ApplicationList",
+	{Version: "v1", Resource: "services"}:                                         "ServiceList",
+	{Version: "v1", Resource: "configmaps"}:                                       "ConfigMapList",
+	{Version: "v1", Resource: "persistentvolumeclaims"}:                           "PersistentVolumeClaimList",
+	{Group: "media.example.com", Version: "v1", Resource: "libraries"}:            "LibraryList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}:        "RoleList",
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"}: "RoleBindingList",
 }
 
 // mergeWorld builds a writer over a fake cluster whose tracker evaluates a
@@ -539,6 +541,43 @@ func TestResourceName__resolves_a_discovered_kind_before_the_native_table(t *tes
 	}
 	if !strings.Contains(unknown.Error(), "Thing") {
 		t.Fatalf("the refusal does not name the object: %v", unknown)
+	}
+}
+
+// TestApply__renders_namespaced_role_and_rolebinding covers KOSD-C-04 and
+// KOSD-C-32: a package render may carry the namespaced Role and RoleBinding
+// that authorize its own workload inside the declared application namespace.
+func TestApply__renders_namespaced_role_and_rolebinding(t *testing.T) {
+	ctx := context.Background()
+	_, writer := mergeWorld(t)
+	labels := map[string]any{markers.ManagedBy: ManagedByValue, markers.OwnerUID: "uid-application"}
+	role := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "Role",
+		"metadata":   map[string]any{"name": "kos-filemanager", "namespace": "apps", "labels": labels},
+		"rules": []any{map[string]any{
+			"apiGroups": []any{"kos.tsic.top"}, "resources": []any{"volumes"}, "verbs": []any{"get", "list"},
+		}},
+	}}
+	binding := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "RoleBinding",
+		"metadata":   map[string]any{"name": "kos-filemanager", "namespace": "apps", "labels": labels},
+		"roleRef":    map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "kos-filemanager"},
+		"subjects":   []any{map[string]any{"kind": "ServiceAccount", "name": "kos-filemanager", "namespace": "apps"}},
+	}}
+	for _, object := range []*unstructured.Unstructured{role, binding} {
+		if _, err := writer.Apply(ctx, SubjectApplicationReconciler, Session{}, PartSpec, object); err != nil {
+			t.Fatalf("apply rendered %s: %v", object.GetKind(), err)
+		}
+		ref := RefOf(object)
+		stored, err := writer.Get(ctx, ref)
+		if err != nil {
+			t.Fatalf("read rendered %s: %v", object.GetKind(), err)
+		}
+		if stored.GetLabels()[markers.OwnerUID] != "uid-application" {
+			t.Fatalf("%s owner-uid = %q, want the application UID", object.GetKind(), stored.GetLabels()[markers.OwnerUID])
+		}
 	}
 }
 

@@ -111,6 +111,11 @@ func ClassOf(ref Ref, scope Scope) Class {
 		return ClassDownstream
 	case scope.Groups[ref.Group]:
 		return ClassExtension
+	case renderedPrivilegedKinds[ref.GroupKind()] && ref.Namespace != "" && scope.Namespaces[ref.Namespace]:
+		// A render's namespaced Role and RoleBinding grant the workload it
+		// renders access inside the declared namespace (C-04, C-32); the API
+		// server still checks the writer may grant and bind those permissions.
+		return ClassDownstream
 	case privilegedGroups[ref.Group] && !scope.Kinds[ref.GroupKind()]:
 		// A declared namespace admits a render's workloads, not objects that
 		// grant or extend rights: a RoleBinding to a cluster role must not ride
@@ -141,6 +146,14 @@ var privilegedGroups = map[string]bool{
 	"node.k8s.io":                  true,
 	"policy":                       true,
 	"scheduling.k8s.io":            true,
+}
+
+// renderedPrivilegedKinds are the namespaced kinds a package's render may carry
+// to authorize its own workload within the declared namespace (C-04, C-32).
+// Cluster-scoped RBAC and the other privileged groups stay foreign.
+var renderedPrivilegedKinds = map[schema.GroupKind]bool{
+	{Group: "rbac.authorization.k8s.io", Kind: "Role"}:        true,
+	{Group: "rbac.authorization.k8s.io", Kind: "RoleBinding"}: true,
 }
 
 // Scope is what a controller is declared to write: the extension groups open to

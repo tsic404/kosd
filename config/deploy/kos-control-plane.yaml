@@ -266,8 +266,6 @@ spec:
         - kos-system/kos-control-plane:9443
         - -audit-log
         - /var/log/kubernetes/audit/audit.log
-        - -token-table-dir
-        - /var/lib/kos/app-tokens
         # Extension-class user writes are submitted by the installation's
         # executor identity, never by this process (ADR-048).
         - -extension-writer-url
@@ -283,6 +281,15 @@ spec:
         - /var/run/kos/credential/tls.key
         - -credential-client-ca-file
         - /var/run/kos/credential-ca/ca.crt
+        # 私有窗口令牌校验入口服务经批准的自有后端数据面（KOSD-C-131）。
+        - -window-verification-address
+        - :9446
+        - -window-verification-cert-file
+        - /var/run/kos/window-verification/tls.crt
+        - -window-verification-key-file
+        - /var/run/kos/window-verification/tls.key
+        - -window-verification-client-ca-file
+        - /var/run/kos/window-verification-ca/ca.crt
         image: ghcr.io/tsic404/kos-control-plane:v0.1.0
         name: kos-control-plane
         ports:
@@ -297,14 +304,18 @@ spec:
         - mountPath: /var/run/kos/credential-ca
           name: credential-client-ca
           readOnly: true
+        - mountPath: /var/run/kos/window-verification
+          name: window-verification-server
+          readOnly: true
+        - mountPath: /var/run/kos/window-verification-ca
+          name: window-verification-client-ca
+          readOnly: true
         - mountPath: /var/lib/kosd/packages
           name: packages
           readOnly: true
         - mountPath: /var/log/kubernetes/audit
           name: audit
           readOnly: true
-        - mountPath: /var/lib/kos/app-tokens
-          name: app-tokens
       securityContext:
         fsGroup: 65532
       serviceAccountName: kos-control-plane
@@ -326,6 +337,20 @@ spec:
           - key: ca.crt
             path: ca.crt
           secretName: kos-credential-client-ca
+      - name: window-verification-server
+        secret:
+          items:
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key
+          secretName: kos-window-verification-server
+      - name: window-verification-client-ca
+        secret:
+          items:
+          - key: ca.crt
+            path: ca.crt
+          secretName: kos-window-verification-client-ca
       - hostPath:
           path: /var/lib/kosd/packages
           type: DirectoryOrCreate
@@ -334,10 +359,6 @@ spec:
           path: /var/log/kubernetes/audit
           type: DirectoryOrCreate
         name: audit
-      - hostPath:
-          path: /var/lib/kos/app-tokens
-          type: DirectoryOrCreate
-        name: app-tokens
 ---
 apiVersion: v1
 kind: Service
@@ -357,5 +378,8 @@ spec:
   - name: channel-credential
     port: 9445
     targetPort: 9445
+  - name: window-verification
+    port: 9446
+    targetPort: 9446
   selector:
     app: kos-control-plane
