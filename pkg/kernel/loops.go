@@ -28,6 +28,7 @@ import (
 	"github.com/tsic404/kosd/pkg/backup"
 	"github.com/tsic404/kosd/pkg/catalogue"
 	"github.com/tsic404/kosd/pkg/change"
+	"github.com/tsic404/kosd/pkg/databasevolume"
 	"github.com/tsic404/kosd/pkg/endpoint"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/migration"
@@ -152,6 +153,9 @@ type kernelLoops struct {
 	// endpoint is the endpoint reconciler, kept so the process assembly can be
 	// checked without running a round (KOSD-C-43, KOSD-C-130).
 	endpoint *endpoint.Reconciler
+	// databaseVolume drives the authorized database volume operation object
+	// (KOSD-C-39, KOSD-C-146).
+	databaseVolume *databasevolume.Reconciler
 	// windowRouting and windowClaims are the readers the application reconciler
 	// was assembled with, kept so the process assembly can be checked without a
 	// round (KOSD-C-130).
@@ -240,6 +244,7 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 	if _, err := loops.register("Volume", volume.NewController(
 		volume.NewWriterStore(config.Writer),
 		volume.Options{
+			Namespace:    config.systemNamespace(),
 			Capabilities: versionSource{catalogue: capabilities},
 			References:   gate,
 			Release:      gate,
@@ -247,6 +252,14 @@ func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 	)); err != nil {
 		return nil, err
 	}
+	loops.databaseVolume = databasevolume.NewReconciler(
+		databasevolume.NewWriterStore(config.Writer),
+		databasevolume.Options{
+			Namespace: config.systemNamespace(),
+			Clock:     config.Now,
+			Logger:    config.Logger,
+		},
+	)
 	// The endpoint reconciler observes its own class and the applications its
 	// routes point at (KOSD-C-43, KOSD-C-45).
 	endpointReconciler := endpoint.NewReconciler(config.Writer, endpointFacts{catalogue: capabilities})
@@ -344,6 +357,7 @@ func (l *kernelLoops) run(ctx context.Context) {
 		l.catalogueLoop,
 		l.assetObserveLoop,
 		l.receiptRecoveryLoop,
+		l.databaseVolumeLoop,
 	} {
 		running.Add(1)
 		go func() {
@@ -589,6 +603,34 @@ const assetObserveInterval = 10 * time.Second
 // ended while the consumer was gone stays blocked before the kernel settles it
 // from the authoritative terminal record (KOSD-C-123, KOSD-C-141).
 const receiptRecoveryInterval = 10 * time.Second
+
+// databaseVolumeInterval is how often the kernel reads the database volume
+// operation object; the record has no watch source of its own (KOSD-C-39).
+const databaseVolumeInterval = 5 * time.Second
+
+// databaseVolumeLoop drives ConfigMap/kosd-database-volume-operation: it is the
+// only consumer of operation.json and the only writer of status.json and
+// origin.json (KOSD-C-39, KOSD-C-146).
+func (l *kernelLoops) databaseVolumeLoop(ctx context.Context) {
+	if l.databaseVolume == nil {
+		return
+	}
+	if err := l.databaseVolume.Reconcile(ctx); err != nil {
+		l.config.Logger.Error("database volume reconcile failed", "error", err)
+	}
+	ticker := time.NewTicker(databaseVolumeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := l.databaseVolume.Reconcile(ctx); err != nil {
+				l.config.Logger.Error("database volume reconcile failed", "error", err)
+			}
+		}
+	}
+}
 
 // receiptRecoveryLoop settles persisted pending receipts whose write terminal
 // is already known, so an expired preview reference, a restart or an ended

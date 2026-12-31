@@ -566,3 +566,66 @@ func requireConditionStatus(t *testing.T, store *fakeStore, conditionType string
 	t.Fatalf("no %s condition in %v", conditionType, conditions)
 	return nil
 }
+
+// databaseInstallVolume builds the fixed install database volume of one
+// namespace (KOSD-C-39).
+func databaseInstallVolume(namespace string) *unstructured.Unstructured {
+	volume := testVolume(map[string]any{"capacity": "1Gi"})
+	volume.SetName(api.DatabaseVolumeName)
+	volume.SetNamespace(namespace)
+	return volume
+}
+
+// The install database volume is owned by the database volume operation
+// reconciler, so the generic controller skips it only in its install namespace.
+func TestReconcile__SkipsInstallDatabaseVolumeInInstallNamespace(t *testing.T) {
+	store := newFakeStore(databaseInstallVolume(api.SystemNamespace))
+	controller := NewController(store, Options{})
+	result, err := controller.Reconcile(context.Background(), reconcile.Request{
+		Kind: "Volume", Namespace: api.SystemNamespace, Name: api.DatabaseVolumeName,
+	})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if result.RequeueAfter != 0 {
+		t.Fatalf("the install database volume was scheduled again: %v", result.RequeueAfter)
+	}
+	if store.status != nil || len(store.finalizers) != 0 || len(store.claims) != 0 {
+		t.Fatalf("the install database volume went through the generic controller: status=%v finalizers=%v claims=%d",
+			store.status, store.finalizers, len(store.claims))
+	}
+}
+
+// A same-name volume outside the install namespace is a regular volume and is
+// reconciled normally.
+func TestReconcile__ReconcilesDatabaseVolumeNameOutsideInstallNamespace(t *testing.T) {
+	store := newFakeStore(databaseInstallVolume("elsewhere"))
+	controller := NewController(store, Options{})
+	if _, err := controller.Reconcile(context.Background(), reconcile.Request{
+		Kind: "Volume", Namespace: "elsewhere", Name: api.DatabaseVolumeName,
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	requirePhase(t, store, PhasePending)
+}
+
+// The install namespace is configurable; the skip applies only to that namespace.
+func TestReconcile__RespectsCustomInstallNamespace(t *testing.T) {
+	store := newFakeStore(databaseInstallVolume(api.SystemNamespace))
+	controller := NewController(store, Options{Namespace: "kos-custom"})
+	if _, err := controller.Reconcile(context.Background(), reconcile.Request{
+		Kind: "Volume", Namespace: api.SystemNamespace, Name: api.DatabaseVolumeName,
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	requirePhase(t, store, PhasePending)
+	store.status = nil
+	if _, err := controller.Reconcile(context.Background(), reconcile.Request{
+		Kind: "Volume", Namespace: "kos-custom", Name: api.DatabaseVolumeName,
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if store.status != nil {
+		t.Fatalf("a custom install namespace database volume was not skipped: %v", store.status)
+	}
+}

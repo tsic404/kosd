@@ -119,6 +119,10 @@ type ReferenceRelease interface {
 
 // Options configures a Controller.
 type Options struct {
+	// Namespace is the installation's KOS namespace; the database volume name
+	// is reserved there for the operation-driven database reconciler. Empty
+	// selects api.SystemNamespace.
+	Namespace string
 	// Capabilities supplies the registered capabilities; nil registers none,
 	// so a shared-rwx volume stays Pending with the missing capability named.
 	Capabilities CapabilitySource
@@ -139,6 +143,7 @@ type Options struct {
 // owns, follows the claim's binding and keeps the data-deletion boundary.
 type Controller struct {
 	store        Store
+	namespace    string
 	capabilities CapabilitySource
 	clock        func() time.Time
 	nodeGrace    time.Duration
@@ -148,7 +153,11 @@ type Controller struct {
 
 // NewController builds a controller over one store.
 func NewController(store Store, options Options) *Controller {
-	controller := &Controller{store: store, capabilities: options.Capabilities, clock: options.Clock, nodeGrace: options.NodeGrace, references: options.References, releaseGate: options.Release}
+	namespace := options.Namespace
+	if namespace == "" {
+		namespace = api.SystemNamespace
+	}
+	controller := &Controller{store: store, namespace: namespace, capabilities: options.Capabilities, clock: options.Clock, nodeGrace: options.NodeGrace, references: options.References, releaseGate: options.Release}
 	if controller.clock == nil {
 		controller.clock = time.Now
 	}
@@ -161,6 +170,13 @@ func NewController(store Store, options Options) *Controller {
 // Reconcile runs one round of one volume (C-06).
 func (c *Controller) Reconcile(ctx context.Context, request reconcile.Request) (reconcile.Result, error) {
 	if request.Kind != "Volume" {
+		return reconcile.Result{}, nil
+	}
+	if request.Namespace == c.namespace && request.Name == api.DatabaseVolumeName {
+		// The install database volume is driven by the authorized operation
+		// object and its own reconciler (KOSD-C-39, KOSD-C-146); this generic
+		// reconciler must not create its claim, add a finalizer or write a
+		// competing status. A same-name volume elsewhere is ordinary.
 		return reconcile.Result{}, nil
 	}
 	ref := write.Ref{Group: api.Group, Version: "v1beta1", Kind: "Volume", Namespace: request.Namespace, Name: request.Name}
