@@ -45,7 +45,7 @@ docker build -t kos-control-plane:local .   # 镜像，含 kos-control-plane 与
 - `kos-system` 命名空间、控制面 ServiceAccount 与 `config/deploy/` 中的 ClusterRole 和
   ClusterRoleBinding（正式安装由 `kosadm install` 创建）。
 - 扩展包目录 `/var/lib/kosd/packages`、审计日志目录 `/var/log/kubernetes/audit`、
-  应用令牌目录 `/var/lib/kos/app-tokens`（部署清单以 hostPath 挂入）。
+  以及私有窗口令牌校验入口的证书材料（部署清单以 Secret 挂入）。
 - 数据库的落点按形态不同：本地冒烟用 `-database` 指向本地路径，不需要 StorageClass；
   `config/deploy/` 静态清单用 PVC `kos-control-plane-data`，需要默认 StorageClass；
   正式 `kosadm install` 用 `--identity-database` 把控制面节点上的 hostPath 库挂进工作负载
@@ -86,7 +86,7 @@ go build -o "$work/kos-control-plane" ./cmd/kos-control-plane
 mkdir -p "$work/packages" "$work/data"
 "$work/kos-control-plane" -kubeconfig "$KUBECONFIG" -address "127.0.0.1:$port" \
   -database "$work/data/kos.db" -packages "$work/packages" \
-  -token-table-dir "" > "$work/control-plane.log" 2>&1 &
+  > "$work/control-plane.log" 2>&1 &
 echo $! > "$work/control-plane.pid"
 
 # 4. 等服务就绪后查询；30 秒仍无响应就读日志并停止

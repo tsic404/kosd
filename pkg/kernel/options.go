@@ -79,10 +79,6 @@ type Options struct {
 	DatabasePath string
 	// PackagesPath is the directory extension packages are read from.
 	PackagesPath string
-	// TokenTableDir is the directory the control plane publishes the
-	// application-token digest table into, for a data plane that runs in
-	// another process (KOSD-C-86). Empty disables publishing.
-	TokenTableDir string
 	// MemoryLimit is the degradation threshold in bytes; zero selects the
 	// default.
 	MemoryLimit int64
@@ -139,6 +135,16 @@ type Options struct {
 	// CredentialClientCAFile is the PEM bundle that signs approved backend
 	// client certificates (KOSD-C-113).
 	CredentialClientCAFile string
+	// WindowVerificationAddress is the private mutual-TLS listen address of
+	// the per-request window token check (KOSD-C-131); empty serves none.
+	WindowVerificationAddress string
+	// WindowVerificationCertFile and WindowVerificationKeyFile are the serving
+	// certificate of the window token check.
+	WindowVerificationCertFile string
+	WindowVerificationKeyFile  string
+	// WindowVerificationClientCAFile is the PEM bundle that signs approved
+	// window-verification client certificates (KOSD-C-131).
+	WindowVerificationClientCAFile string
 	// ControllerRuntimeMode selects whether this control plane runs the
 	// controller backends the installation registers (KOSD-C-106). The empty
 	// default runs them; an external control plane sets it to
@@ -179,13 +185,16 @@ func parseOptions(args []string, namespaceFile string) (Options, error) {
 	flags.StringVar(&options.Kubeconfig, "kubeconfig", "", "path to the kubeconfig; empty uses the in-cluster configuration")
 	flags.StringVar(&options.DatabasePath, "database", DefaultDatabasePath, "path to the control-plane database")
 	flags.StringVar(&options.PackagesPath, "packages", install.PackageDirectory, "directory extension packages are read from")
-	flags.StringVar(&options.TokenTableDir, "token-table-dir", install.TokenTableDirectory, "directory the published application-token digest table is written to; empty disables it")
 	flags.Int64Var(&options.MemoryLimit, "memory-limit", 0, "degradation threshold in bytes; zero selects the default")
 	flags.StringVar(&options.TerminalExecutor, "terminal-executor", "", "terminal executor: empty leaves sessions unavailable, kubernetes executes Pod sessions")
 	flags.StringVar(&options.CredentialAddress, "credential-address", "", "private mutual-TLS listen address of the channel credential entry; empty serves none")
 	flags.StringVar(&options.CredentialCertFile, "credential-cert-file", "", "serving certificate of the channel credential entry")
 	flags.StringVar(&options.CredentialKeyFile, "credential-key-file", "", "serving key of the channel credential entry")
 	flags.StringVar(&options.CredentialClientCAFile, "credential-client-ca-file", "", "PEM bundle that signs approved controller client certificates")
+	flags.StringVar(&options.WindowVerificationAddress, "window-verification-address", "", "private mutual-TLS listen address of the window token check; empty serves none")
+	flags.StringVar(&options.WindowVerificationCertFile, "window-verification-cert-file", "", "serving certificate of the window token check")
+	flags.StringVar(&options.WindowVerificationKeyFile, "window-verification-key-file", "", "serving key of the window token check")
+	flags.StringVar(&options.WindowVerificationClientCAFile, "window-verification-client-ca-file", "", "PEM bundle that signs approved window-verification client certificates")
 	flags.StringVar(&options.ControllerRuntimeMode, "controller-runtime", "", "controller runtime: empty runs installation-registered backends, external reports them unsupported")
 	flags.BoolVar(&options.TerminalNodeIsolated, "terminal-node-isolated", false, "assert that root@node cannot read control-plane credentials; without it node sessions are refused")
 	flags.StringVar(&options.BackupRoot, "backup-root", DefaultBackupRoot, "directory the backup worker reaches volume data under")

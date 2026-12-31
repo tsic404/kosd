@@ -186,6 +186,27 @@ func TestResourcesOf__maps_every_kernel_kind_and_the_discovered_native_kinds(t *
 	}
 }
 
+// TestResourcesOf__maps_discovered_rbac_kinds covers a rendered template whose
+// namespaced Role and RoleBinding authorize its own workload (C-04, C-32).
+func TestResourcesOf__maps_discovered_rbac_kinds(t *testing.T) {
+	discovery := &discoveryfake.FakeDiscovery{Fake: &clienttesting.Fake{Resources: []*metav1.APIResourceList{
+		{
+			GroupVersion: "rbac.authorization.k8s.io/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "roles", Kind: "Role", Namespaced: true},
+				{Name: "rolebindings", Kind: "RoleBinding", Namespaced: true},
+			},
+		},
+	}}}
+	resources := resourcesOf(discovery)
+	if got := resources[schema.GroupKind{Group: "rbac.authorization.k8s.io", Kind: "Role"}]; got != "roles" {
+		t.Fatalf("discovered Role = %q, want roles", got)
+	}
+	if got := resources[schema.GroupKind{Group: "rbac.authorization.k8s.io", Kind: "RoleBinding"}]; got != "rolebindings" {
+		t.Fatalf("discovered RoleBinding = %q, want rolebindings", got)
+	}
+}
+
 // TestExtensionWriterClient__uses_the_deployment_identity covers KOSD-TC-199 and
 // C-104: without an executor URL extension writes stay on this process's
 // identity, and a configured URL names the executor with a token file.

@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
+
+	"github.com/tsic404/kosd/pkg/windowverification"
 )
 
 // TestDeployManifestMatchesRenderer pins the shipped deployment path to the
@@ -85,24 +88,24 @@ func TestControlPlaneDeploymentCarriesThePackageVolume(t *testing.T) {
 		container, _ := containers[0].(map[string]any)
 		if args, _ := container["args"].([]any); !hasArgument(args, "-packages", PackageDirectory) ||
 			!hasArgument(args, "-namespace", normalized.Namespace) ||
-			!hasArgument(args, "-token-table-dir", TokenTableDirectory) ||
+			!hasArgument(args, "-window-verification-address", ":"+strconv.Itoa(windowverification.Port)) ||
 			!hasArgument(args, "-database", DatabasePath) {
-			t.Fatalf("%s: args = %v, want -packages %s, -namespace %s, -token-table-dir %s and -database %s",
-				name, container["args"], PackageDirectory, normalized.Namespace, TokenTableDirectory, DatabasePath)
+			t.Fatalf("%s: args = %v, want -packages %s, -namespace %s, -window-verification-address :%d and -database %s",
+				name, container["args"], PackageDirectory, normalized.Namespace, windowverification.Port, DatabasePath)
 		}
 		mounts, _ := container["volumeMounts"].([]any)
 		if !hasPackageMount(mounts) {
 			t.Fatalf("%s: volumeMounts = %v, want the package directory read-only", name, mounts)
 		}
-		if !hasTokenTableMount(mounts) {
-			t.Fatalf("%s: volumeMounts = %v, want the published token table mounted", name, mounts)
+		if !hasWindowVerificationMounts(mounts) {
+			t.Fatalf("%s: volumeMounts = %v, want the window-verification identities mounted", name, mounts)
 		}
 		volumes, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "volumes")
 		if err != nil || !hasPackageVolume(volumes) {
 			t.Fatalf("%s: volumes = %v (%v), want the host package directory", name, volumes, err)
 		}
-		if !hasTokenTableVolume(volumes) {
-			t.Fatalf("%s: volumes = %v, want the host token-table directory", name, volumes)
+		if !hasWindowVerificationVolumes(volumes) {
+			t.Fatalf("%s: volumes = %v, want the window-verification identities", name, volumes)
 		}
 	}
 }
@@ -258,29 +261,39 @@ func hasPackageVolume(volumes []any) bool {
 	return false
 }
 
-// hasTokenTableMount reports whether one mount carries the published token
-// table directory.
-func hasTokenTableMount(mounts []any) bool {
+// hasWindowVerificationMounts reports whether the mounts carry the private
+// window-verification serving identity and trust bundle.
+func hasWindowVerificationMounts(mounts []any) bool {
+	server := false
+	authority := false
 	for _, raw := range mounts {
 		mount, _ := raw.(map[string]any)
-		if mount["name"] == TokenTableVolume && mount["mountPath"] == TokenTableDirectory {
-			return true
+		if mount["name"] == "window-verification-server" && mount["mountPath"] == "/var/run/kos/window-verification" {
+			server = true
+		}
+		if mount["name"] == "window-verification-client-ca" && mount["mountPath"] == "/var/run/kos/window-verification-ca" {
+			authority = true
 		}
 	}
-	return false
+	return server && authority
 }
 
-// hasTokenTableVolume reports whether one volume is the host token-table
-// directory.
-func hasTokenTableVolume(volumes []any) bool {
+// hasWindowVerificationVolumes reports whether the volumes project the private
+// window-verification serving identity and trust bundle.
+func hasWindowVerificationVolumes(volumes []any) bool {
+	server := false
+	authority := false
 	for _, raw := range volumes {
 		volume, _ := raw.(map[string]any)
-		hostPath, _ := volume["hostPath"].(map[string]any)
-		if volume["name"] == TokenTableVolume && hostPath["path"] == TokenTableDirectory && hostPath["type"] == "DirectoryOrCreate" {
-			return true
+		secret, _ := volume["secret"].(map[string]any)
+		if volume["name"] == "window-verification-server" && secret["secretName"] == windowverification.ServerSecret {
+			server = true
+		}
+		if volume["name"] == "window-verification-client-ca" && secret["secretName"] == windowverification.ClientCASecret {
+			authority = true
 		}
 	}
-	return false
+	return server && authority
 }
 
 // containerField reads one field of the first container, which is where an

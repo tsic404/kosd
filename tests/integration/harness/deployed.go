@@ -21,6 +21,7 @@ import (
 	"github.com/tsic404/kosd/pkg/controllerbackend"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
+	"github.com/tsic404/kosd/pkg/windowverification"
 )
 
 // The first Owner the installation creates before the process serves. A real
@@ -46,12 +47,13 @@ type DeployedProcess struct {
 	// HTTP calls the running process.
 	HTTP *HTTP
 
-	logs           *bytes.Buffer
-	command        *exec.Cmd
-	done           chan error
-	workspace      string
-	kubeconfig     string
-	credentialArgs []string
+	logs                   *bytes.Buffer
+	command                *exec.Cmd
+	done                   chan error
+	workspace              string
+	kubeconfig             string
+	credentialArgs         []string
+	windowVerificationArgs []string
 }
 
 // StartDeployedProcess builds cmd/kos-control-plane and starts it over the
@@ -76,7 +78,8 @@ func (c *Cluster) StartDeployedProcess(t *testing.T) *DeployedProcess {
 	database := filepath.Join(workspace, "kos.db")
 	seedOwner(t, database)
 	credential := credentialEntryArgs(t, workspace)
-	args := append(append(withoutCredentialArgs(deploymentArgs(t)), credential...),
+	windowVerification := windowVerificationEntryArgs(t, workspace)
+	args := append(append(append(withoutCredentialArgs(deploymentArgs(t)), credential...), windowVerification...),
 		"-kubeconfig", kubeconfig,
 		"-database", database,
 		"-packages", packages,
@@ -92,16 +95,17 @@ func (c *Cluster) StartDeployedProcess(t *testing.T) *DeployedProcess {
 		t.Fatalf("start the control plane: %v", err)
 	}
 	process := &DeployedProcess{
-		URL:            "http://" + address,
-		PackagesPath:   packages,
-		DatabasePath:   database,
-		HTTP:           &HTTP{URL: "http://" + address},
-		logs:           logs,
-		command:        command,
-		done:           make(chan error, 1),
-		workspace:      workspace,
-		kubeconfig:     kubeconfig,
-		credentialArgs: credential,
+		URL:                    "http://" + address,
+		PackagesPath:           packages,
+		DatabasePath:           database,
+		HTTP:                   &HTTP{URL: "http://" + address},
+		logs:                   logs,
+		command:                command,
+		done:                   make(chan error, 1),
+		workspace:              workspace,
+		kubeconfig:             kubeconfig,
+		credentialArgs:         credential,
+		windowVerificationArgs: windowVerification,
 	}
 	go func() { process.done <- command.Wait() }()
 	t.Cleanup(func() {
@@ -225,7 +229,7 @@ func (p *DeployedProcess) Restart(t *testing.T) *DeployedProcess {
 	t.Helper()
 	p.stop(t)
 	logs := &bytes.Buffer{}
-	command := exec.Command(filepath.Join(p.workspace, "kos-control-plane"), append(append(withoutCredentialArgs(deploymentArgs(t)), p.credentialArgs...),
+	command := exec.Command(filepath.Join(p.workspace, "kos-control-plane"), append(append(append(withoutCredentialArgs(deploymentArgs(t)), p.credentialArgs...), p.windowVerificationArgs...),
 		"-kubeconfig", p.kubeconfig,
 		"-database", p.DatabasePath,
 		"-packages", p.PackagesPath,
@@ -238,15 +242,17 @@ func (p *DeployedProcess) Restart(t *testing.T) *DeployedProcess {
 		t.Fatalf("restart the control plane: %v", err)
 	}
 	restarted := &DeployedProcess{
-		URL:          p.URL,
-		PackagesPath: p.PackagesPath,
-		DatabasePath: p.DatabasePath,
-		HTTP:         p.HTTP,
-		logs:         logs,
-		command:      command,
-		done:         make(chan error, 1),
-		workspace:    p.workspace,
-		kubeconfig:   p.kubeconfig,
+		URL:                    p.URL,
+		PackagesPath:           p.PackagesPath,
+		DatabasePath:           p.DatabasePath,
+		HTTP:                   p.HTTP,
+		logs:                   logs,
+		command:                command,
+		done:                   make(chan error, 1),
+		workspace:              p.workspace,
+		kubeconfig:             p.kubeconfig,
+		credentialArgs:         p.credentialArgs,
+		windowVerificationArgs: p.windowVerificationArgs,
 	}
 	go func() { restarted.done <- command.Wait() }()
 	t.Cleanup(func() {
@@ -383,11 +389,11 @@ func freeAddress(t *testing.T) string {
 
 // withoutCredentialArgs drops the manifest's private-entry arguments. The test
 // environment owns those paths and its own listen address, the way it owns the
-// database and the package directory (KOSD-C-112, ADR-011).
+// database and the package directory (KOSD-C-112, KOSD-C-131, ADR-011).
 func withoutCredentialArgs(args []string) []string {
 	kept := make([]string, 0, len(args))
 	for index := 0; index < len(args); index++ {
-		if strings.HasPrefix(args[index], "-credential-") {
+		if strings.HasPrefix(args[index], "-credential-") || strings.HasPrefix(args[index], "-window-verification-") {
 			index++
 			continue
 		}
@@ -471,5 +477,74 @@ func credentialEntryArgs(t *testing.T, workspace string) []string {
 		"-credential-cert-file", certPath,
 		"-credential-key-file", keyPath,
 		"-credential-client-ca-file", caPath,
+	}
+}
+
+// windowVerificationEntryArgs writes the window-verification entry's serving
+// identity and trust bundle into the workspace and points the process at them.
+// The installation pre-creates this material before any approval (KOSD-C-131);
+// a case that starts the process from the manifest has to produce the same
+// files the Deployment mounts, otherwise the configured entry cannot serve and
+// the process stops.
+func windowVerificationEntryArgs(t *testing.T, workspace string) []string {
+	t.Helper()
+	documents, err := windowverification.Documents(windowverification.Spec{Namespace: "kos-system"})
+	if err != nil {
+		t.Fatalf("render the window verification entry: %v", err)
+	}
+	certPath := filepath.Join(workspace, "window-verification", "tls.crt")
+	keyPath := filepath.Join(workspace, "window-verification", "tls.key")
+	caPath := filepath.Join(workspace, "window-verification-ca", "ca.crt")
+	written := map[string]bool{}
+	for _, document := range documents {
+		if document.Object.GetKind() != "Secret" {
+			continue
+		}
+		data, found, err := unstructured.NestedStringMap(document.Object.Object, "data")
+		if err != nil || !found {
+			continue
+		}
+		var targets map[string]string
+		switch document.Object.GetName() {
+		case windowverification.ServerSecret:
+			targets = map[string]string{
+				windowverification.ServerCertKey: certPath,
+				windowverification.ServerKeyKey:  keyPath,
+			}
+		case windowverification.ClientCASecret:
+			targets = map[string]string{
+				windowverification.ClientCAKey: caPath,
+			}
+		default:
+			continue
+		}
+		for key, target := range targets {
+			encoded, found := data[key]
+			if !found {
+				t.Fatalf("the window verification secret %s carries no %s", document.Object.GetName(), key)
+			}
+			decoded, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatalf("decode the window verification %s: %v", key, err)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatalf("create the window verification directory: %v", err)
+			}
+			if err := os.WriteFile(target, decoded, 0o600); err != nil {
+				t.Fatalf("write the window verification %s: %v", key, err)
+			}
+			written[target] = true
+		}
+	}
+	for _, path := range []string{certPath, keyPath, caPath} {
+		if !written[path] {
+			t.Fatalf("the rendered window verification material misses %s", path)
+		}
+	}
+	return []string{
+		"-window-verification-address", freeAddress(t),
+		"-window-verification-cert-file", certPath,
+		"-window-verification-key-file", keyPath,
+		"-window-verification-client-ca-file", caPath,
 	}
 }

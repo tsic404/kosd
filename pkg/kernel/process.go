@@ -29,6 +29,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/access"
 	"github.com/tsic404/kosd/pkg/apps"
+	"github.com/tsic404/kosd/pkg/apptoken"
 	"github.com/tsic404/kosd/pkg/budget"
 	"github.com/tsic404/kosd/pkg/catalogue"
 	"github.com/tsic404/kosd/pkg/controlplane"
@@ -46,6 +47,7 @@ import (
 	terminalpkg "github.com/tsic404/kosd/pkg/terminal"
 	"github.com/tsic404/kosd/pkg/upgrade"
 	"github.com/tsic404/kosd/pkg/windowrouting"
+	"github.com/tsic404/kosd/pkg/windowverification"
 	"github.com/tsic404/kosd/pkg/write"
 	"github.com/tsic404/kosd/pkg/writeexec"
 )
@@ -56,14 +58,16 @@ type Process struct {
 	// Server is the HTTP surface the process serves.
 	Server *http.Server
 
-	store     *identity.Store
-	tokens    *identity.AppTokens
-	published *identity.TokenTable
-	domain    *controlplane.Server
+	store  *identity.Store
+	tokens *identity.AppTokens
+	domain *controlplane.Server
 	// credentialFailure reports a configured private credential entry that
 	// stopped serving (KOSD-C-112).
 	credentialFailure chan error
-	close             sync.Once
+	// windowVerificationFailure reports a configured private window token
+	// check that stopped serving (KOSD-C-131).
+	windowVerificationFailure chan error
+	close                     sync.Once
 }
 
 // Start builds the process and starts its background work. The caller serves
@@ -135,17 +139,6 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		store.Close()
 		return nil, err
-	}
-	// A data plane runs in another process and verifies the same tokens from a
-	// digest file; the control plane rewrites that copy after every change to
-	// its table and after every install pass, so a close, sign-out, uninstall or
-	// expiry reaches it too (KOSD-C-75, KOSD-C-86).
-	var published *identity.TokenTable
-	if options.TokenTableDir != "" {
-		published = identity.NewTokenTable(windowTokens, options.TokenTableDir, logger)
-		windowTokens.OnChange(published.Refresh)
-		projection.ObservePublish(published.Refresh)
-		published.Refresh()
 	}
 	banner := processBanner{state: &degrade.Static{}}
 	protection := degrade.NewProtection(degrade.ProtectionConfig{ThresholdBytes: options.MemoryLimit})
@@ -521,6 +514,13 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	// every delivery without an input, so its failure reaches the process exit
 	// path instead of staying a log line.
 	credentialFailure := startCredentialEntry(ctx, options, credentialSeams.Entry, logger)
+	// The private per-request window token check runs only when the
+	// installation gives it an address; an approved backend then asks it over
+	// mutual TLS on every protected request (KOSD-C-131). A configured check
+	// that cannot serve leaves every protected entry without an authority, so
+	// its failure reaches the process exit path like the credential entry's.
+	windowVerificationSeams := newInstallationWindowVerificationSeams(namespace, kubeClient, windowTokens, logger)
+	windowVerificationFailure := startWindowVerificationEntry(ctx, options, windowVerificationSeams.Entry, logger)
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -545,7 +545,8 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	logger.Info("kos-control-plane started", "address", options.Address, "database", options.DatabasePath, "packages", options.PackagesPath)
 	return &Process{
 		Server: server, store: store, tokens: windowTokens,
-		published: published, domain: domain, credentialFailure: credentialFailure,
+		domain: domain, credentialFailure: credentialFailure,
+		windowVerificationFailure: windowVerificationFailure,
 	}, nil
 }
 
@@ -574,19 +575,36 @@ func startCredentialEntry(ctx context.Context, options Options, handler http.Han
 	return failure
 }
 
+// startWindowVerificationEntry starts the private per-request window token
+// check when the installation configured an address, and returns the channel
+// its failure arrives on (KOSD-C-131).
+func startWindowVerificationEntry(ctx context.Context, options Options, handler http.Handler, log *slog.Logger) chan error {
+	if options.WindowVerificationAddress == "" {
+		return nil
+	}
+	failure := make(chan error, 1)
+	go func() {
+		if err := windowverification.Serve(ctx, windowverification.ServerOptions{
+			Address:      options.WindowVerificationAddress,
+			Handler:      handler,
+			CertFile:     options.WindowVerificationCertFile,
+			KeyFile:      options.WindowVerificationKeyFile,
+			ClientCAFile: options.WindowVerificationClientCAFile,
+			Log:          log,
+		}); err != nil {
+			log.Error("window verification entry stopped", "error", err)
+			failure <- err
+		}
+	}()
+	return failure
+}
+
 // Serve answers requests until the process is asked to stop.
 func (p *Process) Serve() error {
 	served := make(chan error, 1)
 	go func() {
 		served <- p.Server.ListenAndServe()
 	}()
-	if p.credentialFailure == nil {
-		err := <-served
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
-	}
 	select {
 	case err := <-served:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -598,15 +616,15 @@ func (p *Process) Serve() error {
 		// cannot serve is a failed process, not a warning (KOSD-C-112).
 		_ = p.Server.Close()
 		return fmt.Errorf("channel credential entry: %w", err)
+	case err := <-p.windowVerificationFailure:
+		_ = p.Server.Close()
+		return fmt.Errorf("window verification entry: %w", err)
 	}
 }
 
 // Close releases the process resources. It is safe to call more than once.
 func (p *Process) Close() {
 	p.close.Do(func() {
-		if p.published != nil {
-			p.published.Stop()
-		}
 		p.domain.Close()
 		p.tokens.Close()
 		p.store.Close()
@@ -702,6 +720,7 @@ func resourcesOf(client discovery.DiscoveryInterface) map[schema.GroupKind]strin
 	}
 	for _, groupVersion := range []schema.GroupVersion{
 		{Version: "v1"}, {Group: "apps", Version: "v1"}, {Group: "batch", Version: "v1"},
+		{Group: "rbac.authorization.k8s.io", Version: "v1"},
 	} {
 		list, err := client.ServerResourcesForGroupVersion(groupVersion.String())
 		if err != nil {
@@ -780,6 +799,28 @@ func newInstallationCredentialSeams(namespace string, dynamicClient dynamic.Inte
 			Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: namespace},
 			Channels: credential.ClusterChannels{Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace},
 			Ledger:   credential.SecretLedger{Kube: kubeClient, Namespace: namespace},
+			Log:      logger,
+		},
+	}
+}
+
+// installationWindowVerificationSeams binds the private window token check to
+// one installation namespace: its registration document, the current origin
+// claims and the authoritative token table are all read in that scope
+// (KOSD-C-131).
+type installationWindowVerificationSeams struct {
+	Entry *windowverification.Handler
+}
+
+// newInstallationWindowVerificationSeams builds the handler over one
+// installation namespace. The installation identity is the only writer of the
+// registration document; this handler only reads it per request.
+func newInstallationWindowVerificationSeams(namespace string, kubeClient kubernetes.Interface, tokens apptoken.Verifier, logger *slog.Logger) installationWindowVerificationSeams {
+	return installationWindowVerificationSeams{
+		Entry: &windowverification.Handler{
+			Bindings: windowverification.ConfigMapBindings{Kube: kubeClient, Namespace: namespace},
+			Claims:   windowverification.ConfigMapClaims{Kube: kubeClient, Namespace: namespace},
+			Tokens:   tokens,
 			Log:      logger,
 		},
 	}

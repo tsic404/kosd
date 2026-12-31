@@ -55,13 +55,15 @@ func ComponentReleaseRecord(uid types.UID) string {
 // nativeResources names the native kinds the allocation tables talk about. Any
 // other native kind must come from discovery rather than a guess.
 var nativeResources = map[schema.GroupKind]string{
-	{Group: "", Kind: "ConfigMap"}:                "configmaps",
-	{Group: "", Kind: "PersistentVolume"}:         "persistentvolumes",
-	{Group: "", Kind: "PersistentVolumeClaim"}:    "persistentvolumeclaims",
-	{Group: "", Kind: "Node"}:                     "nodes",
-	{Group: "", Kind: "Service"}:                  "services",
-	{Group: "batch", Kind: "CronJob"}:             "cronjobs",
-	{Group: "networking.k8s.io", Kind: "Ingress"}: "ingresses",
+	{Group: "", Kind: "ConfigMap"}:                            "configmaps",
+	{Group: "", Kind: "PersistentVolume"}:                     "persistentvolumes",
+	{Group: "", Kind: "PersistentVolumeClaim"}:                "persistentvolumeclaims",
+	{Group: "", Kind: "Node"}:                                 "nodes",
+	{Group: "", Kind: "Service"}:                              "services",
+	{Group: "batch", Kind: "CronJob"}:                         "cronjobs",
+	{Group: "networking.k8s.io", Kind: "Ingress"}:             "ingresses",
+	{Group: "rbac.authorization.k8s.io", Kind: "Role"}:        "roles",
+	{Group: "rbac.authorization.k8s.io", Kind: "RoleBinding"}: "rolebindings",
 }
 
 // Writer executes admitted writes against the API server.

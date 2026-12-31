@@ -11,6 +11,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/controllerbackend"
 	"github.com/tsic404/kosd/pkg/markers"
+	"github.com/tsic404/kosd/pkg/windowverification"
 	"github.com/tsic404/kosd/pkg/write"
 )
 
@@ -342,6 +343,16 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"readOnly":  true,
 		},
 		map[string]any{
+			"name":      "window-verification-server",
+			"mountPath": "/var/run/kos/window-verification",
+			"readOnly":  true,
+		},
+		map[string]any{
+			"name":      "window-verification-client-ca",
+			"mountPath": "/var/run/kos/window-verification-ca",
+			"readOnly":  true,
+		},
+		map[string]any{
 			"name":      PackageVolume,
 			"mountPath": PackageDirectory,
 			"readOnly":  true,
@@ -350,10 +361,6 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"name":      AuditVolume,
 			"mountPath": AuditDirectory,
 			"readOnly":  true,
-		},
-		map[string]any{
-			"name":      TokenTableVolume,
-			"mountPath": TokenTableDirectory,
 		},
 	}
 	volumes := []any{
@@ -383,6 +390,25 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			},
 		},
 		map[string]any{
+			"name": "window-verification-server",
+			"secret": map[string]any{
+				"secretName": windowverification.ServerSecret,
+				"items": []any{
+					map[string]any{"key": windowverification.ServerCertKey, "path": "tls.crt"},
+					map[string]any{"key": windowverification.ServerKeyKey, "path": "tls.key"},
+				},
+			},
+		},
+		map[string]any{
+			"name": "window-verification-client-ca",
+			"secret": map[string]any{
+				"secretName": windowverification.ClientCASecret,
+				"items": []any{
+					map[string]any{"key": windowverification.ClientCAKey, "path": "ca.crt"},
+				},
+			},
+		},
+		map[string]any{
 			"name": PackageVolume,
 			"hostPath": map[string]any{
 				"path": PackageDirectory,
@@ -393,13 +419,6 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"name": AuditVolume,
 			"hostPath": map[string]any{
 				"path": AuditDirectory,
-				"type": "DirectoryOrCreate",
-			},
-		},
-		map[string]any{
-			"name": TokenTableVolume,
-			"hostPath": map[string]any{
-				"path": TokenTableDirectory,
 				"type": "DirectoryOrCreate",
 			},
 		},
@@ -417,7 +436,6 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"-webhook-address", ":9443",
 			"-webhook-service", plan.Namespace + "/" + ControlPlaneName + ":9443",
 			"-audit-log", AuditLogPath,
-			"-token-table-dir", TokenTableDirectory,
 			"-extension-writer-url", "http://" + WriteExecutorName + "." + plan.Namespace + ".svc:9444",
 			"-database", DatabasePath,
 			// The private single-use credential entry serves the controller
@@ -429,6 +447,13 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 			"-credential-cert-file", "/var/run/kos/credential/tls.crt",
 			"-credential-key-file", "/var/run/kos/credential/tls.key",
 			"-credential-client-ca-file", "/var/run/kos/credential-ca/ca.crt",
+			// The private window token check serves the approved own-backend
+			// data planes (KOSD-C-131). Its entry, registration and identity
+			// are separate from the credential channel above.
+			"-window-verification-address", ":" + strconv.Itoa(windowverification.Port),
+			"-window-verification-cert-file", "/var/run/kos/window-verification/tls.crt",
+			"-window-verification-key-file", "/var/run/kos/window-verification/tls.key",
+			"-window-verification-client-ca-file", "/var/run/kos/window-verification-ca/ca.crt",
 		},
 	}
 	if plan.Mode == ModeExternal {
@@ -483,6 +508,7 @@ func controlPlaneService(plan Plan, labels map[string]any) *unstructured.Unstruc
 				// single-cluster form, because a backend may appear after the
 				// installation rendered it (KOSD-C-112 to KOSD-C-116).
 				map[string]any{"name": "channel-credential", "port": int64(controllerbackend.CredentialPort), "targetPort": int64(controllerbackend.CredentialPort)},
+				map[string]any{"name": "window-verification", "port": int64(windowverification.Port), "targetPort": int64(windowverification.Port)},
 			},
 		},
 	})

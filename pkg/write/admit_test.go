@@ -1328,10 +1328,11 @@ func TestKOSNamespaceRecordAllocation(t *testing.T) {
 }
 
 // TestPrivilegedGroupsStayForeign covers C-04: a declared namespace admits a
-// render's workloads, not objects that grant or extend rights.
+// render's workloads and the namespaced RBAC that authorizes them, not objects
+// that extend rights beyond the namespace.
 func TestPrivilegedGroupsStayForeign(t *testing.T) {
 	for _, object := range []Ref{
-		{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "RoleBinding", Namespace: "apps", Name: "grant"},
+		{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding", Name: "grant"},
 		{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition", Namespace: "apps", Name: "class"},
 	} {
 		err := Admit(Request{
@@ -1344,6 +1345,21 @@ func TestPrivilegedGroupsStayForeign(t *testing.T) {
 		})
 		if err == nil {
 			t.Errorf("%s was admitted as a downstream object", object.String())
+		}
+	}
+	for _, object := range []Ref{
+		{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "Role", Namespace: "apps", Name: "reader"},
+		{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "RoleBinding", Namespace: "apps", Name: "reader"},
+	} {
+		if err := Admit(Request{
+			Subject: SubjectApplicationReconciler,
+			Object:  object,
+			Verb:    VerbCreate,
+			Parts:   []Part{PartObject},
+			Markers: creatorMarkers("uid-1"),
+			Scope:   namespaces("apps"),
+		}); err != nil {
+			t.Errorf("%s was refused inside the declared namespace: %v", object.String(), err)
 		}
 	}
 }
