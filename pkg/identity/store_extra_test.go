@@ -195,10 +195,10 @@ func TestTerminalConsole__resolves_the_console_session_and_ends_with_it(t *testi
 	if _, ok := (TerminalSessions{}).Session(ctx); ok {
 		t.Fatal("a console without a service resolved a session")
 	}
-	if _, ok := (TerminalSessions{}).Alive(ctx, "digest"); ok {
+	if _, ok, err := (TerminalSessions{}).Alive(ctx, "digest"); ok || err == nil {
 		t.Fatal("a console without a store resolved a session")
 	}
-	if _, ok := console.Alive(ctx, ""); ok {
+	if _, ok, err := console.Alive(ctx, ""); ok || err != nil {
 		t.Fatal("an empty digest resolved a session")
 	}
 
@@ -217,7 +217,7 @@ func TestTerminalConsole__resolves_the_console_session_and_ends_with_it(t *testi
 	}
 	// The one-time password still in use keeps a terminal token from becoming
 	// alive; the console session itself is resolvable.
-	if _, ok := console.Alive(ctx, login.Session.TokenHash()); ok {
+	if _, ok, err := console.Alive(ctx, login.Session.TokenHash()); ok || err != nil {
 		t.Fatal("a session that must change its password was reported alive")
 	}
 	if err := service.ChangePassword(ctx, login.Token, bootstrap.OneTimePassword, "owner-password"); err != nil {
@@ -227,8 +227,8 @@ func TestTerminalConsole__resolves_the_console_session_and_ends_with_it(t *testi
 	if err != nil {
 		t.Fatalf("login with the new password: %v", err)
 	}
-	alive, ok := console.Alive(ctx, fresh.Session.TokenHash())
-	if !ok {
+	alive, ok, err := console.Alive(ctx, fresh.Session.TokenHash())
+	if !ok || err != nil {
 		t.Fatal("a usable session was not alive")
 	}
 	if alive.Username != "owner" || alive.Role != string(write.RoleOwner) ||
@@ -255,8 +255,23 @@ func TestTerminalConsole__resolves_the_console_session_and_ends_with_it(t *testi
 	// The idle bound ends the console session, so a terminal token bound to it
 	// stops being alive.
 	clock.Advance(SessionIdleTimeout + time.Minute)
-	if _, ok := console.Alive(ctx, fresh.Session.TokenHash()); ok {
+	if _, ok, err := console.Alive(ctx, fresh.Session.TokenHash()); ok || err != nil {
 		t.Fatal("an idle-exceeded session was reported alive")
+	}
+
+	// A store that cannot answer is unknown, not a confirmed end (KOSD-C-12):
+	// the recheck reports an error and the caller must not settle a binding.
+	if _, ok, err := console.Alive(ctx, "never-issued-digest"); ok || err != nil {
+		t.Fatalf("an absent session = alive %v, err %v; want a confirmed end", ok, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	if _, ok, err := console.Alive(ctx, fresh.Session.TokenHash()); ok || err == nil {
+		t.Fatalf("a store that cannot answer = alive %v, err %v; want an unknown state", ok, err)
+	}
+	if _, ok, err := console.Alive(ctx, "absent-digest"); ok || err == nil {
+		t.Fatalf("a missing session on a closed store = alive %v, err %v; want an unknown state", ok, err)
 	}
 }
 

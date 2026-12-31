@@ -31,6 +31,10 @@ const (
 	// per-target session bounds (KOSD-C-90, KOSD-C-94).
 	TerminalAccountLimit = 4
 	TerminalTargetLimit  = 4
+	// TerminalIdempotencyRetention is how long a successful create's
+	// Idempotency-Key binding outlives its session's terminal state
+	// (KOSD-C-90).
+	TerminalIdempotencyRetention = 5 * time.Minute
 	// TerminalNodeIdentity is the node execution identity (KOSD-C-93).
 	TerminalNodeIdentity = "root@node"
 	// TerminalTargetTypeNode and TerminalTargetTypePod are the target kinds
@@ -127,8 +131,10 @@ type TerminalConsole interface {
 	// request carries none.
 	Session(ctx context.Context) (TerminalSession, bool)
 	// Alive returns the console session with that digest and the account's
-	// current role; false means it ended, was disabled or expired.
-	Alive(ctx context.Context, consoleHash string) (TerminalSession, bool)
+	// current role. False with a nil error means it ended, was disabled or
+	// expired; a non-nil error means the account store could not answer, so
+	// whether the console session is still alive is unknown (KOSD-C-12).
+	Alive(ctx context.Context, consoleHash string) (TerminalSession, bool, error)
 	// WithSession puts a resolved session on a context, so the authorization
 	// seam judges a token-bound request as the same account (KOSD-C-91).
 	WithSession(ctx context.Context, session TerminalSession) context.Context
@@ -282,6 +288,10 @@ type terminalResolvedTarget struct {
 	sensitive      bool
 	nodeReady      bool
 	ended          bool
+	// absent marks a confirmed missing object, a replaced UID or a missing
+	// container. Resolution reports it without a failure so a create and an
+	// existing session settle it by their own rules (KOSD-C-90, KOSD-C-93).
+	absent bool
 }
 
 // terminalSession is one live session. It is temporary state: it lives in this
@@ -308,6 +318,26 @@ type terminalSession struct {
 	channel      TerminalChannel
 	receipts     map[uint64]TerminalReceipt
 	pending      map[uint64]bool
+	keyed        bool
+	endedAt      time.Time
+}
+
+// terminalIdempotencyScope identifies one keyed create (KOSD-C-90): the
+// immutable account, the initiating console session, the entry origin, the
+// component and the case-sensitive key.
+type terminalIdempotencyScope struct {
+	account     string
+	consoleHash string
+	origin      string
+	extension   string
+	key         string
+}
+
+// terminalIdempotencyBinding remembers the session one keyed create
+// established and the complete target it requested (KOSD-C-90).
+type terminalIdempotencyBinding struct {
+	target    TerminalTarget
+	sessionID string
 }
 
 // terminalView is one session as a caller reads it (KOSD-C-90).
@@ -342,18 +372,20 @@ type terminalUsage struct {
 // terminalRegistry holds the live sessions and their quota accounting. Every
 // mutation runs under one lock, so concurrent creates cannot pass a bound.
 type terminalRegistry struct {
-	mu       sync.Mutex
-	sessions map[string]*terminalSession
-	order    []string
-	accounts map[string]int
-	targets  map[string]int
+	mu          sync.Mutex
+	sessions    map[string]*terminalSession
+	order       []string
+	accounts    map[string]int
+	targets     map[string]int
+	idempotency map[terminalIdempotencyScope]terminalIdempotencyBinding
 }
 
 func newTerminalRegistry() *terminalRegistry {
 	return &terminalRegistry{
-		sessions: map[string]*terminalSession{},
-		accounts: map[string]int{},
-		targets:  map[string]int{},
+		sessions:    map[string]*terminalSession{},
+		accounts:    map[string]int{},
+		targets:     map[string]int{},
+		idempotency: map[terminalIdempotencyScope]terminalIdempotencyBinding{},
 	}
 }
 
@@ -370,26 +402,45 @@ func (r *terminalRegistry) counts(account, targetUID string) (int, int) {
 	return r.accounts[account], r.targets[targetUID]
 }
 
-// insert adds a session when both bounds allow it. It returns the existing
-// session when the same account already holds a live session for the same
-// extension, target and container, so a repeated create takes no second slot
-// and delivers no second token (KOSD-C-94). A refused insert reports which
+// insert adds a session when both bounds allow it. A keyless create returns the
+// existing keyless session when the same account, console session, origin,
+// extension, target UID and container already hold one, so a repeated old-client
+// create takes no second slot and delivers no second token (KOSD-C-90,
+// KOSD-C-94). When no keyless session can merge, a keyed live session in the
+// same scope refuses the keyless create with a conflict before the limit check,
+// so it takes no slot and reveals nothing about the existing session. A keyed
+// create never merges with another session. A refused insert reports which
 // bound was reached.
 func (r *terminalRegistry) insert(session *terminalSession) (*terminalSession, *Error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, id := range r.order {
-		existing := r.sessions[id]
-		if existing == nil {
-			continue
+	if !session.keyed {
+		keyedConflict := false
+		for _, id := range r.order {
+			existing := r.sessions[id]
+			if existing == nil {
+				continue
+			}
+			existing.mu.Lock()
+			live := terminalStateIsLive(existing.state)
+			keyed := existing.keyed
+			same := existing.account == session.account && existing.consoleHash == session.consoleHash &&
+				existing.origin == session.origin && existing.extension == session.extension &&
+				existing.target.UID == session.target.UID &&
+				existing.target.Container == session.target.Container
+			existing.mu.Unlock()
+			if !live || !same {
+				continue
+			}
+			if !keyed {
+				return existing, nil
+			}
+			keyedConflict = true
 		}
-		existing.mu.Lock()
-		live := terminalStateIsLive(existing.state)
-		same := existing.account == session.account && existing.extension == session.extension &&
-			existing.target.UID == session.target.UID && existing.target.Container == session.target.Container
-		existing.mu.Unlock()
-		if live && same {
-			return existing, nil
+		if keyedConflict {
+			failure := terminalFailure(CodeConflict, StageValidate, "当前范围已有活跃终端会话，无法创建新的无键会话")
+			failure.RequiresUserAction = true
+			return nil, failure
 		}
 	}
 	if r.accounts[session.account] >= TerminalAccountLimit || r.targets[session.target.UID] >= TerminalTargetLimit {
@@ -401,6 +452,50 @@ func (r *terminalRegistry) insert(session *terminalSession) (*terminalSession, *
 	r.accounts[session.account]++
 	r.targets[session.target.UID]++
 	return session, nil
+}
+
+// idempotencyBinding returns the recorded binding for one keyed create
+// (KOSD-C-90).
+func (r *terminalRegistry) idempotencyBinding(scope terminalIdempotencyScope) (terminalIdempotencyBinding, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	binding, ok := r.idempotency[scope]
+	return binding, ok
+}
+
+// bindIdempotency records the successful creation one keyed request established
+// (KOSD-C-90).
+func (r *terminalRegistry) bindIdempotency(scope terminalIdempotencyScope, target TerminalTarget, sessionID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.idempotency[scope] = terminalIdempotencyBinding{target: target, sessionID: sessionID}
+}
+
+// forgetIdempotency drops a binding whose retention ended (KOSD-C-90).
+func (r *terminalRegistry) forgetIdempotency(scope terminalIdempotencyScope) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.idempotency, scope)
+}
+
+// pruneIdempotency drops bindings whose session has been terminal for longer
+// than the retention window (KOSD-C-90).
+func (r *terminalRegistry) pruneIdempotency(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for scope, binding := range r.idempotency {
+		session, ok := r.sessions[binding.sessionID]
+		if !ok {
+			delete(r.idempotency, scope)
+			continue
+		}
+		session.mu.Lock()
+		state, endedAt := session.state, session.endedAt
+		session.mu.Unlock()
+		if !terminalStateIsLive(state) && !now.Before(endedAt.Add(TerminalIdempotencyRetention)) {
+			delete(r.idempotency, scope)
+		}
+	}
 }
 
 // get returns one session.
@@ -527,10 +622,52 @@ func ValidateTerminalSetting(id, role, value string) *Error {
 
 // terminalService is the terminal surface over the registry and its seams.
 type terminalService struct {
-	config   TerminalConfig
+	config TerminalConfig
+	// registry holds the temporary sessions and their key bindings.
 	registry *terminalRegistry
-	now      func() time.Time
-	log      *slog.Logger
+	// gates serializes keyed creates with the same scope, so concurrent
+	// retries observe one established session or one conflict (KOSD-C-90).
+	gates terminalIdempotencyGates
+	now   func() time.Time
+	log   *slog.Logger
+}
+
+// terminalIdempotencyGates holds the per-scope create gates. Entries are
+// removed when no request holds or waits for them.
+type terminalIdempotencyGates struct {
+	mu    sync.Mutex
+	gates map[terminalIdempotencyScope]*terminalIdempotencyGate
+}
+
+// terminalIdempotencyGate is one in-flight keyed create.
+type terminalIdempotencyGate struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// acquire locks one keyed create scope and returns the release function.
+func (g *terminalIdempotencyGates) acquire(scope terminalIdempotencyScope) func() {
+	g.mu.Lock()
+	if g.gates == nil {
+		g.gates = map[terminalIdempotencyScope]*terminalIdempotencyGate{}
+	}
+	entry := g.gates[scope]
+	if entry == nil {
+		entry = &terminalIdempotencyGate{}
+		g.gates[scope] = entry
+	}
+	entry.refs++
+	g.mu.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		g.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(g.gates, scope)
+		}
+		g.mu.Unlock()
+	}
 }
 
 func newTerminalService(config TerminalConfig, now func() time.Time, log *slog.Logger) *terminalService {
@@ -543,6 +680,45 @@ func newTerminalService(config TerminalConfig, now func() time.Time, log *slog.L
 		now:      now,
 		log:      log,
 	}
+}
+
+// lockIdempotency serializes one keyed create scope (KOSD-C-90).
+func (t *terminalService) lockIdempotency(scope terminalIdempotencyScope) func() {
+	return t.gates.acquire(scope)
+}
+
+// idempotencyMatch resolves one keyed create against a successful creation
+// still inside its retention window (KOSD-C-90). A binding whose initiating
+// console session confirmed ended, or whose session has been terminal for the
+// retention window, is forgotten; a console session the account store cannot
+// answer for stays bound, so the caller refuses without falling back to a new
+// create (KOSD-C-12).
+func (t *terminalService) idempotencyMatch(ctx context.Context, scope terminalIdempotencyScope, now time.Time) (terminalIdempotencyBinding, *terminalSession, bool, *Error) {
+	binding, ok := t.registry.idempotencyBinding(scope)
+	if !ok {
+		return terminalIdempotencyBinding{}, nil, false, nil
+	}
+	session, found := t.registry.get(binding.sessionID)
+	if !found {
+		t.registry.forgetIdempotency(scope)
+		return terminalIdempotencyBinding{}, nil, false, nil
+	}
+	_, alive, failure := consoleRecheck(ctx, t.config.Console, scope.consoleHash)
+	if failure != nil {
+		return terminalIdempotencyBinding{}, nil, false, failure
+	}
+	if !alive {
+		t.registry.forgetIdempotency(scope)
+		return terminalIdempotencyBinding{}, nil, false, nil
+	}
+	session.mu.Lock()
+	state, endedAt := session.state, session.endedAt
+	session.mu.Unlock()
+	if !terminalStateIsLive(state) && !now.Before(endedAt.Add(TerminalIdempotencyRetention)) {
+		t.registry.forgetIdempotency(scope)
+		return terminalIdempotencyBinding{}, nil, false, nil
+	}
+	return binding, session, true, nil
 }
 
 // idleMinutes reads the effective idle bound of a new session (KOSD-C-94).
@@ -616,6 +792,7 @@ func (t *terminalService) view(session *terminalSession) terminalView {
 // (KOSD-C-90, KOSD-C-92). The end record is written even when the reason is a
 // failure, so a session never disappears from the trail.
 func (t *terminalService) close(ctx context.Context, session *terminalSession, state, reason string) error {
+	now := t.now()
 	session.mu.Lock()
 	if !terminalStateIsLive(session.state) {
 		session.mu.Unlock()
@@ -624,6 +801,7 @@ func (t *terminalService) close(ctx context.Context, session *terminalSession, s
 	previous := session.state
 	session.state = state
 	session.reason = reason
+	session.endedAt = now
 	session.tokenHash = ""
 	channel := session.channel
 	session.channel = nil
@@ -664,6 +842,7 @@ func terminalResultOf(state string) string {
 // record is logged, because the session is already closed.
 func (t *terminalService) sweep(ctx context.Context) int {
 	now := t.now()
+	t.registry.pruneIdempotency(now)
 	closed := 0
 	for _, session := range t.registry.snapshot() {
 		session.mu.Lock()
@@ -716,6 +895,7 @@ func (t *terminalService) Run(ctx context.Context) {
 func (t *terminalService) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	now := t.now()
 	for _, session := range t.registry.snapshot() {
 		session.mu.Lock()
 		channel := session.channel
@@ -724,6 +904,7 @@ func (t *terminalService) shutdown() {
 		if live {
 			session.state = TerminalStateClosed
 			session.reason = TerminalReasonEnded
+			session.endedAt = now
 			session.tokenHash = ""
 		}
 		session.mu.Unlock()

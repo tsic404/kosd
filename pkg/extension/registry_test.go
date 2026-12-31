@@ -107,6 +107,42 @@ func TestPageVisibilityFollowsTheSessionRole(t *testing.T) {
 	}
 }
 
+// TestPageFor__CarriesTheContributorOfTheFirstAllowedPage checks KOSD-C-53:
+// ownership comes from the verified component identifier on the selected page,
+// and another component's same-ID page never inherits kos-console's ownership.
+func TestPageFor__CarriesTheContributorOfTheFirstAllowedPage(t *testing.T) {
+	console := Declaration{
+		Identifier: "kos-console", Version: "1.0.0", FrameworkVersion: "1.2",
+		Contributions: Contributions{Pages: []Page{{
+			ID: "terminal", Title: "Terminal", Location: "native", ReadOnly: true,
+			ReadOnlyReason: "只读展示", RequiredRole: string(write.RoleMember),
+			Items: []PageItem{{ID: "sessions", Label: "Sessions", Source: PageSourceLocal, Store: "sessions"}},
+		}}},
+	}
+	other := Declaration{
+		Identifier: "other.terminal", Version: "1.0.0", FrameworkVersion: "1.2",
+		Contributions: Contributions{Pages: []Page{{
+			ID: "terminal", Title: "Terminal", Location: "native", ReadOnly: true,
+			ReadOnlyReason: "只读展示",
+			Items:          []PageItem{{ID: "sessions", Label: "Sessions", Source: PageSourceLocal, Store: "sessions"}},
+		}}},
+	}
+	registry := Evaluate([]Request{
+		packageRequest(t, "console", console, time.Unix(1, 0)),
+		packageRequest(t, "other", other, time.Unix(2, 0)),
+	}).Registry
+
+	if page, found := registry.PageFor("terminal", write.RoleMember); !found || page.Contributor != "kos-console" {
+		t.Fatalf("member page contributor = %q/%v, want kos-console", page.Contributor, found)
+	}
+	if page, found := registry.PageFor("terminal", write.RoleGuest); !found || page.Contributor != "other.terminal" {
+		t.Fatalf("guest page contributor = %q/%v, want the other component", page.Contributor, found)
+	}
+	if _, found := registry.PageFor("absent", write.RoleOwner); found {
+		t.Fatal("an absent page resolved")
+	}
+}
+
 // TestRejectedControllerLeavesNoReservation checks that a controller refused
 // for a class it cannot take reserves nothing for the classes it does name:
 // another component's controller for one of them must still be accepted

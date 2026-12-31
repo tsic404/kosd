@@ -2,6 +2,8 @@ package identity
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/tsic404/kosd/pkg/controlplane"
@@ -28,26 +30,35 @@ func (t TerminalSessions) Session(ctx context.Context) (controlplane.TerminalSes
 }
 
 // Alive implements controlplane.TerminalConsole. A session whose account was
-// disabled, that expired, or that a password change revoked is not alive.
-func (t TerminalSessions) Alive(ctx context.Context, consoleHash string) (controlplane.TerminalSession, bool) {
-	if t.Store == nil || consoleHash == "" {
-		return controlplane.TerminalSession{}, false
+// disabled, that expired, or that a password change revoked is not alive; a
+// missing session is confirmed ended. Any other store error means the account
+// database could not answer, so the session's state is unknown and the caller
+// must neither end it nor fall back to a new one (KOSD-C-12).
+func (t TerminalSessions) Alive(ctx context.Context, consoleHash string) (controlplane.TerminalSession, bool, error) {
+	if t.Store == nil {
+		return controlplane.TerminalSession{}, false, fmt.Errorf("identity: terminal console store is not configured")
+	}
+	if consoleHash == "" {
+		return controlplane.TerminalSession{}, false, nil
 	}
 	stored, err := t.Store.Session(ctx, consoleHash)
 	if err != nil {
-		return controlplane.TerminalSession{}, false
+		if errors.Is(err, ErrNotFound) {
+			return controlplane.TerminalSession{}, false, nil
+		}
+		return controlplane.TerminalSession{}, false, err
 	}
 	now := t.Store.Now()
 	if stored.Disabled || stored.MustChangePassword ||
 		!now.Before(stored.IdleExpiresAt) || !now.Before(stored.AbsoluteExpiresAt) {
-		return controlplane.TerminalSession{}, false
+		return controlplane.TerminalSession{}, false, nil
 	}
 	return controlplane.TerminalSession{
 		Username:    stored.Username,
 		Role:        string(stored.Role),
 		ConsoleHash: stored.TokenHash,
 		ExpiresAt:   earlier(stored.IdleExpiresAt, stored.AbsoluteExpiresAt),
-	}, true
+	}, true, nil
 }
 
 // WithSession implements controlplane.TerminalConsole: the authorization seam
