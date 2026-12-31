@@ -136,6 +136,11 @@ func admitKernel(req Request) error {
 // discovery reclaims the device fact of a vanished node (C-37). Nobody else
 // deletes kernel objects.
 func admitKernelDelete(req Request) error {
+	if req.Subject == SubjectVolumeReconciler && isDatabaseVolume(req.Object, req.Scope) {
+		// The volume reconciler removes the database volume only from the
+		// authorized rollback or purge request (KOSD-C-39, KOSD-C-146).
+		return nil
+	}
 	switch req.Subject {
 	case SubjectUser:
 		return admitUserSpec(req)
@@ -159,6 +164,12 @@ func admitKernelDelete(req Request) error {
 // creates the new instance's application and volumes (C-41, ADR-015) and may
 // not rewrite one that already exists.
 func admitKernelSpec(req Request) error {
+	if req.Subject == SubjectVolumeReconciler && isDatabaseVolume(req.Object, req.Scope) {
+		if req.Current != nil {
+			return denyf(req, "the database volume spec is written only when the authorized operation creates it")
+		}
+		return nil
+	}
 	if creator, isRestore := restoreCreators[req.Object.Kind]; isRestore && req.Subject == creator {
 		if req.Current != nil {
 			return denyf(req, "the restore flow creates a new instance and never rewrites an existing object")
@@ -342,6 +353,19 @@ func admitUserSpec(req Request) error {
 // marker-column write (C-03), so the migration flow can mark a source claim
 // released without gaining the right to delete it.
 func admitClaim(req Request) error {
+	if req.Subject == SubjectVolumeReconciler && isDatabaseClaim(req.Object, req.Scope) {
+		// The database claim is adopted while unmanaged and cleaned back to
+		// unmanaged on rollback, so the attribution check of C-02 does not
+		// apply to this fixed object (KOSD-C-39, KOSD-C-146).
+		if len(req.Parts) == 1 && req.Parts[0] == PartMarker {
+			return admitMarkers(req, false)
+		}
+		writers, roleKnown := claimWriters[req.Claim]
+		if !roleKnown || !writers[req.Subject][req.Verb] {
+			return denyf(req, "a %s claim has no %s writer of that subject", req.Claim, req.Verb)
+		}
+		return admitMarkers(req, creates(req))
+	}
 	if len(req.Parts) == 1 && req.Parts[0] == PartMarker {
 		if err := admitAttributed(req); err != nil {
 			return err
@@ -443,6 +467,24 @@ func admitExtension(req Request) error {
 // records it consumed, and the backup reconciler writes the schedule CronJob of
 // an authorized policy; no subject gets the whole namespace by class.
 func admitSystem(req Request) error {
+	if req.Subject == SubjectVolumeReconciler {
+		if isDatabaseOperationObject(req) {
+			if req.Verb != VerbApply {
+				return denyf(req, "the volume reconciler writes only status and evidence keys of the database operation object")
+			}
+			return admitMarkers(req, false)
+		}
+		if isAdoptionSnapshot(req) {
+			if req.Verb != VerbCreate && req.Verb != VerbDelete {
+				return denyf(req, "the volume reconciler creates and removes only adoption snapshots")
+			}
+			if err := admitAttributed(req); err != nil {
+				return err
+			}
+			return admitMarkers(req, creates(req))
+		}
+		return denyf(req, "the volume reconciler writes only database volume operation records in the KOS namespace")
+	}
 	if req.Subject == SubjectApplicationReconciler {
 		switch req.Verb {
 		case VerbDelete:
@@ -542,6 +584,15 @@ func admitMarkers(req Request, creator bool) error {
 	}
 	allowed := markerClasses[req.Subject]
 	for _, marker := range req.Markers {
+		if marker.Key == api.DatabaseRequestAnnotation {
+			if marker.Carrier != markers.CarrierAnnotation {
+				return denyf(req, "marker key %q belongs on annotation, not %s", marker.Key, marker.Carrier)
+			}
+			if !databaseTransaction(req) {
+				return denyf(req, "subject may not write %q", marker.Key)
+			}
+			continue
+		}
 		carrier, isMarker := markers.CarrierOf(marker.Key)
 		if !isMarker {
 			return denyf(req, "unknown marker key %q", marker.Key)
@@ -550,7 +601,7 @@ func admitMarkers(req Request, creator bool) error {
 			return denyf(req, "marker key %q belongs on %s, not %s", marker.Key, carrier, marker.Carrier)
 		}
 		class, _ := markers.ClassOf(marker.Key)
-		if !allowed[class] && !(creator && class == markers.ClassAttribution) {
+		if !allowed[class] && !(creator && class == markers.ClassAttribution) && !(databaseTransaction(req) && class == markers.ClassAttribution) {
 			return denyf(req, "subject may not write %s markers", class)
 		}
 		if class == markers.ClassAttribution {
@@ -574,6 +625,24 @@ func admitAttributionChange(req Request, marker MarkerWrite) error {
 		return denyf(req, "attribution is unreadable: %v", err)
 	}
 	current := markerValue(req.Current, marker)
+	if databaseTransaction(req) {
+		// The database claim is adopted once and cleaned back to unmanaged on
+		// rollback, which removes the attribution this request wrote
+		// (KOSD-C-39, KOSD-C-146).
+		if !marker.Present {
+			return nil
+		}
+		if marker.Key == markers.ManagedBy {
+			if attribution == markers.AttributionManaged && marker.Value == current {
+				return nil
+			}
+			return denyf(req, "%q is written by the creator at creation", marker.Key)
+		}
+		if attribution == markers.AttributionUnmanaged || current == marker.Value {
+			return nil
+		}
+		return denyf(req, "adoption markers are written once, at adoption")
+	}
 	switch attribution {
 	case markers.AttributionManaged:
 		if !marker.Present || marker.Value != current {

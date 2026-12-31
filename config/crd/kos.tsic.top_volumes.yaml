@@ -52,6 +52,19 @@ spec:
                 - cluster-movable
                 - shared-rwx
                 type: string
+              nodeConstraint:
+                description: |-
+                  NodeConstraint pins a node-local volume to one node (C-38). It is
+                  exactly {"nodeName":"<node>"} for node-local volumes and absent for the
+                  other mobilities.
+                properties:
+                  nodeName:
+                    description: NodeName is the Kubernetes Node.metadata.name the
+                      volume is pinned to.
+                    type: string
+                required:
+                - nodeName
+                type: object
               owner:
                 description: |-
                   Owner is the local username of the creating session; the API writes it
@@ -76,6 +89,16 @@ spec:
                   BoundClaim is the claim the volume is bound to. The migration flow writes
                   it when it moves the volume, so it is empty until a migration binds a
                   claim; the volume's own claim is then the one named here (C-40).
+                type: string
+              boundClaimName:
+                description: |-
+                  BoundClaimName is the claim the install database volume is bound to
+                  (C-38).
+                type: string
+              boundNodeName:
+                description: |-
+                  BoundNodeName is the node the install database volume's claim is bound
+                  to (C-38).
                 type: string
               capabilities:
                 description: |-
@@ -176,6 +199,11 @@ spec:
               node:
                 description: Node is the node a node-local volume is bound to (C-38).
                 type: string
+              observedSpecHash:
+                description: |-
+                  ObservedSpecHash is the SHA-256 of the canonical request spec the
+                  install database volume was created from (C-38).
+                type: string
               phase:
                 description: Phase is the flow stage; it is orthogonal to health (C-07).
                 type: string
@@ -205,6 +233,11 @@ spec:
                   StorageClass is the policy the bound claim actually resolved. The
                   migration flow writes it together with BoundClaim, so the preflight of
                   C-34 can compare it with the desired policy (C-34, C-40).
+                type: string
+              volumeUid:
+                description: |-
+                  VolumeUID is the metadata.uid of the volume, recorded for the install
+                  database volume so kosadm can verify the identity it was given (C-38).
                 type: string
             type: object
         type: object
@@ -250,6 +283,19 @@ spec:
                 - cluster-movable
                 - shared-rwx
                 type: string
+              nodeConstraint:
+                description: |-
+                  NodeConstraint pins a node-local volume to one node (C-38). It is
+                  exactly {"nodeName":"<node>"} for node-local volumes and absent for the
+                  other mobilities.
+                properties:
+                  nodeName:
+                    description: NodeName is the Kubernetes Node.metadata.name the
+                      volume is pinned to.
+                    type: string
+                required:
+                - nodeName
+                type: object
               owner:
                 description: |-
                   Owner is the local username of the creating session; the API writes it
@@ -274,6 +320,16 @@ spec:
                   BoundClaim is the claim the volume is bound to. The migration flow writes
                   it when it moves the volume, so it is empty until a migration binds a
                   claim; the volume's own claim is then the one named here (C-40).
+                type: string
+              boundClaimName:
+                description: |-
+                  BoundClaimName is the claim the install database volume is bound to
+                  (C-38).
+                type: string
+              boundNodeName:
+                description: |-
+                  BoundNodeName is the node the install database volume's claim is bound
+                  to (C-38).
                 type: string
               capabilities:
                 description: |-
@@ -374,6 +430,11 @@ spec:
               node:
                 description: Node is the node a node-local volume is bound to (C-38).
                 type: string
+              observedSpecHash:
+                description: |-
+                  ObservedSpecHash is the SHA-256 of the canonical request spec the
+                  install database volume was created from (C-38).
+                type: string
               phase:
                 description: Phase is the flow stage; it is orthogonal to health (C-07).
                 type: string
@@ -403,6 +464,11 @@ spec:
                   StorageClass is the policy the bound claim actually resolved. The
                   migration flow writes it together with BoundClaim, so the preflight of
                   C-34 can compare it with the desired policy (C-34, C-40).
+                type: string
+              volumeUid:
+                description: |-
+                  VolumeUID is the metadata.uid of the volume, recorded for the install
+                  database volume so kosadm can verify the identity it was given (C-38).
                 type: string
             type: object
         type: object

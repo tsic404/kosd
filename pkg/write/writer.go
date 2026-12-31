@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/markers"
 )
 
@@ -390,11 +391,11 @@ func (w *Writer) MarkOn(ctx context.Context, subject Subject, session Session, c
 	}
 	updated := current.DeepCopy()
 	for key, value := range set {
-		carrier, _ := markers.CarrierOf(key)
+		carrier, _ := markerCarrier(subject, key)
 		writeMarker(updated, key, carrier, value)
 	}
 	for _, key := range remove {
-		carrier, _ := markers.CarrierOf(key)
+		carrier, _ := markerCarrier(subject, key)
 		writeMarker(updated, key, carrier, "")
 	}
 	resource, err := w.resource(ref)
@@ -417,6 +418,46 @@ func (w *Writer) Delete(ctx context.Context, subject Subject, session Session, r
 // to, so the migration flow cannot delete a volume's bound claim (C-04, F6).
 func (w *Writer) DeleteClaim(ctx context.Context, subject Subject, session Session, claim Claim, ref Ref) error {
 	return w.delete(ctx, subject, session, claim, ref)
+}
+
+// DeleteObserved removes ref only while it is still the exact object the
+// caller inspected: the same UID and resourceVersion. Both are sent as delete
+// preconditions, so a same-name replacement or an in-place update is never
+// deleted on a stale decision (KOSD-C-39, KOSD-C-04).
+func (w *Writer) DeleteObserved(ctx context.Context, subject Subject, session Session, claim Claim, ref Ref, uid types.UID, resourceVersion string) error {
+	if uid == "" || resourceVersion == "" {
+		return apierrors.NewInvalid(schema.GroupKind{Group: ref.Group, Kind: ref.Kind}, ref.Name, nil)
+	}
+	current, err := w.current(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return apierrors.NewNotFound(schema.GroupResource{Group: ref.Group, Resource: ref.Kind}, ref.Name)
+	}
+	if current.GetUID() != uid || current.GetResourceVersion() != resourceVersion {
+		return apierrors.NewConflict(schema.GroupResource{Group: ref.Group, Resource: ref.Kind}, ref.Name, fmt.Errorf("object no longer matches the inspected version"))
+	}
+	request := Request{
+		Subject: subject,
+		Session: session,
+		Object:  ref,
+		Verb:    VerbDelete,
+		Parts:   []Part{PartObject},
+		Current: current,
+		Scope:   w.Scope,
+		Claim:   claim,
+	}
+	if err := Admit(request); err != nil {
+		return err
+	}
+	resource, err := w.resource(ref)
+	if err != nil {
+		return err
+	}
+	return w.mapError(ctx, ref, resource.Delete(ctx, ref.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion},
+	}))
 }
 
 // delete runs one admitted deletion. The stored object is read first: a
@@ -726,12 +767,12 @@ func fieldsOf(object *unstructured.Unstructured) []string {
 func markerWrites(object *unstructured.Unstructured) []MarkerWrite {
 	writes := make([]MarkerWrite, 0, len(object.GetLabels())+len(object.GetAnnotations()))
 	for key, value := range object.GetLabels() {
-		if _, isMarker := markers.CarrierOf(key); isMarker {
+		if _, isMarker := markerCarrier(SubjectVolumeReconciler, key); isMarker {
 			writes = append(writes, MarkerWrite{Key: key, Carrier: markers.CarrierLabel, Value: value, Present: true})
 		}
 	}
 	for key, value := range object.GetAnnotations() {
-		if _, isMarker := markers.CarrierOf(key); isMarker {
+		if _, isMarker := markerCarrier(SubjectVolumeReconciler, key); isMarker {
 			writes = append(writes, MarkerWrite{Key: key, Carrier: markers.CarrierAnnotation, Value: value, Present: true})
 		}
 	}
@@ -799,14 +840,14 @@ func keepsAttribution(document *unstructured.Unstructured, subject Subject, sess
 func markerUpdates(subject Subject, ref Ref, set map[string]string, remove []string) ([]MarkerWrite, error) {
 	writes := make([]MarkerWrite, 0, len(set)+len(remove))
 	for key, value := range set {
-		carrier, isMarker := markers.CarrierOf(key)
+		carrier, isMarker := markerCarrier(subject, key)
 		if !isMarker {
 			return nil, &Denied{Subject: subject, Object: ref, Reason: fmt.Sprintf("unknown marker key %q", key)}
 		}
 		writes = append(writes, MarkerWrite{Key: key, Carrier: carrier, Value: value, Present: true})
 	}
 	for _, key := range remove {
-		carrier, isMarker := markers.CarrierOf(key)
+		carrier, isMarker := markerCarrier(subject, key)
 		if !isMarker {
 			return nil, &Denied{Subject: subject, Object: ref, Reason: fmt.Sprintf("unknown marker key %q", key)}
 		}
@@ -814,6 +855,19 @@ func markerUpdates(subject Subject, ref Ref, set map[string]string, remove []str
 	}
 	sort.Slice(writes, func(i, j int) bool { return writes[i].Key < writes[j].Key })
 	return writes, nil
+}
+
+// markerCarrier resolves the carrier of a key the write path may set through
+// MarkOn: the C-02 markers plus the database volume's request claim annotation,
+// which only the volume reconciler writes (KOSD-C-39).
+func markerCarrier(subject Subject, key string) (markers.Carrier, bool) {
+	if key == api.DatabaseRequestAnnotation {
+		if subject != SubjectVolumeReconciler {
+			return "", false
+		}
+		return markers.CarrierAnnotation, true
+	}
+	return markers.CarrierOf(key)
 }
 
 // writeMarker sets or, for an empty value, removes a marker on its carrier.

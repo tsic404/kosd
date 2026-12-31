@@ -17,6 +17,39 @@ const ConditionReconciled = "Reconciled"
 // action records and adoption snapshots (C-04, C-35, C-54).
 const SystemNamespace = "kos-system"
 
+// The database volume operation object and the claim annotation that ties a
+// created or adopted Volume/PVC to the request that wrote it (KOSD-C-39,
+// KOSD-C-146). These are wire names the reconciler and kosadm share.
+const (
+	// DatabaseVolumeName is the fixed name of the control-plane database
+	// Volume and its claim.
+	DatabaseVolumeName = "kos-control-plane-database"
+	// DatabaseOperationConfigMap is the operation object in the KOS namespace.
+	DatabaseOperationConfigMap = "kosd-database-volume-operation"
+	// DatabaseOperationKey is the kosadm-written request key.
+	DatabaseOperationKey = "operation.json"
+	// DatabaseStatusKey is the reconciler-written status key.
+	DatabaseStatusKey = "status.json"
+	// DatabaseOriginKey is the reconciler-written immutable evidence key.
+	DatabaseOriginKey = "origin.json"
+	// DatabaseRequestAnnotation binds a created or adopted Volume/PVC to the
+	// original request id. It is not a C-02 marker.
+	DatabaseRequestAnnotation = "kosd.tsic.top/database-volume-request-id"
+	// DatabaseAdoptionReason is the adoption-reason of the database claim.
+	DatabaseAdoptionReason = "database-volume-adoption"
+)
+
+// Adoption snapshot record labels and data key (C-02). The database volume
+// reconciler writes its pre-adoption snapshot in the same record shape the
+// generic adoption actions use.
+const (
+	AdoptionRecordLabel    = "kos.tsic.top/record"
+	AdoptionRecordValue    = "adoption-snapshot"
+	AdoptionUIDLabel       = "kos.tsic.top/adopted-uid"
+	AdoptionSnapshotKey    = "snapshot"
+	AdoptionSnapshotPrefix = "adoption-snapshot-"
+)
+
 // Scope is the reach of an object kind.
 type Scope string
 

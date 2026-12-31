@@ -730,6 +730,18 @@ type VolumeSpec struct {
 	// deletes it (C-39).
 	// +optional
 	PurgeToken string `json:"purgeToken,omitempty"`
+	// NodeConstraint pins a node-local volume to one node (C-38). It is
+	// exactly {"nodeName":"<node>"} for node-local volumes and absent for the
+	// other mobilities.
+	// +optional
+	NodeConstraint *VolumeNodeConstraint `json:"nodeConstraint,omitempty"`
+}
+
+// VolumeNodeConstraint is the single-key node pin of a node-local volume
+// (C-38, ADM-C-70).
+type VolumeNodeConstraint struct {
+	// NodeName is the Kubernetes Node.metadata.name the volume is pinned to.
+	NodeName string `json:"nodeName"`
 }
 
 // VolumeStatus is the status of a volume: the two shared axes plus the facts
@@ -766,6 +778,22 @@ type VolumeStatus struct {
 	// reach; it is crash-consistent for shared-rwx (C-38).
 	// +optional
 	SnapshotConsistency string `json:"snapshotConsistency,omitempty"`
+	// VolumeUID is the metadata.uid of the volume, recorded for the install
+	// database volume so kosadm can verify the identity it was given (C-38).
+	// +optional
+	VolumeUID string `json:"volumeUid,omitempty"`
+	// BoundClaimName is the claim the install database volume is bound to
+	// (C-38).
+	// +optional
+	BoundClaimName string `json:"boundClaimName,omitempty"`
+	// BoundNodeName is the node the install database volume's claim is bound
+	// to (C-38).
+	// +optional
+	BoundNodeName string `json:"boundNodeName,omitempty"`
+	// ObservedSpecHash is the SHA-256 of the canonical request spec the
+	// install database volume was created from (C-38).
+	// +optional
+	ObservedSpecHash string `json:"observedSpecHash,omitempty"`
 }
 
 // VolumeBackend names the storage backend a claim resolved to (C-38).
