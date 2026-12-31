@@ -27,6 +27,10 @@ C-54 的三种形态共用一条流程（`pkg/install`）：预检、命名空�
   凭据带可读的生命周期：到期前三十天内 `Credential.Notice` 给出续期提示，过期后 `ManagedClients`
   在读任何对象之前就以 `ExpiryError` 拒绝；`install.RenewManagedCredential` 用两侧集群重铸令牌并替换
   Secret，地址与 CA 保持不变，且只接受与 Secret 中地址同源的被管集群（不一致时返回配对错误）。
+- 运行内核读取预览密钥环（`kosd-instance-preview-keys`）时使用控制面工作负载自身的
+  in-cluster ServiceAccount 访问控制面集群，与被管集群的 `KUBECONFIG` 客户端分开；
+  承载侧该 Secret 不可读时预检与确认分别返回 `503 instancePreflightUnavailable` 与
+  `503 instanceConfirmationUnavailable`，不回退到被管集群同名对象（KOSD-C-140）。
 - 安装窗口判定被管集群；控制面集群只接收本次安装自己的命名空间与上述对象。
 - 卸载按形态分两侧：控制面集群删除工作负载、Service 与该 Secret，被管集群删除控制面身份的
   ServiceAccount、权限与对象定义（`UninstallConfig.ControlPlaneCluster`）；`kosadm uninstall`

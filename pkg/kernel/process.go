@@ -110,6 +110,14 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		return nil, fmt.Errorf("build run kernel client: %w", err)
 	}
+	// The preview key ring is read from the hosting cluster under this
+	// process's own ServiceAccount, never through the managed-cluster client
+	// (KOSD-C-140). Without that identity the ring answers unavailable while
+	// the rest of the control plane keeps serving.
+	previewKube, err := previewKeyringClient()
+	if err != nil {
+		logger.Warn("preview key ring reads are unavailable", "error", err)
+	}
 	credentialSeams := newInstallationCredentialSeams(namespace, dynamicClient, kubeClient, logger)
 	switch options.ControllerRuntimeMode {
 	case "", ControllerRuntimeExternal:
@@ -430,9 +438,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		Receipts:   receiptLedger,
 		Offers:     offerLedger,
 		Terminal:   reference.AuditTerminal{Path: options.AuditLogPath},
-		// The preview key ring and the installation identity belong to the
-		// namespace this process runs in (KOSD-C-140).
-		PreviewRefs:  installationPreviewRefs(namespace, kubeClient),
+		// The preview key ring is read from the hosting cluster and the
+		// installation identity is the namespace this process runs in
+		// (KOSD-C-140).
+		PreviewRefs:  installationPreviewRefs(namespace, previewKube),
 		Dynamic:      dynamicClient,
 		Installation: namespace,
 	})
@@ -751,6 +760,11 @@ const (
 	controlPlaneBurst = 100
 )
 
+// inClusterConfig reads this process's own ServiceAccount configuration in the
+// cluster that hosts it. It is a variable so tests can stand a hosting cluster
+// in place of the pod's fixed ServiceAccount path.
+var inClusterConfig = rest.InClusterConfig
+
 // clusterConfig builds the client configuration: the given kubeconfig, or the
 // service account the control plane runs under.
 func clusterConfig(kubeconfig string) (*rest.Config, error) {
@@ -762,7 +776,7 @@ func clusterConfig(kubeconfig string) (*rest.Config, error) {
 			return nil, fmt.Errorf("read kubeconfig %s: %w", kubeconfig, err)
 		}
 	} else {
-		config, err = rest.InClusterConfig()
+		config, err = inClusterConfig()
 		if err != nil {
 			return nil, fmt.Errorf("read the in-cluster configuration: %w", err)
 		}
@@ -775,6 +789,24 @@ func clusterConfig(kubeconfig string) (*rest.Config, error) {
 		config.Burst = controlPlaneBurst
 	}
 	return config, nil
+}
+
+// previewKeyringClient builds the client that reads the preview key ring from
+// the hosting cluster under this process's own ServiceAccount (KOSD-C-140).
+// The managed-cluster kubeconfig is never used: an external control plane
+// points it at another cluster, and a single-cluster installation runs under
+// the hosting cluster's own ServiceAccount. When that identity is unavailable
+// the ring stays unavailable (503) instead of borrowing another credential.
+func previewKeyringClient() (kubernetes.Interface, error) {
+	config, err := clusterConfig("")
+	if err != nil {
+		return nil, err
+	}
+	kube, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("build preview key ring client: %w", err)
+	}
+	return kube, nil
 }
 
 // installationCredentialSeams binds every control-plane credential path of one
