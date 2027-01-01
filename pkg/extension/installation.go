@@ -447,6 +447,12 @@ func EvaluateWithOptions(ctx context.Context, requests []Request, frameworks []s
 		result.Reason = ReasonTerminating
 		result.Message = "组件正在卸载，依赖解除前声明的贡献保持生效"
 	}
+	registry.phases = map[string]string{}
+	for _, result := range outcomes {
+		if result.Identifier != "" {
+			registry.phases[result.Identifier] = result.Phase
+		}
+	}
 	// The application projection carries the final phase, so it is built after
 	// the terminating components have been marked (C-28, KOSD-C-73).
 	registry.apps = installedApps(active, effective, outcomes)

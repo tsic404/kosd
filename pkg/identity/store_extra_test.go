@@ -113,7 +113,7 @@ func TestTerminalEvents__append_and_page_one_session(t *testing.T) {
 	events := []controlplane.TerminalEvent{
 		{Actor: "owner", SessionID: "s1", Event: "open", Result: "accepted", OccurredAt: clock.Now()},
 		{Actor: "owner", SessionID: "s1", Event: "input", Result: "accepted", Sequence: &sequence, OccurredAt: clock.Now()},
-		{Actor: "owner", SessionID: "s1", Event: "close", Result: "accepted", OccurredAt: clock.Now()},
+		{Actor: "owner", SessionID: "s1", Event: "close", Result: "accepted", Reason: "terminal_connection_lost", OccurredAt: clock.Now()},
 		{Actor: "other", SessionID: "s2", Event: "open", Result: "rejected", OccurredAt: clock.Now()},
 	}
 	for _, event := range events {
@@ -144,6 +144,9 @@ func TestTerminalEvents__append_and_page_one_session(t *testing.T) {
 	}
 	if len(second) != 1 || second[0].Event != "close" {
 		t.Fatalf("second page = %+v, want the last record", second)
+	}
+	if second[0].Reason != "terminal_connection_lost" {
+		t.Fatalf("end reason = %q, want the recorded termination reason", second[0].Reason)
 	}
 	if cursor != 0 {
 		t.Fatalf("cursor after the last page = %d, want 0", cursor)

@@ -1094,11 +1094,11 @@ func (s *Store) AppendTerminalEvent(ctx context.Context, event controlplane.Term
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO terminal_events
 		(actor, extension, session_id, target_type, target_id, target_uid, namespace, container,
-		 execution_identity, event, result, sequence, receipt, occurred_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 execution_identity, event, result, reason, sequence, receipt, occurred_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		event.Actor, event.Extension, event.SessionID, event.TargetType, event.TargetID,
 		event.TargetUID, event.Namespace, event.Container, event.ExecutionIdentity,
-		event.Event, event.Result, sequence, event.Receipt, toMillis(event.OccurredAt))
+		event.Event, event.Result, event.Reason, sequence, event.Receipt, toMillis(event.OccurredAt))
 	if err != nil {
 		return fmt.Errorf("identity: append terminal event: %w", err)
 	}
@@ -1119,7 +1119,7 @@ func (s *Store) TerminalEvents(ctx context.Context, sessionID string, after int6
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id, actor, extension, session_id, target_type,
-		target_id, target_uid, namespace, container, execution_identity, event, result,
+		target_id, target_uid, namespace, container, execution_identity, event, result, reason,
 		sequence, receipt, occurred_at
 		FROM terminal_events WHERE session_id = ? AND id > ? ORDER BY id LIMIT ?`,
 		sessionID, after, limit+1)
@@ -1136,7 +1136,7 @@ func (s *Store) TerminalEvents(ctx context.Context, sessionID string, after int6
 		)
 		if err := rows.Scan(&event.ID, &event.Actor, &event.Extension, &event.SessionID,
 			&event.TargetType, &event.TargetID, &event.TargetUID, &event.Namespace,
-			&event.Container, &event.ExecutionIdentity, &event.Event, &event.Result,
+			&event.Container, &event.ExecutionIdentity, &event.Event, &event.Result, &event.Reason,
 			&sequence, &event.Receipt, &occurredAt); err != nil {
 			return nil, 0, fmt.Errorf("identity: read terminal event: %w", err)
 		}

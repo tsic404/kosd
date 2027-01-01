@@ -1,0 +1,1 @@
+ALTER TABLE terminal_events ADD COLUMN reason TEXT NOT NULL DEFAULT '';

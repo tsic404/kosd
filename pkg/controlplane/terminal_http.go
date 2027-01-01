@@ -14,6 +14,15 @@ import (
 // grow the session's memory without bound.
 const maximumTerminalInputBytes = 64 * 1024
 
+// terminalInputHandoffHook is nil outside tests; it lets a test pause one
+// batch after its first live check and before the handoff boundary.
+var terminalInputHandoffHook func(sequence uint64)
+
+// terminalInputHandoffCommitHook is nil outside tests; it runs inside the
+// final handoff critical section after the last recheck and before the batch
+// enters the executor's slot.
+var terminalInputHandoffCommitHook func(session *terminalSession, sequence uint64)
+
 // Create idempotency (KOSD-C-90).
 const (
 	// terminalIdempotencyHeader names the create idempotency key.
@@ -146,6 +155,15 @@ func (s *Server) closeTerminalSession(ctx context.Context, session *terminalSess
 	}
 }
 
+// closeTerminalProcessExit ends a session whose executor reported a normal
+// process exit, so the realtime stream still delivers its handed-over tail
+// output before the terminal frame (KOSD-C-90).
+func (s *Server) closeTerminalProcessExit(ctx context.Context, session *terminalSession) {
+	if err := s.terminal.closeProcessExit(ctx, session); err != nil {
+		s.log.Error("terminal process exit could not be audited", "session", session.id, "error", err)
+	}
+}
+
 // terminalAuditReady checks the trail before a request changes execution state
 // (KOSD-C-92): no new session, input batch or token is accepted untrailed.
 func (s *Server) terminalAuditReady(ctx context.Context) *Error {
@@ -261,7 +279,7 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if failure := s.terminalAuditReady(r.Context()); failure != nil {
-		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+		s.failAllSessions(r.Context(), CodeTerminalAuditUnavailable)
 		writeError(w, failure)
 		return
 	}
@@ -294,11 +312,12 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		receipts:     map[uint64]TerminalReceipt{},
 		pending:      map[uint64]bool{},
 		keyed:        key != "",
+		done:         make(chan struct{}),
 	}
 	stored, failure := s.terminal.registry.insert(session)
 	if failure != nil {
 		if err := s.rejectTerminal(r, console, request.Extension, target, failure); err != nil && failure.Code == CodeConflict {
-			s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+			s.failAllSessions(r.Context(), CodeTerminalAuditUnavailable)
 			writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，会话未建立"))
 			return
 		}
@@ -312,7 +331,7 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.terminal.append(r.Context(), s.terminal.event(session, TerminalEventEstablish, ResultAccepted)); err != nil {
-		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+		s.failAllSessions(r.Context(), CodeTerminalAuditUnavailable)
 		writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，会话未建立"))
 		return
 	}
@@ -362,29 +381,12 @@ func (s *Server) handleTerminalRenew(w http.ResponseWriter, r *http.Request) {
 	}
 	session.mu.Lock()
 	live := terminalStateIsLive(session.state)
-	hash, expires := session.tokenHash, session.tokenExpires
 	session.mu.Unlock()
 	if !live {
 		writeError(w, terminalFailure(CodeTerminalTargetEnded, StageConnect, "会话已结束，不能续期"))
 		return
 	}
-	if hash == "" || !s.now().Before(expires) {
-		s.closeTerminalSession(r.Context(), session, TerminalStateClosed, TerminalReasonTokenExpired)
-		writeError(w, terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "终端令牌已到期，不能续期"))
-		return
-	}
-	if !s.terminalExtensionActive(session) {
-		s.closeTerminalSession(r.Context(), session, TerminalStateClosed, TerminalReasonUnauthenticated)
-		writeError(w, terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "终端组件未激活，不能续期"))
-		return
-	}
-	if failure := s.reauthorizeTerminal(r.Context(), console, session); failure != nil {
-		s.failTerminalSession(r.Context(), session, failure.Code)
-		writeError(w, failure)
-		return
-	}
-	if failure := s.terminalAuditReady(r.Context()); failure != nil {
-		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+	if failure := s.verifyTerminalSession(r.Context(), console, session, true); failure != nil {
 		writeError(w, failure)
 		return
 	}
@@ -398,7 +400,7 @@ func (s *Server) handleTerminalRenew(w http.ResponseWriter, r *http.Request) {
 	session.tokenExpires = s.now().Add(TerminalTokenLifetime)
 	session.mu.Unlock()
 	if err := s.terminal.append(r.Context(), s.terminal.event(session, TerminalEventRenew, ResultAccepted)); err != nil {
-		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+		s.failAllSessions(r.Context(), CodeTerminalAuditUnavailable)
 		writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，续期未生效"))
 		return
 	}
@@ -418,34 +420,77 @@ func (s *Server) handleTerminalAttach(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure)
 		return
 	}
-	if failure := s.checkTerminalBinding(r, session); failure != nil {
-		writeError(w, failure)
-		return
-	}
-	if failure := s.checkTerminalToken(r.Context(), session); failure != nil {
-		writeError(w, failure)
-		return
-	}
 	session.mu.Lock()
 	live := terminalStateIsLive(session.state)
+	requestedLockedMode := session.mode
 	session.mu.Unlock()
+	// The binding always comes first: a mismatched request is refused 403
+	// before any authorization check can settle the original stream or before
+	// an unsupported Accept is negotiated (KOSD-C-90).
+	mode, negotiationFailure := negotiateTerminalAttachMode(r)
+	bindingRequired := requestedLockedMode == TerminalAttachModeStream || mode == TerminalAttachModeStream
+	if failure := s.checkTerminalBinding(r, session, bindingRequired); failure != nil {
+		writeError(w, failure)
+		return
+	}
+	if live {
+		if _, failure := s.verifyTerminalAccess(r.Context(), session, true); failure != nil {
+			writeError(w, failure)
+			return
+		}
+		session.mu.Lock()
+		live = terminalStateIsLive(session.state)
+		session.mu.Unlock()
+	}
 	if !live {
 		writeError(w, terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "会话已结束，令牌已失效"))
 		return
 	}
-	console, failure := s.consoleForSession(r.Context(), session)
-	if failure != nil {
-		writeError(w, failure)
+	if negotiationFailure != nil {
+		writeJSON(w, http.StatusNotAcceptable, map[string]any{"error": negotiationFailure})
 		return
 	}
-	if failure := s.reauthorizeTerminal(r.Context(), console, session); failure != nil {
-		s.failTerminalSession(r.Context(), session, failure.Code)
-		writeError(w, failure)
-		return
-	}
+	session.attachMu.Lock()
+	attachHeld := true
+	defer func() {
+		if attachHeld {
+			session.attachMu.Unlock()
+		}
+	}()
 	session.mu.Lock()
+	if !terminalStateIsLive(session.state) {
+		session.mu.Unlock()
+		writeError(w, terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "会话已结束，令牌已失效"))
+		return
+	}
+	lockedMode := session.mode
+	if lockedMode != "" {
+		if failure := s.checkTerminalBinding(r, session, lockedMode == TerminalAttachModeStream); failure != nil {
+			session.mu.Unlock()
+			writeError(w, failure)
+			return
+		}
+		session.mu.Unlock()
+		if lockedMode == TerminalAttachModeJSON && mode == TerminalAttachModeJSON {
+			// A repeated JSON attach returns the current view and does not
+			// reset the idle bound (KOSD-C-90).
+			writeJSON(w, http.StatusOK, s.terminal.view(session))
+			return
+		}
+		writeError(w, terminalFailure(CodeConflict, StageConnect, "会话已锁定接入模式，不能切换或重复接入实时流"))
+		return
+	}
+	if failure := s.checkTerminalBinding(r, session, mode == TerminalAttachModeStream); failure != nil {
+		session.mu.Unlock()
+		writeError(w, failure)
+		return
+	}
+	if session.done == nil {
+		session.done = make(chan struct{})
+	}
 	channel := session.channel
 	session.mu.Unlock()
+	var outputCh <-chan []byte
 	if channel == nil {
 		opened, failure := s.openTerminalChannel(r.Context(), session)
 		if failure != nil {
@@ -460,16 +505,46 @@ func (s *Server) handleTerminalAttach(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		session.channel = opened
+		channel = opened
 		session.mu.Unlock()
 	}
+	if mode == TerminalAttachModeStream {
+		if streamChannel, ok := channel.(TerminalOutputStream); ok {
+			outputCh = streamChannel.Output()
+		}
+	}
 	session.mu.Lock()
+	if !terminalStateIsLive(session.state) {
+		session.mu.Unlock()
+		writeError(w, terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "会话已结束，令牌已失效"))
+		return
+	}
+	session.mode = mode
+	if mode == TerminalAttachModeJSON {
+		if batch, ok := channel.(terminalBatchOutput); ok {
+			batch.UseBatchOutput()
+		}
+	}
 	if session.state == TerminalStateConnecting {
 		session.state = TerminalStateConnected
 		// The idle bound starts at the successful attach (KOSD-C-94).
 		session.lastActive = s.now()
 	}
+	if mode == TerminalAttachModeStream {
+		session.streamOutput = make(chan []byte, 64)
+	}
+	done := session.done
+	initialView := s.terminal.viewOf(session, session.state, session.reason, session.tokenExpires, session.idleMinutes)
 	session.mu.Unlock()
-	writeJSON(w, http.StatusOK, s.terminal.view(session))
+	if mode == TerminalAttachModeJSON {
+		attachHeld = false
+		session.attachMu.Unlock()
+		writeJSON(w, http.StatusOK, initialView)
+		return
+	}
+	attachHeld = false
+	session.attachMu.Unlock()
+	s.serveTerminalStream(w, r, session, channel, outputCh, done, initialView)
 }
 
 // handleTerminalInput receives one input batch with a terminal token
@@ -485,49 +560,38 @@ func (s *Server) handleTerminalInput(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure)
 		return
 	}
-	if failure := s.checkTerminalBinding(r, session); failure != nil {
+	session.mu.Lock()
+	streamMode := session.mode == TerminalAttachModeStream
+	session.mu.Unlock()
+	if failure := s.checkTerminalBinding(r, session, streamMode); failure != nil {
 		writeError(w, failure)
 		return
 	}
-	if failure := s.checkTerminalToken(r.Context(), session); failure != nil {
+	if _, failure := s.verifyTerminalAccess(r.Context(), session, true); failure != nil {
 		writeError(w, failure)
 		return
 	}
-	console, failure := s.consoleForSession(r.Context(), session)
+	sequence, data, failure := decodeTerminalInputBody(r)
 	if failure != nil {
 		writeError(w, failure)
 		return
 	}
-	if failure := s.reauthorizeTerminal(r.Context(), console, session); failure != nil {
-		s.failTerminalSession(r.Context(), session, failure.Code)
-		writeError(w, failure)
-		return
-	}
-	if failure := s.terminalAuditReady(r.Context()); failure != nil {
-		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
-		writeError(w, failure)
-		return
-	}
-	var request terminalInputRequest
-	if failure := decodeBody(r, true, &request); failure != nil {
-		writeError(w, failure)
-		return
-	}
-	if request.Sequence == 0 {
-		writeError(w, invalidField("输入序号必须从 1 开始"))
-		return
-	}
-	data, err := base64.StdEncoding.DecodeString(request.Data)
-	if err != nil || len(data) == 0 {
-		writeError(w, invalidField("输入批次必须是 base64 编码的非空字节"))
-		return
-	}
-	if len(data) > maximumTerminalInputBytes {
-		writeError(w, invalidField("输入批次超过 64 KiB"))
-		return
-	}
 	now := s.now()
 	session.mu.Lock()
+	// The mode is decided under this admission lock: an interleaved first
+	// attach decides whether this batch is bound to a real-time stream
+	// (KOSD-C-90).
+	streamMode = session.mode == TerminalAttachModeStream
+	if failure := s.checkTerminalBinding(r, session, streamMode); failure != nil {
+		session.mu.Unlock()
+		writeError(w, failure)
+		return
+	}
+	if streamMode && sequence > terminalStreamMaxSequence {
+		session.mu.Unlock()
+		writeError(w, invalidField("流模式输入序号超过最大值"))
+		return
+	}
 	if session.state == TerminalStateConnected &&
 		now.Sub(session.lastActive) >= time.Duration(session.idleMinutes)*time.Minute {
 		session.mu.Unlock()
@@ -542,29 +606,50 @@ func (s *Server) handleTerminalInput(w http.ResponseWriter, r *http.Request) {
 		writeError(w, terminalFailure(CodeConflict, StageConnect, "只有已连接的会话接受输入"))
 		return
 	}
-	if receipt, duplicate := session.receipts[request.Sequence]; duplicate {
+	if receipt, duplicate := session.receipts[sequence]; duplicate {
 		session.mu.Unlock()
-		if failure := s.auditDuplicateInput(r, session, request.Sequence, receipt); failure != nil {
+		if failure := s.auditDuplicateInput(r, session, sequence, receipt); failure != nil {
 			writeError(w, failure)
 			return
 		}
 		writeJSON(w, http.StatusOK, terminalInputResponse{
-			Sequence: request.Sequence, Result: receipt.Result, Duplicate: true,
+			Sequence: sequence, Result: receipt.Result, Duplicate: true,
 		})
 		return
 	}
 	// A sequence whose delivery is still in flight is already claimed. The
 	// second request must not wait for or repeat the Send, and its receipt is
 	// unknown until the first delivery reports (KOSD-C-92).
-	if session.pending[request.Sequence] {
+	if session.pending[sequence] {
 		session.mu.Unlock()
-		if failure := s.auditDuplicateInput(r, session, request.Sequence, TerminalReceipt{Result: TerminalReceiptUnknown}); failure != nil {
+		if failure := s.auditDuplicateInput(r, session, sequence, TerminalReceipt{Result: TerminalReceiptUnknown}); failure != nil {
 			writeError(w, failure)
 			return
 		}
 		writeJSON(w, http.StatusOK, terminalInputResponse{
-			Sequence: request.Sequence, Result: TerminalReceiptUnknown, Duplicate: true,
+			Sequence: sequence, Result: TerminalReceiptUnknown, Duplicate: true,
 		})
+		return
+	}
+	// A stream sequence canceled before handoff leaves a vacant slot; a
+	// resubmission reuses it so successors keep waiting behind it instead of
+	// overtaking or the sequence being lost (KOSD-C-90).
+	var (
+		previousSend chan struct{}
+		sendDone     chan struct{}
+		reusedSlot   bool
+	)
+	if streamMode {
+		if slot, vacant := session.vacantInputs[sequence]; vacant {
+			delete(session.vacantInputs, sequence)
+			previousSend = slot.previous
+			sendDone = slot.done
+			reusedSlot = true
+		}
+	}
+	if !reusedSlot && streamMode && sequence != session.nextSequence+1 {
+		session.mu.Unlock()
+		writeError(w, invalidField("流模式输入序号必须从 1 起逐一递增"))
 		return
 	}
 	channel := session.channel
@@ -576,20 +661,166 @@ func (s *Server) handleTerminalInput(w http.ResponseWriter, r *http.Request) {
 	}
 	// Claim the sequence under the same lock that saw it absent, so a
 	// concurrent duplicate cannot reach Send (KOSD-C-92).
-	session.pending[request.Sequence] = true
+	session.pending[sequence] = true
+	if !reusedSlot {
+		if streamMode {
+			session.nextSequence = sequence
+		}
+		// Deliver claimed sequences to the executor in claim order: a later
+		// sequence waits for the previous Send to return (KOSD-C-92).
+		previousSend = session.sendTail
+		sendDone = make(chan struct{})
+		session.sendTail = sendDone
+	}
 	session.mu.Unlock()
-	receipt, err := channel.Send(r.Context(), request.Sequence, data)
-	if err != nil {
-		// Keep the sequence claimed and record an unknown receipt under the
-		// lock that saw it absent: a concurrent duplicate must not reach Send
-		// while the failure is being closed (KOSD-C-92).
+	releaseAtReturn := true
+	releaseSend := func() { close(sendDone) }
+	defer func() {
+		if releaseAtReturn {
+			releaseSend()
+		}
+	}()
+	// cleanup drops the claimed sequence after the request leaves without
+	// handing a batch to the executor. The caller holds session.mu.
+	cleanup := func(live, preserveSequence bool) {
+		delete(session.pending, sequence)
+		if !streamMode {
+			releaseAtReturn = false
+			if previousSend == nil {
+				releaseSend()
+			} else {
+				go func() {
+					<-previousSend
+					releaseSend()
+				}()
+			}
+			return
+		}
+		if live && preserveSequence {
+			if session.nextSequence == sequence {
+				// No successor waits on this batch, so the sequence was never
+				// consumed: roll the counter back and let it be submitted again.
+				session.nextSequence = sequence - 1
+				session.sendTail = previousSend
+				delete(session.vacantInputs, sequence)
+				return
+			}
+			// Successors already queued behind this sequence. Keep their
+			// chain blocked on the same done channel until the sequence is
+			// resubmitted.
+			if session.vacantInputs == nil {
+				session.vacantInputs = make(map[uint64]*terminalInputSlot)
+			}
+			session.vacantInputs[sequence] = &terminalInputSlot{
+				sequence: sequence,
+				previous: previousSend,
+				done:     sendDone,
+			}
+			releaseAtReturn = false
+			return
+		}
+		// A settled session never keeps a vacant slot: release the successor
+		// immediately so it reaches the final recheck and refuses with no side
+		// effects.
+		releaseAtReturn = false
+		releaseSend()
+	}
+	canceled := false
+	if previousSend != nil {
+		select {
+		case <-previousSend:
+			if r.Context().Err() != nil {
+				canceled = true
+			}
+		case <-r.Context().Done():
+			canceled = true
+		}
+	}
+	if !canceled && r.Context().Err() != nil {
+		canceled = true
+	}
+	if canceled {
 		session.mu.Lock()
-		session.receipts[request.Sequence] = TerminalReceipt{Result: TerminalReceiptUnknown}
+		live := terminalStateIsLive(session.state) && !session.closing
+		cleanup(live, live)
 		session.mu.Unlock()
-		failure := terminalExecutorFailure(err)
-		failure.SideEffects = SideEffectsApplied
-		failure.Applied = []ObjectRef{session.target.Ref()}
-		s.failTerminalSession(r.Context(), session, failure.Code)
+		message := "会话已结束，输入未送出"
+		if live {
+			message = "请求已取消，输入未送出"
+		}
+		writeError(w, terminalFailure(CodeConflict, StageConnect, message))
+		return
+	}
+	// Every batch, including the first, commits its handoff under handoffMu,
+	// which settlement also takes before sealing the channel (KOSD-C-90). The
+	// final recheck, cancellation decision, and non-blocking slot submission
+	// share that one short critical section. A batch that loses this boundary
+	// yields with no side effects; a batch that wins it handed ownership to the
+	// executor and waits for its single result outside both locks.
+	if terminalInputHandoffHook != nil {
+		terminalInputHandoffHook(sequence)
+	}
+	session.handoffMu.Lock()
+	session.mu.Lock()
+	live := terminalStateIsLive(session.state) && !session.closing && session.channel == channel
+	canceled = r.Context().Err() != nil
+	if !live || canceled {
+		cleanup(live, live)
+		session.mu.Unlock()
+		session.handoffMu.Unlock()
+		message := "会话已结束，输入未送出"
+		if canceled && live {
+			message = "请求已取消，输入未送出"
+		}
+		writeError(w, terminalFailure(CodeConflict, StageConnect, message))
+		return
+	}
+	if terminalInputHandoffCommitHook != nil {
+		terminalInputHandoffCommitHook(session, sequence)
+	}
+	if r.Context().Err() != nil {
+		cleanup(live, live)
+		session.mu.Unlock()
+		session.handoffMu.Unlock()
+		writeError(w, terminalFailure(CodeConflict, StageConnect, "请求已取消，输入未送出"))
+		return
+	}
+	resultCh, handedOff := channel.Submit(r.Context(), sequence, data)
+	if !handedOff {
+		live = terminalStateIsLive(session.state) && !session.closing && session.channel == channel
+		canceled = r.Context().Err() != nil
+		cleanup(live, live && canceled)
+	}
+	session.mu.Unlock()
+	session.handoffMu.Unlock()
+	if !handedOff {
+		if canceled && live {
+			writeError(w, terminalFailure(CodeConflict, StageConnect, "请求已取消，输入未送出"))
+			return
+		}
+		writeError(w, terminalFailure(CodeConflict, StageConnect, "会话已结束，输入未送出"))
+		return
+	}
+	_, continuousOutput := channel.(TerminalOutputStream)
+	result := <-resultCh
+	receipt, err := result.Receipt, result.Err
+	if err != nil {
+		// Keep the sequence claimed with an unknown receipt: a duplicate must
+		// not deliver it again (KOSD-C-92).
+		session.mu.Lock()
+		delete(session.pending, sequence)
+		session.receipts[sequence] = TerminalReceipt{Result: TerminalReceiptUnknown}
+		session.mu.Unlock()
+		if failure := s.auditTerminalInput(r.Context(), session, sequence, TerminalReceiptUnknown); failure != nil {
+			writeError(w, failure)
+			return
+		}
+		failure := terminalInputDeliveryFailure(err)
+		if errors.Is(err, ErrTerminalProcessExited) {
+			s.closeTerminalProcessExit(r.Context(), session)
+		} else if failure.Code != CodeConflict {
+			s.failTerminalSession(r.Context(), session, failure.Code)
+		}
 		writeError(w, failure)
 		return
 	}
@@ -597,31 +828,78 @@ func (s *Server) handleTerminalInput(w http.ResponseWriter, r *http.Request) {
 		receipt.Result = TerminalReceiptAccepted
 	}
 	session.mu.Lock()
-	delete(session.pending, request.Sequence)
-	if !terminalStateIsLive(session.state) {
-		session.mu.Unlock()
-		writeError(w, terminalFailure(CodeTerminalTargetEnded, StageConnect, "会话已结束，输入未计入"))
-		return
+	delete(session.pending, sequence)
+	stillLive := terminalStateIsLive(session.state)
+	if stillLive {
+		session.receipts[sequence] = receipt
 	}
-	session.receipts[request.Sequence] = receipt
-	if receipt.Result == TerminalReceiptAccepted {
+	if stillLive && receipt.Result == TerminalReceiptAccepted {
 		session.lastActive = s.now()
 	}
 	session.mu.Unlock()
-	sequence := request.Sequence
-	event := s.terminal.event(session, TerminalEventInput, receipt.Result)
-	event.Sequence = &sequence
-	event.Receipt = receipt.Result
-	if err := s.terminal.append(r.Context(), event); err != nil {
-		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
-		writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，会话已结束"))
+	if failure := s.auditTerminalInput(r.Context(), session, sequence, receipt.Result); failure != nil {
+		writeError(w, failure)
 		return
 	}
-	writeJSON(w, http.StatusOK, terminalInputResponse{
-		Sequence: request.Sequence,
-		Result:   receipt.Result,
-		Output:   base64.StdEncoding.EncodeToString(receipt.Output),
-	})
+	if !stillLive {
+		session.mu.Lock()
+		session.receipts[sequence] = receipt
+		session.mu.Unlock()
+		failure := terminalFailure(CodeConflict, StageConnect, "会话已结束，无法确认该批次是否生效")
+		failure.SideEffects = SideEffectsUnknown
+		failure.RequiresUserAction = true
+		writeError(w, failure)
+		return
+	}
+	if streamMode && !continuousOutput && len(receipt.Output) > 0 {
+		s.publishTerminalOutput(session, receipt.Output)
+	}
+	response := terminalInputResponse{Sequence: sequence, Result: receipt.Result}
+	if !streamMode && len(receipt.Output) > 0 {
+		response.Output = base64.StdEncoding.EncodeToString(receipt.Output)
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// auditTerminalInput records one delivered batch with its sequence and
+// receipt classification (KOSD-C-92). A trail that cannot append ends every
+// live session and answers 503 instead of accepting the batch.
+func (s *Server) auditTerminalInput(ctx context.Context, session *terminalSession, sequence uint64, result string) *Error {
+	event := s.terminal.event(session, TerminalEventInput, result)
+	event.Sequence = &sequence
+	event.Receipt = result
+	if err := s.terminal.append(ctx, event); err != nil {
+		s.failAllSessions(ctx, CodeTerminalAuditUnavailable)
+		return terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，会话已结束")
+	}
+	return nil
+}
+
+// terminalInputDeliveryFailure separates a provable executor or target
+// failure from a batch whose delivery cannot be confirmed (KOSD-C-92). The
+// unconfirmed case is a 409 conflict with unknown side effects and must never
+// be resent automatically.
+func terminalInputDeliveryFailure(err error) *Error {
+	switch {
+	case errors.Is(err, ErrTerminalChannelClosed), errors.Is(err, ErrTerminalProcessExited):
+		failure := terminalFailure(CodeConflict, StageConnect, "会话已结束，无法确认该批次是否生效")
+		failure.SideEffects = SideEffectsUnknown
+		failure.RequiresUserAction = true
+		return failure
+	case errors.Is(err, ErrTerminalNodeUnreachable),
+		errors.Is(err, ErrTerminalTargetEnded),
+		errors.Is(err, ErrTerminalCredentialBoundary),
+		errors.Is(err, ErrTerminalExecutorUnavailable):
+		failure := terminalExecutorFailure(err)
+		failure.SideEffects = SideEffectsUnknown
+		failure.Applied = nil
+		return failure
+	default:
+		failure := terminalFailure(CodeConflict, StageConnect, "输入已送出但未获确认，请勿重试该批次")
+		failure.SideEffects = SideEffectsUnknown
+		failure.RequiresUserAction = true
+		return failure
+	}
 }
 
 // auditDuplicateInput records a repeated sequence without delivering it again
@@ -631,7 +909,7 @@ func (s *Server) auditDuplicateInput(r *http.Request, session *terminalSession, 
 	event.Sequence = &sequence
 	event.Receipt = receipt.Result
 	if err := s.terminal.append(r.Context(), event); err != nil {
-		s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+		s.failAllSessions(r.Context(), CodeTerminalAuditUnavailable)
 		return terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，重复输入未记录")
 	}
 	return nil
@@ -655,7 +933,7 @@ func (s *Server) handleTerminalEnd(w http.ResponseWriter, r *http.Request) {
 	session.mu.Unlock()
 	if live {
 		if err := s.terminal.close(r.Context(), session, TerminalStateClosed, TerminalReasonEnded); err != nil {
-			s.failAllSessions(r.Context(), "审计不可用，会话已结束")
+			s.failAllSessions(r.Context(), CodeTerminalAuditUnavailable)
 			writeError(w, terminalFailure(CodeTerminalAuditUnavailable, StageApply, "终端审计不可用，结束未能记录"))
 			return
 		}
@@ -840,32 +1118,39 @@ func (s *Server) consoleForSession(ctx context.Context, session *terminalSession
 // checkTerminalBinding compares what a token-bound request repeats of its
 // binding (KOSD-C-91). A mismatch is forbidden and never falls back to another
 // identity. The binding travels in the query string, because the input body is
-// the batch itself.
-func (s *Server) checkTerminalBinding(r *http.Request, session *terminalSession) *Error {
+// the batch itself. A realtime stream requires all five target parameters,
+// including empty node fields; the JSON mode keeps them optional.
+func (s *Server) checkTerminalBinding(r *http.Request, session *terminalSession, requireTarget bool) *Error {
 	query := r.URL.Query()
-	check := func(name, actual, expected string) *Error {
-		provided := query.Get(name)
-		if provided != "" && provided != expected {
+	check := func(name, expected string, required bool) *Error {
+		provided, present := query[name]
+		if !present {
+			if required {
+				return terminalFailure(CodeTerminalForbidden, StageAuthorize, "令牌缺少"+name+"绑定")
+			}
+			return nil
+		}
+		if len(provided) != 1 || (required && provided[0] != expected) || (!required && provided[0] != "" && provided[0] != expected) {
 			return terminalFailure(CodeTerminalForbidden, StageAuthorize, "令牌与"+name+"不符")
 		}
 		return nil
 	}
-	if failure := check("account", query.Get("account"), session.account); failure != nil {
+	if failure := check("account", session.account, false); failure != nil {
 		return failure
 	}
-	if failure := check("targetType", query.Get("targetType"), session.target.Type); failure != nil {
+	if failure := check("targetType", session.target.Type, requireTarget); failure != nil {
 		return failure
 	}
-	if failure := check("targetId", query.Get("targetId"), session.target.ID); failure != nil {
+	if failure := check("targetId", session.target.ID, requireTarget); failure != nil {
 		return failure
 	}
-	if failure := check("targetUid", query.Get("targetUid"), session.target.UID); failure != nil {
+	if failure := check("targetUid", session.target.UID, requireTarget); failure != nil {
 		return failure
 	}
-	if failure := check("namespace", query.Get("namespace"), session.target.Namespace); failure != nil {
+	if failure := check("namespace", session.target.Namespace, requireTarget); failure != nil {
 		return failure
 	}
-	if failure := check("container", query.Get("container"), session.target.Container); failure != nil {
+	if failure := check("container", session.target.Container, requireTarget); failure != nil {
 		return failure
 	}
 	if terminalOriginOf(r) != session.origin {
@@ -874,9 +1159,49 @@ func (s *Server) checkTerminalBinding(r *http.Request, session *terminalSession)
 	return nil
 }
 
-// checkTerminalToken checks the token's own validity and the console session it
-// is bound to (KOSD-C-91).
-func (s *Server) checkTerminalToken(ctx context.Context, session *terminalSession) *Error {
+// verifyTerminalAccess checks the console session first, then the remaining
+// termination conditions in KOSD-C-90 table order. A confirmed loss settles
+// the session once; a store that cannot answer leaves it live.
+func (s *Server) verifyTerminalAccess(ctx context.Context, session *terminalSession, requireAudit bool) (TerminalSession, *Error) {
+	console, failure := s.consoleForSession(ctx, session)
+	if failure != nil {
+		if !terminalStreamVerificationTransient(failure) {
+			s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonUnauthenticated)
+		}
+		return TerminalSession{}, failure
+	}
+	if failure := s.verifyTerminalSession(ctx, console, session, requireAudit); failure != nil {
+		return TerminalSession{}, failure
+	}
+	return console, nil
+}
+
+// verifyTerminalSession applies the termination table after the console and
+// session account are already confirmed: revocation, inactive component,
+// audit availability, target authorization, then token expiry. The first
+// confirmed condition settles the session once and supplies the reason used
+// by the response, final stream frame, GET view and end audit.
+func (s *Server) verifyTerminalSession(ctx context.Context, console TerminalSession, session *terminalSession, requireAudit bool) *Error {
+	if failure := terminalRevocationOf(console, session.target); failure != nil {
+		s.failTerminalSession(ctx, session, failure.Code)
+		return failure
+	}
+	if !s.terminalExtensionActive(session) {
+		s.closeTerminalSession(ctx, session, TerminalStateClosed, s.terminal.componentReason(session.extension))
+		return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "终端组件未激活，令牌已失效")
+	}
+	if requireAudit {
+		if failure := s.terminalAuditReady(ctx); failure != nil {
+			s.failAllSessions(ctx, CodeTerminalAuditUnavailable)
+			return failure
+		}
+	}
+	if failure := s.reauthorizeTerminal(ctx, console, session); failure != nil {
+		if !terminalStreamVerificationTransient(failure) {
+			s.failTerminalSession(ctx, session, failure.Code)
+		}
+		return failure
+	}
 	session.mu.Lock()
 	hash, expires := session.tokenHash, session.tokenExpires
 	session.mu.Unlock()
@@ -884,22 +1209,34 @@ func (s *Server) checkTerminalToken(ctx context.Context, session *terminalSessio
 		s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonTokenExpired)
 		return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "终端令牌已失效")
 	}
+	return nil
+}
+
+// checkTerminalToken checks the token's own validity and the console session it
+// is bound to (KOSD-C-91), using the termination table's priority: login loss,
+// then revocation, then component inactivity, then token expiry.
+func (s *Server) checkTerminalToken(ctx context.Context, session *terminalSession) *Error {
+	console, failure := s.consoleForSession(ctx, session)
+	if failure != nil {
+		if !terminalStreamVerificationTransient(failure) {
+			s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonUnauthenticated)
+		}
+		return failure
+	}
+	if failure := terminalRevocationOf(console, session.target); failure != nil {
+		s.failTerminalSession(ctx, session, failure.Code)
+		return failure
+	}
 	if !s.terminalExtensionActive(session) {
-		s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonUnauthenticated)
+		s.closeTerminalSession(ctx, session, TerminalStateClosed, s.terminal.componentReason(session.extension))
 		return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "终端组件未激活，令牌已失效")
 	}
-	if session.consoleHash != "" {
-		_, alive, failure := consoleRecheck(ctx, s.terminal.config.Console, session.consoleHash)
-		if failure != nil {
-			// The account store cannot answer, so the console session is
-			// unknown rather than ended: keep the session and let the caller
-			// retry (KOSD-C-12).
-			return failure
-		}
-		if !alive {
-			s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonUnauthenticated)
-			return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "控制台会话已结束")
-		}
+	session.mu.Lock()
+	hash, expires := session.tokenHash, session.tokenExpires
+	session.mu.Unlock()
+	if hash == "" || !s.now().Before(expires) {
+		s.closeTerminalSession(ctx, session, TerminalStateClosed, TerminalReasonTokenExpired)
+		return terminalFailure(CodeTerminalUnauthenticated, StageAuthorize, "终端令牌已失效")
 	}
 	return nil
 }

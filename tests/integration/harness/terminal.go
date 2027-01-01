@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -494,13 +495,80 @@ func (e *ScriptedExecutor) Closes(targetUID string) int {
 
 // scriptedChannel is one recorded channel.
 type scriptedChannel struct {
-	executor *ScriptedExecutor
-	target   string
-	once     sync.Once
+	executor   *ScriptedExecutor
+	target     string
+	once       sync.Once
+	mu         sync.Mutex
+	cond       *sync.Cond
+	pending    *scriptedBatch
+	sealed     bool
+	workerOnce sync.Once
 }
 
-// Send implements controlplane.TerminalChannel.
-func (c *scriptedChannel) Send(_ context.Context, _ uint64, data []byte) (controlplane.TerminalReceipt, error) {
+type scriptedBatch struct {
+	data   []byte
+	result chan controlplane.TerminalBatchResult
+}
+
+// Submit implements controlplane.TerminalChannel.
+func (c *scriptedChannel) Submit(_ context.Context, _ uint64, data []byte) (<-chan controlplane.TerminalBatchResult, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cond == nil {
+		c.cond = sync.NewCond(&c.mu)
+	}
+	if c.sealed || c.pending != nil {
+		return nil, false
+	}
+	batch := &scriptedBatch{
+		data:   append([]byte(nil), data...),
+		result: make(chan controlplane.TerminalBatchResult, 1),
+	}
+	c.pending = batch
+	c.workerOnce.Do(func() { go c.runInputs() })
+	c.cond.Signal()
+	return batch.result, true
+}
+
+// Seal implements controlplane.TerminalChannel.
+func (c *scriptedChannel) Seal() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sealed {
+		return
+	}
+	c.sealed = true
+	if c.pending != nil {
+		batch := c.pending
+		c.pending = nil
+		batch.result <- controlplane.TerminalBatchResult{
+			Err: errors.Join(controlplane.ErrTerminalChannelClosed, io.ErrClosedPipe),
+		}
+	}
+	if c.cond != nil {
+		c.cond.Broadcast()
+	}
+}
+
+func (c *scriptedChannel) runInputs() {
+	for {
+		c.mu.Lock()
+		for c.pending == nil && !c.sealed {
+			c.cond.Wait()
+		}
+		if c.sealed {
+			c.mu.Unlock()
+			return
+		}
+		batch := c.pending
+		c.pending = nil
+		c.mu.Unlock()
+		receipt, err := c.send(batch.data)
+		batch.result <- controlplane.TerminalBatchResult{Receipt: receipt, Err: err}
+	}
+}
+
+func (c *scriptedChannel) send(data []byte) (controlplane.TerminalReceipt, error) {
 	c.executor.mu.Lock()
 	c.executor.sends[c.target]++
 	gate := c.executor.gate
@@ -522,6 +590,7 @@ func (c *scriptedChannel) Send(_ context.Context, _ uint64, data []byte) (contro
 
 // Close implements controlplane.TerminalChannel.
 func (c *scriptedChannel) Close(context.Context) (controlplane.TerminalReceipt, error) {
+	c.Seal()
 	c.once.Do(func() {
 		c.executor.mu.Lock()
 		defer c.executor.mu.Unlock()

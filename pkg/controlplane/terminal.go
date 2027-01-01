@@ -41,6 +41,18 @@ const (
 	// (KOSD-C-95).
 	TerminalTargetTypeNode = "node"
 	TerminalTargetTypePod  = "pod"
+	// TerminalAttachModeJSON and TerminalAttachModeStream are the two attach
+	// modes a session locks on its first successful attach (KOSD-C-90).
+	TerminalAttachModeJSON   = "json"
+	TerminalAttachModeStream = "stream"
+	// TerminalStreamHeartbeatInterval keeps a realtime stream alive; KOSD-C-90
+	// requires at least one heartbeat every 15 seconds when no other frame is
+	// sent.
+	TerminalStreamHeartbeatInterval = 10 * time.Second
+	// TerminalStreamTimeout bounds how long one realtime frame may take to be
+	// written; after 45 seconds without a writable frame the stream settles as
+	// connection lost (KOSD-C-90).
+	TerminalStreamTimeout = 45 * time.Second
 )
 
 // Session states (KOSD-C-90). Only TerminalStateConnected accepts input.
@@ -54,10 +66,13 @@ const (
 // Session end reasons a reader can observe. The idle reason is fixed by
 // KOSD-C-94; the rest name why a session left the live set.
 const (
-	TerminalReasonIdle            = "terminal_idle_timeout"
-	TerminalReasonEnded           = "terminal_session_ended"
-	TerminalReasonTokenExpired    = "terminal_token_expired"
-	TerminalReasonUnauthenticated = "terminal_unauthenticated"
+	TerminalReasonIdle                 = "terminal_idle_timeout"
+	TerminalReasonEnded                = "terminal_session_ended"
+	TerminalReasonTokenExpired         = "terminal_token_expired"
+	TerminalReasonUnauthenticated      = "terminal_unauthenticated"
+	TerminalReasonConnectionLost       = "terminal_connection_lost"
+	TerminalReasonComponentDisabled    = "terminal_component_disabled"
+	TerminalReasonComponentUninstalled = "terminal_component_uninstalled"
 )
 
 // Terminal audit events (KOSD-C-92) and input receipt results.
@@ -184,6 +199,8 @@ type TerminalEvent struct {
 	// Result is accepted, rejected, failed or unknown; an input event may also
 	// be duplicate.
 	Result string `json:"result"`
+	// Reason is the stable termination reason of an end event (KOSD-C-92).
+	Reason string `json:"reason,omitempty"`
 	// Sequence is the input batch sequence; nil for the other events.
 	Sequence *uint64 `json:"sequence,omitempty"`
 	// Receipt is the executor's answer to one input batch.
@@ -211,10 +228,46 @@ type TerminalExecutor interface {
 // executor's own receipt for every batch; it does not claim a batch was a
 // complete command or that it succeeded.
 type TerminalChannel interface {
-	// Send delivers one input batch and returns the executor's receipt.
-	Send(ctx context.Context, sequence uint64, data []byte) (TerminalReceipt, error)
+	// Submit places one complete input batch in the executor's single pending
+	// slot without waiting for a worker, I/O, or the receipt. A true result
+	// transfers ownership of the batch to the executor; the returned channel
+	// receives exactly one result. A false result means the channel is sealed
+	// or its slot is still occupied, so the batch was not handed off and has
+	// no side effect (KOSD-C-90).
+	Submit(ctx context.Context, sequence uint64, data []byte) (<-chan TerminalBatchResult, bool)
+	// Seal closes admission and dequeue in one short critical section. A batch
+	// still in the slot is completed once with ErrTerminalChannelClosed and
+	// never starts; a batch already dequeued keeps running until Close releases
+	// its I/O.
+	Seal()
 	// Close ends the channel.
 	Close(ctx context.Context) (TerminalReceipt, error)
+}
+
+// TerminalBatchResult is the executor's single answer to one submitted batch.
+type TerminalBatchResult struct {
+	// Receipt is the executor's receipt when Err is nil.
+	Receipt TerminalReceipt
+	// Err is a provable executor failure or ErrTerminalChannelClosed when the
+	// batch crossed the handoff boundary but could not be confirmed.
+	Err error
+}
+
+// TerminalOutputStream is an execution channel that delivers output
+// continuously, including output produced without a new input batch
+// (KOSD-C-90 terminal-v1).
+type TerminalOutputStream interface {
+	// Output returns chunks in the order the executor produced them. The
+	// stream consumer stops reading once the session ends.
+	Output() <-chan []byte
+}
+
+// TerminalEndStream is an execution channel that reports when the execution
+// stream itself ended. EndError returns nil for a normal process exit, or the
+// KOSD-C-93 executor failure that ended the channel.
+type TerminalEndStream interface {
+	Ended() <-chan struct{}
+	EndError() error
 }
 
 // TerminalReceipt is the executor's answer to one batch.
@@ -232,6 +285,14 @@ var (
 	ErrTerminalExecutorUnavailable = errors.New("terminal: executor unavailable")
 	ErrTerminalTargetEnded         = errors.New("terminal: target ended")
 	ErrTerminalCredentialBoundary  = errors.New("terminal: credential boundary not guaranteed")
+	// ErrTerminalChannelClosed reports a write released because settlement
+	// closed the channel, not an independent executor failure (KOSD-C-90,
+	// KOSD-C-93). A batch that crossed the handoff boundary is unconfirmed and
+	// must not be resent.
+	ErrTerminalChannelClosed = errors.New("terminal: channel closed by settlement")
+	// ErrTerminalProcessExited reports a write released by the process exiting
+	// normally, not by settlement closing the channel or the target ending.
+	ErrTerminalProcessExited = errors.New("terminal: process exited normally")
 )
 
 // TerminalBoundaryTarget is the live target a credential-boundary judge sees
@@ -299,27 +360,70 @@ type terminalResolvedTarget struct {
 type terminalSession struct {
 	// mu guards the mutable fields, so concurrent input batches and the idle
 	// sweep see one state transition at a time.
-	mu           sync.Mutex
-	id           string
-	account      string
-	role         string
-	extension    string
-	origin       string
-	consoleHash  string
-	target       TerminalTarget
-	identity     string
-	state        string
-	reason       string
-	idleMinutes  int
-	lastActive   time.Time
-	tokenHash    string
-	tokenExpires time.Time
-	created      time.Time
-	channel      TerminalChannel
-	receipts     map[uint64]TerminalReceipt
-	pending      map[uint64]bool
+	mu sync.Mutex
+	// attachMu serializes attach attempts, so the first successful one locks
+	// the mode and starts the stream exactly once (KOSD-C-90).
+	attachMu sync.Mutex
+	// handoffMu makes the input handoff boundary mutually exclusive with
+	// settlement (KOSD-C-90). A batch holds it only until Send is entered, so
+	// settlement never waits for a blocking executor write.
+	handoffMu sync.Mutex
+	// closing is set under mu before a close settles the session, so a batch
+	// that has not yet crossed the handoff boundary yields without touching
+	// the executor. A batch that already crossed it never blocks settlement.
+	closing bool
+	// processExited marks a settlement caused by the executor reporting the
+	// terminal process exited normally. An approved active end shares the same
+	// closed/terminal_session_ended state but must not drain tail output
+	// (KOSD-C-90).
+	processExited bool
+	id            string
+	account       string
+	role          string
+	extension     string
+	origin        string
+	consoleHash   string
+	target        TerminalTarget
+	identity      string
+	state         string
+	reason        string
+	idleMinutes   int
+	lastActive    time.Time
+	tokenHash     string
+	tokenExpires  time.Time
+	created       time.Time
+	channel       TerminalChannel
+	receipts      map[uint64]TerminalReceipt
+	pending       map[uint64]bool
+	// vacantInputs holds stream sequences claimed and then canceled before
+	// handoff, keyed by sequence. A resubmission reuses the slot so the
+	// sequence can be delivered without letting successors overtake it
+	// (KOSD-C-90).
+	vacantInputs map[uint64]*terminalInputSlot
 	keyed        bool
 	endedAt      time.Time
+	// mode is the attach mode locked by the first successful attach (KOSD-C-90).
+	mode string
+	// done is closed once the session leaves the live states, so a realtime
+	// stream can write its terminal frame and stop (KOSD-C-90).
+	done chan struct{}
+	// streamOutput carries output from channels without a continuous output
+	// seam into the realtime stream; only stream sessions allocate it.
+	streamOutput chan []byte
+	// nextSequence is the highest stream input sequence claimed so far.
+	nextSequence uint64
+	// sendTail serializes delivery to the executor so distinct stream batches
+	// reach it in sequence order (KOSD-C-90).
+	sendTail chan struct{}
+}
+
+// terminalInputSlot is one claimed stream sequence's place in the ordered
+// delivery queue. done closes when the sequence leaves the queue, either after
+// its Send returns or when settlement releases the queue.
+type terminalInputSlot struct {
+	sequence uint64
+	previous chan struct{}
+	done     chan struct{}
 }
 
 // terminalIdempotencyScope identifies one keyed create (KOSD-C-90): the
@@ -373,6 +477,7 @@ type terminalUsage struct {
 // mutation runs under one lock, so concurrent creates cannot pass a bound.
 type terminalRegistry struct {
 	mu          sync.Mutex
+	insertMu    sync.Mutex
 	sessions    map[string]*terminalSession
 	order       []string
 	accounts    map[string]int
@@ -412,15 +517,19 @@ func (r *terminalRegistry) counts(account, targetUID string) (int, int) {
 // create never merges with another session. A refused insert reports which
 // bound was reached.
 func (r *terminalRegistry) insert(session *terminalSession) (*terminalSession, *Error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.insertMu.Lock()
+	defer r.insertMu.Unlock()
 	if !session.keyed {
 		keyedConflict := false
+		r.mu.Lock()
+		candidates := make([]*terminalSession, 0, len(r.order))
 		for _, id := range r.order {
-			existing := r.sessions[id]
-			if existing == nil {
-				continue
+			if existing := r.sessions[id]; existing != nil {
+				candidates = append(candidates, existing)
 			}
+		}
+		r.mu.Unlock()
+		for _, existing := range candidates {
 			existing.mu.Lock()
 			live := terminalStateIsLive(existing.state)
 			keyed := existing.keyed
@@ -443,6 +552,8 @@ func (r *terminalRegistry) insert(session *terminalSession) (*terminalSession, *
 			return nil, failure
 		}
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.accounts[session.account] >= TerminalAccountLimit || r.targets[session.target.UID] >= TerminalTargetLimit {
 		return nil, terminalFailure(CodeTerminalSessionLimit, StageConnect,
 			"账号或目标的终端会话已达上限，需先释放名额")
@@ -630,6 +741,10 @@ type terminalService struct {
 	gates terminalIdempotencyGates
 	now   func() time.Time
 	log   *slog.Logger
+	// streamHeartbeat and streamWriteTimeout keep the KOSD-C-90 stream bounds
+	// testable while production uses the frozen defaults.
+	streamHeartbeat    time.Duration
+	streamWriteTimeout time.Duration
 }
 
 // terminalIdempotencyGates holds the per-scope create gates. Entries are
@@ -675,10 +790,12 @@ func newTerminalService(config TerminalConfig, now func() time.Time, log *slog.L
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &terminalService{
-		config:   config,
-		registry: newTerminalRegistry(),
-		now:      now,
-		log:      log,
+		config:             config,
+		registry:           newTerminalRegistry(),
+		now:                now,
+		log:                log,
+		streamHeartbeat:    TerminalStreamHeartbeatInterval,
+		streamWriteTimeout: TerminalStreamTimeout,
 	}
 }
 
@@ -769,7 +886,14 @@ func (t *terminalService) view(session *terminalSession) terminalView {
 	state, reason := session.state, session.reason
 	expires := session.tokenExpires
 	idle := session.idleMinutes
+	view := t.viewOf(session, state, reason, expires, idle)
 	session.mu.Unlock()
+	return view
+}
+
+// viewOf renders a session snapshot while the caller holds session.mu, so an
+// attach can capture its first connected frame atomically (KOSD-C-90).
+func (t *terminalService) viewOf(session *terminalSession, state, reason string, expires time.Time, idle int) terminalView {
 	accountUsage, targetUsage := t.registry.counts(session.account, session.target.UID)
 	return terminalView{
 		SessionID:          session.id,
@@ -792,20 +916,46 @@ func (t *terminalService) view(session *terminalSession) terminalView {
 // (KOSD-C-90, KOSD-C-92). The end record is written even when the reason is a
 // failure, so a session never disappears from the trail.
 func (t *terminalService) close(ctx context.Context, session *terminalSession, state, reason string) error {
+	return t.closeSession(ctx, session, state, reason, false)
+}
+
+// closeProcessExit ends a session because the executor reported the terminal
+// process exited normally, so the realtime stream may still deliver output
+// handed over before that end (KOSD-C-90).
+func (t *terminalService) closeProcessExit(ctx context.Context, session *terminalSession) error {
+	return t.closeSession(ctx, session, TerminalStateClosed, TerminalReasonEnded, true)
+}
+
+// closeSession settles one session once. processExited is recorded inside the
+// settling critical section so the first cause alone decides whether the end
+// was an executor-reported normal exit (KOSD-C-90).
+func (t *terminalService) closeSession(ctx context.Context, session *terminalSession, state, reason string, processExited bool) error {
 	now := t.now()
+	session.handoffMu.Lock()
 	session.mu.Lock()
+	session.closing = true
 	if !terminalStateIsLive(session.state) {
 		session.mu.Unlock()
+		session.handoffMu.Unlock()
 		return nil
 	}
 	previous := session.state
 	session.state = state
 	session.reason = reason
+	session.processExited = processExited
 	session.endedAt = now
 	session.tokenHash = ""
 	channel := session.channel
 	session.channel = nil
+	if channel != nil {
+		channel.Seal()
+	}
+	for _, slot := range session.vacantInputs {
+		close(slot.done)
+	}
+	session.vacantInputs = nil
 	session.mu.Unlock()
+	session.handoffMu.Unlock()
 	var (
 		end    TerminalReceipt
 		endErr error
@@ -815,6 +965,7 @@ func (t *terminalService) close(ctx context.Context, session *terminalSession, s
 	}
 	t.registry.release(session)
 	if previous == "" {
+		session.signalEnded()
 		return nil
 	}
 	result := terminalResultOf(state)
@@ -826,7 +977,10 @@ func (t *terminalService) close(ctx context.Context, session *terminalSession, s
 	}
 	event := t.event(session, TerminalEventEnd, result)
 	event.Receipt = end.Result
-	return t.append(ctx, event)
+	event.Reason = reason
+	err := t.append(ctx, event)
+	session.signalEnded()
+	return err
 }
 
 // terminalResultOf names the audit outcome of an ended session.
@@ -857,7 +1011,7 @@ func (t *terminalService) sweep(ctx context.Context) int {
 		reason := ""
 		switch {
 		case t.config.Extensions == nil || !t.config.Extensions.IsActive(session.extension):
-			reason = TerminalReasonUnauthenticated
+			reason = t.componentReason(session.extension)
 		case !expires.IsZero() && !now.Before(expires):
 			reason = TerminalReasonTokenExpired
 		case state == TerminalStateConnected &&
@@ -873,6 +1027,17 @@ func (t *terminalService) sweep(ctx context.Context) int {
 		closed++
 	}
 	return closed
+}
+
+// componentReason names why an inactive component ended a session: a disabled
+// installation is distinguished from one that is no longer installed
+// (KOSD-C-92).
+func (t *terminalService) componentReason(identifier string) string {
+	if status, ok := t.config.Extensions.(interface{ ExtensionPhase(string) string }); ok &&
+		status.ExtensionPhase(identifier) == "Disabled" {
+		return TerminalReasonComponentDisabled
+	}
+	return TerminalReasonComponentUninstalled
 }
 
 // Run sweeps expired sessions until the context ends.
@@ -895,24 +1060,34 @@ func (t *terminalService) Run(ctx context.Context) {
 func (t *terminalService) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	now := t.now()
 	for _, session := range t.registry.snapshot() {
 		session.mu.Lock()
-		channel := session.channel
-		session.channel = nil
 		live := terminalStateIsLive(session.state)
-		if live {
-			session.state = TerminalStateClosed
-			session.reason = TerminalReasonEnded
-			session.endedAt = now
-			session.tokenHash = ""
-		}
 		session.mu.Unlock()
-		if channel != nil {
-			_, _ = channel.Close(ctx)
+		if !live {
+			continue
 		}
-		if live {
-			t.registry.release(session)
+		if err := t.close(ctx, session, TerminalStateClosed, TerminalReasonEnded); err != nil {
+			t.log.Error("terminal shutdown close could not be audited", "session", session.id, "error", err)
 		}
 	}
+}
+
+// signalEndedLocked marks the session's end signal under session.mu, so a
+// realtime stream notices every termination path exactly once.
+func (session *terminalSession) signalEndedLocked() {
+	if session.done == nil {
+		session.done = make(chan struct{})
+	}
+	select {
+	case <-session.done:
+	default:
+		close(session.done)
+	}
+}
+
+func (session *terminalSession) signalEnded() {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.signalEndedLocked()
 }
