@@ -82,6 +82,11 @@ func (p *Projection) IsActive(identifier string) bool {
 	return p.Registry().IsActive(identifier)
 }
 
+// ExtensionPhase reports the last evaluated phase of one extension identifier.
+func (p *Projection) ExtensionPhase(identifier string) string {
+	return p.Registry().ExtensionPhase(identifier)
+}
+
 // Setting implements settings.Declarations.
 func (p *Projection) Setting(id string) (extension.Setting, bool) {
 	return p.Registry().Setting(id)

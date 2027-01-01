@@ -33,8 +33,11 @@ type Registry struct {
 	// identifiers are the active extension identifiers, so a surface that
 	// acts for one component can refuse an uninstalled identifier (KOSD-F-16).
 	identifiers map[string]bool
-	declaredBy  map[GroupKind]string
-	installs    map[GroupKind]ClassInstall
+	// phases maps an extension identifier to its last evaluated phase, so a
+	// surface can distinguish a disabled installation from an absent one.
+	phases     map[string]string
+	declaredBy map[GroupKind]string
+	installs   map[GroupKind]ClassInstall
 	// capabilityOwners maps one served capability to the install instance that
 	// carries it, so a surface can tell whose package serves it (C-18, C-28).
 	capabilityOwners map[string][]ServedCapability
@@ -283,6 +286,14 @@ func (r *Registry) IsActive(identifier string) bool {
 		return false
 	}
 	return r.identifiers[identifier]
+}
+
+// ExtensionPhase returns the last evaluated phase of one extension identifier.
+func (r *Registry) ExtensionPhase(identifier string) string {
+	if r == nil || identifier == "" {
+		return ""
+	}
+	return r.phases[identifier]
 }
 
 // ObjectClasses returns the served extension classes in declaration order.

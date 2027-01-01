@@ -322,6 +322,9 @@ func TestEvaluateExposesDeclaredClassesAfterWithdrawal(t *testing.T) {
 	if result.Phase != PhaseDisabled {
 		t.Fatalf("phase = %s, want %s", result.Phase, PhaseDisabled)
 	}
+	if result.Identifier == "" || assessment.Registry.ExtensionPhase(result.Identifier) != PhaseDisabled {
+		t.Fatalf("registry phase = %q (identifier %q), want %s", assessment.Registry.ExtensionPhase(result.Identifier), result.Identifier, PhaseDisabled)
+	}
 	if len(result.Contributions.ObjectClasses) != 0 {
 		t.Fatalf("contributions = %+v, want the disabled component to serve nothing", result.Contributions)
 	}
