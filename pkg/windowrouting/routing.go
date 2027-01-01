@@ -477,8 +477,14 @@ func SplitterContainer(podTemplate map[string]any) (int, error) {
 	}
 	container, _ := containers[index].(map[string]any)
 	ports, _ := container["ports"].([]any)
-	httpPort, hasHTTP := namedContainerPort(ports, AssetHTTPPortName)
-	statusPort, hasStatus := namedContainerPort(ports, AssetStatusPortName)
+	httpPort, hasHTTP, err := uniqueContainerPort(ports, AssetHTTPPortName)
+	if err != nil {
+		return -1, fmt.Errorf("splitter container %q %v", name, err)
+	}
+	statusPort, hasStatus, err := uniqueContainerPort(ports, AssetStatusPortName)
+	if err != nil {
+		return -1, fmt.Errorf("splitter container %q %v", name, err)
+	}
 	if !hasHTTP {
 		return -1, fmt.Errorf("splitter container %q declares no %s port", name, AssetHTTPPortName)
 	}
@@ -491,7 +497,31 @@ func SplitterContainer(podTemplate map[string]any) (int, error) {
 	return index, nil
 }
 
-func namedContainerPort(ports []any, name string) (int64, bool) {
+// splitterStatusPort returns the unique asset-status port of the annotated
+// splitter container. The observer takes this port from the Pod spec, never
+// from EndpointSlice ports (KOSD-C-130).
+func splitterStatusPort(podTemplate map[string]any) (int64, error) {
+	index, err := SplitterContainer(podTemplate)
+	if err != nil {
+		return 0, err
+	}
+	spec, _ := podTemplate["spec"].(map[string]any)
+	containers, _ := spec["containers"].([]any)
+	container, _ := containers[index].(map[string]any)
+	ports, _ := container["ports"].([]any)
+	port, ok, err := uniqueContainerPort(ports, AssetStatusPortName)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("splitter container declares no %s port", AssetStatusPortName)
+	}
+	return port, nil
+}
+
+func uniqueContainerPort(ports []any, name string) (int64, bool, error) {
+	var found int64
+	count := 0
 	for _, raw := range ports {
 		port, ok := raw.(map[string]any)
 		if !ok {
@@ -502,17 +532,22 @@ func namedContainerPort(ports []any, name string) (int64, bool) {
 		}
 		switch value := port["containerPort"].(type) {
 		case int64:
-			return value, true
+			found = value
 		case int32:
-			return int64(value), true
+			found = int64(value)
 		case int:
-			return int64(value), true
+			found = int64(value)
 		case float64:
-			return int64(value), true
+			found = int64(value)
+		default:
+			return 0, false, fmt.Errorf("declares %s port without a containerPort", name)
 		}
-		return 0, false
+		count++
 	}
-	return 0, false
+	if count > 1 {
+		return 0, false, fmt.Errorf("declares more than one %s port", name)
+	}
+	return found, count == 1, nil
 }
 
 // SplitterValues is one authoritative routing snapshot injected into the
