@@ -261,6 +261,11 @@ func TestSplitterContainerValidatesAnnotationAndDistinctPorts(t *testing.T) {
 			map[string]any{"name": AssetHTTPPortName, "containerPort": int64(8080)},
 			map[string]any{"name": AssetStatusPortName, "containerPort": int64(8080)},
 		}})},
+		{"duplicate status port", podTemplate("splitter", map[string]any{"name": "splitter", "ports": []any{
+			map[string]any{"name": AssetHTTPPortName, "containerPort": int64(8080)},
+			map[string]any{"name": AssetStatusPortName, "containerPort": int64(8081)},
+			map[string]any{"name": AssetStatusPortName, "containerPort": int64(8082)},
+		}})},
 	}
 	for _, testCase := range invalid {
 		if _, err := SplitterContainer(testCase.template); err == nil {

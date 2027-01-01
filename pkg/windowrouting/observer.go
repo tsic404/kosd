@@ -49,6 +49,23 @@ type AssetProbeResult struct {
 	Err    error
 }
 
+// SplitterInvalidError distinguishes a confirmed invalid splitter assembly on a
+// verified pod from a transient observation failure (KOSD-C-130).
+type SplitterInvalidError struct {
+	Cause error
+}
+
+func (e *SplitterInvalidError) Error() string { return e.Cause.Error() }
+
+func (e *SplitterInvalidError) Unwrap() error { return e.Cause }
+
+// IsSplitterInvalidError reports whether err is a confirmed splitter assembly
+// failure rather than an unreadable or mismatched observation.
+func IsSplitterInvalidError(err error) bool {
+	var target *SplitterInvalidError
+	return errors.As(err, &target)
+}
+
 // AssetObservation is one observation round of the asset status endpoints for
 // one application (KOSD-C-130). Each round replaces the previous record rather
 // than merging with it.
@@ -135,6 +152,13 @@ func EvaluateAssetReadiness(input AssetReadinessInput) AssetReadinessOutcome {
 		}
 	}
 	// ② Observation missing, unreadable, stale or mismatched.
+	if IsSplitterInvalidError(input.Observation.Err) {
+		return AssetReadinessOutcome{
+			Status:  metav1.ConditionFalse,
+			Reason:  ReasonAssetSplitterInvalid,
+			Message: "the splitter workload assembly is invalid: " + input.Observation.Err.Error(),
+		}
+	}
 	if !input.HasObservation || input.Observation.Err != nil {
 		message := "no asset readiness observation is available"
 		if input.Observation.Err != nil {
@@ -147,6 +171,16 @@ func EvaluateAssetReadiness(input AssetReadinessInput) AssetReadinessOutcome {
 		}
 	}
 	observation := input.Observation
+	for _, uid := range observation.ReplicaUIDs {
+		report, ok := observation.Reports[uid]
+		if ok && IsSplitterInvalidError(report.Err) {
+			return AssetReadinessOutcome{
+				Status:  metav1.ConditionFalse,
+				Reason:  ReasonAssetSplitterInvalid,
+				Message: "an application replica has an invalid splitter assembly: " + report.Err.Error(),
+			}
+		}
+	}
 	age := now.Sub(observation.StartedAt)
 	if observation.StartedAt.IsZero() || age < 0 || age >= AssetObservationTTL {
 		return AssetReadinessOutcome{
@@ -305,7 +339,7 @@ func (o *ClusterAssetObserver) ObserveApplication(ctx context.Context, namespace
 		o.store(namespace, name, observation)
 		return
 	}
-	endpoints := readyServicePodEndpoints(slices.Items, string(service.UID), AssetHTTPPortName)
+	endpoints := readyServicePodEndpoints(slices.Items, name, string(service.UID), AssetHTTPPortName)
 	observation.ReplicaUIDs = make([]string, 0, len(endpoints))
 	for _, endpoint := range endpoints {
 		observation.ReplicaUIDs = append(observation.ReplicaUIDs, endpoint.podUID)
@@ -320,32 +354,31 @@ func (o *ClusterAssetObserver) ObserveApplication(ctx context.Context, namespace
 }
 
 type readyEndpoint struct {
-	podUID     string
-	podIP      string
-	statusPort int32
+	podName string
+	podUID  string
+	podIP   string
 }
 
 // readyServicePodEndpoints extracts ready, non-terminating, http-port Pod
-// endpoints owned by the Service UID, deduplicated by Pod UID (KOSD-C-130).
-func readyServicePodEndpoints(slices []discoveryv1.EndpointSlice, wantUID string, portName string) []readyEndpoint {
+// endpoints of slices controlled by the Service UID, deduplicated by Pod UID.
+// EndpointSlice ports only confirm that the slice publishes the http port;
+// the asset-status port comes from the Pod spec, never from the slice
+// (KOSD-C-130).
+func readyServicePodEndpoints(slices []discoveryv1.EndpointSlice, serviceName, wantUID, portName string) []readyEndpoint {
 	seen := map[string]bool{}
 	var result []readyEndpoint
 	for index := range slices {
 		slice := slices[index]
-		if !ownedByUID(slice.OwnerReferences, wantUID) {
+		if slice.Labels["kubernetes.io/service-name"] != serviceName || !controlledByUID(slice.OwnerReferences, wantUID) {
 			continue
 		}
-		var statusPort int32
 		foundPort := false
 		for _, port := range slice.Ports {
-			if port.Name != nil && *port.Name == AssetStatusPortName && port.Port != nil {
-				statusPort = *port.Port
-			}
 			if port.Name != nil && *port.Name == portName {
 				foundPort = true
 			}
 		}
-		if !foundPort || statusPort == 0 {
+		if !foundPort {
 			continue
 		}
 		for _, endpoint := range slice.Endpoints {
@@ -370,19 +403,21 @@ func readyServicePodEndpoints(slices []discoveryv1.EndpointSlice, wantUID string
 				continue
 			}
 			seen[podUID] = true
-			result = append(result, readyEndpoint{podUID: podUID, podIP: address, statusPort: statusPort})
+			result = append(result, readyEndpoint{podName: endpoint.TargetRef.Name, podUID: podUID, podIP: address})
 		}
 	}
 	sort.Slice(result, func(left, right int) bool { return result[left].podUID < result[right].podUID })
 	return result
 }
 
-func ownedByUID(references []metav1.OwnerReference, wantUID string) bool {
+// controlledByUID accepts only a controller owner reference to the Service.
+// A slice is never matched by its generated name (KOSD-C-130).
+func controlledByUID(references []metav1.OwnerReference, wantUID string) bool {
 	if wantUID == "" {
 		return false
 	}
 	for _, reference := range references {
-		if string(reference.UID) == wantUID {
+		if reference.Controller != nil && *reference.Controller && string(reference.UID) == wantUID {
 			return true
 		}
 	}
@@ -399,26 +434,17 @@ func servicePortNumber(service *corev1.Service, name string) (int32, bool) {
 }
 
 func (o *ClusterAssetObserver) probeEndpoint(ctx context.Context, namespace, appName, appUID string, endpoint readyEndpoint) AssetProbeResult {
-	pod, err := o.Kube.CoreV1().Pods(namespace).Get(ctx, endpoint.podUID, metav1.GetOptions{})
+	// The observer reads only the Pod the filtered slice names in targetRef,
+	// then verifies its UID. It never lists Pods and never guesses names.
+	if endpoint.podName == "" {
+		return AssetProbeResult{Err: fmt.Errorf("endpoint %s names no Pod targetRef", endpoint.podUID)}
+	}
+	pod, err := o.Kube.CoreV1().Pods(namespace).Get(ctx, endpoint.podName, metav1.GetOptions{})
 	if err != nil {
-		// A Pod lookup by name uses the pod name, not UID; fall back to listing.
-		pod = nil
+		return AssetProbeResult{Err: err}
 	}
-	if pod == nil {
-		list, listErr := o.Kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
-		if listErr != nil {
-			return AssetProbeResult{Err: listErr}
-		}
-		for index := range list.Items {
-			if string(list.Items[index].UID) == endpoint.podUID {
-				selected := list.Items[index]
-				pod = &selected
-				break
-			}
-		}
-	}
-	if pod == nil {
-		return AssetProbeResult{Err: fmt.Errorf("Pod with UID %s was not found", endpoint.podUID)}
+	if string(pod.UID) != endpoint.podUID {
+		return AssetProbeResult{Err: fmt.Errorf("Pod %s UID %s does not match endpoint UID %s", pod.Name, pod.UID, endpoint.podUID)}
 	}
 	if pod.DeletionTimestamp != nil {
 		return AssetProbeResult{Err: fmt.Errorf("Pod %s is terminating", pod.Name)}
@@ -426,19 +452,20 @@ func (o *ClusterAssetObserver) probeEndpoint(ctx context.Context, namespace, app
 	if pod.Status.PodIP != endpoint.podIP {
 		return AssetProbeResult{Err: fmt.Errorf("Pod %s address %q does not match endpoint address %q", pod.Name, pod.Status.PodIP, endpoint.podIP)}
 	}
-	podTemplate := podTemplateOfPod(pod)
-	if _, err := SplitterContainer(podTemplate); err != nil {
-		return AssetProbeResult{Err: fmt.Errorf("Pod %s does not carry a valid splitter assembly: %v", pod.Name, err)}
-	}
 	if ok, err := o.podBelongsToApplication(ctx, pod, appUID); err != nil {
 		return AssetProbeResult{Err: err}
 	} else if !ok {
 		return AssetProbeResult{Err: fmt.Errorf("Pod %s does not belong to the application", pod.Name)}
 	}
-	if endpoint.statusPort <= 0 {
-		return AssetProbeResult{Err: fmt.Errorf("endpoint %s declares no asset-status port", endpoint.podUID)}
+	podTemplate := podTemplateOfPod(pod)
+	statusPort, err := splitterStatusPort(podTemplate)
+	if err != nil {
+		return AssetProbeResult{Err: &SplitterInvalidError{Cause: fmt.Errorf("Pod %s does not carry a valid splitter assembly: %w", pod.Name, err)}}
 	}
-	url := "http://" + net.JoinHostPort(endpoint.podIP, strconv.Itoa(int(endpoint.statusPort))) + AssetStatusPath
+	if statusPort <= 0 {
+		return AssetProbeResult{Err: &SplitterInvalidError{Cause: fmt.Errorf("splitter container declares no %s port", AssetStatusPortName)}}
+	}
+	url := "http://" + net.JoinHostPort(endpoint.podIP, strconv.FormatInt(statusPort, 10)) + AssetStatusPath
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return AssetProbeResult{Err: err}
