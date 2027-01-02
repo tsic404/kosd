@@ -42,6 +42,9 @@ const (
 	// authenticating, so a control plane degrades with a readable reason before
 	// it loses the managed cluster (C-14).
 	ManagedCredentialExpiryKey = "expiration"
+	// ManagedCredentialDirectory is where the external form projects the
+	// managed-cluster credential Secret (ADM-C-54).
+	ManagedCredentialDirectory = "/etc/kos/managed"
 	// DefaultAddress is where an external-form control plane answers on its own
 	// host; the first-Owner claim is served from there (C-68).
 	DefaultAddress = "http://127.0.0.1:8080"

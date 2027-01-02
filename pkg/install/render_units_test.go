@@ -176,8 +176,8 @@ func TestRenderControlPlane__keepsOnlyTheWorkloadSideOnTheControlPlaneCluster(t 
 	if !managed {
 		t.Fatalf("volumes = %v, want the managed-cluster credential mounted", volumes)
 	}
-	if got := unitEnvValue(t, deployment, "KUBECONFIG"); got != "/etc/kos/managed/"+ManagedCredentialKey {
-		t.Fatalf("KUBECONFIG = %q, want the mounted credential path", got)
+	if got := unitArgValue(t, deployment, "-kubeconfig"); got != ManagedCredentialDirectory+"/"+ManagedCredentialKey {
+		t.Fatalf("-kubeconfig = %q, want the mounted credential path", got)
 	}
 	if _, err := RenderControlPlane(Plan{Mode: ModeExisting, Owner: "owner"}); err == nil || !strings.Contains(err.Error(), "keeps its control plane") {
 		t.Fatalf("RenderControlPlane(existing form) error = %v, want a refusal", err)

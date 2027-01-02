@@ -3,6 +3,8 @@ package controlplane
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -209,18 +211,22 @@ func validBearerToken(token string) bool {
 
 // nextCredentialRevision predicts the revision PutRevision assigns without
 // touching the store, so a plan and an idempotency check report the projection
-// the write lands (NOTIFY-C-10).
-func nextCredentialRevision(storedCredential string, storedRevision int64, exists bool, credential string) int64 {
+// the write lands (NOTIFY-C-10). ok is false when an increment would overflow
+// the stored non-negative int64 revision, matching the store's write guard.
+func nextCredentialRevision(storedCredential string, storedRevision int64, exists bool, credential string) (int64, bool) {
 	if exists && credential == storedCredential {
-		return storedRevision
+		return storedRevision, true
 	}
 	if exists {
-		return storedRevision + 1
+		if storedRevision == math.MaxInt64 {
+			return 0, false
+		}
+		return storedRevision + 1, true
 	}
 	if credential != "" {
-		return 1
+		return 1, true
 	}
-	return 0
+	return 0, true
 }
 
 // channelRevisionConfirmed reports whether the channel object already projects
@@ -263,6 +269,20 @@ func (s *Server) commitChannelCredential(ctx context.Context, object desiredObje
 	}
 	revision, restore, err := s.channelCredentials.PutRevision(ctx, object.Ref.Name, object.Credential)
 	if err != nil {
+		if errors.Is(err, credentialpkg.ErrStoreUnavailable) {
+			sideEffects := SideEffectsNone
+			if errors.Is(err, credentialpkg.ErrWriteUnconfirmed) {
+				sideEffects = SideEffectsUnknown
+			}
+			return 0, nil, (&Error{
+				Code:               CodeCredentialStoreUnavailable,
+				Message:            "渠道 " + object.Ref.Name + " 的凭据存储暂不可用",
+				Stage:              StageApply,
+				Retryable:          true,
+				RequiresUserAction: false,
+				SideEffects:        sideEffects,
+			}).about(object.Ref)
+		}
 		// The error is not logged: a store failure may echo the patch it refused,
 		// and the credential must not reach a log (KOSD-C-14).
 		if s.log != nil {
@@ -351,18 +371,32 @@ func carryChannelCredentialRevision(object desiredObject, current map[string]any
 
 // storedChannelCredential reads one channel's stored record; known is false
 // when no store is wired or the read failed.
-func (s *Server) storedChannelCredential(ctx context.Context, channel string) (string, int64, bool, bool) {
+func (s *Server) storedChannelCredential(ctx context.Context, channel string) (string, int64, bool, bool, error) {
 	if s.channelCredentials == nil {
-		return "", 0, false, false
+		return "", 0, false, false, nil
 	}
 	credential, revision, exists, err := s.channelCredentials.Stored(ctx, channel)
 	if err != nil {
+		if errors.Is(err, credentialpkg.ErrStoreUnavailable) {
+			return "", 0, false, false, err
+		}
 		if s.log != nil {
 			s.log.Error("read the channel credential revision", "channel", channel)
 		}
-		return "", 0, false, false
+		return "", 0, false, false, nil
 	}
-	return credential, revision, exists, true
+	return credential, revision, exists, true, nil
+}
+
+func credentialStoreUnavailable(ref ObjectRef, stage Stage) *Error {
+	return (&Error{
+		Code:               CodeCredentialStoreUnavailable,
+		Message:            "渠道 " + ref.Name + " 的凭据存储暂不可用",
+		Stage:              stage,
+		Retryable:          true,
+		RequiresUserAction: false,
+		SideEffects:        SideEffectsNone,
+	}).about(ref)
 }
 
 // normalizeChannelCredentialRevision carries the revision the desired channel
@@ -376,18 +410,26 @@ func (s *Server) normalizeChannelCredentialRevision(ctx context.Context, object 
 		return object, nil
 	}
 	if object.HasCredential {
-		storedCredential, storedRevision, exists, known := s.storedChannelCredential(ctx, object.Ref.Name)
+		storedCredential, storedRevision, exists, known, err := s.storedChannelCredential(ctx, object.Ref.Name)
+		if err != nil {
+			return object, credentialStoreUnavailable(object.Ref, StageApply)
+		}
 		if !known {
 			return object, nil
 		}
-		projected, _ := projectChannelCredentialRevision(object,
-			nextCredentialRevision(storedCredential, storedRevision, exists, object.Credential))
-		return projected, nil
+		revision, ok := nextCredentialRevision(storedCredential, storedRevision, exists, object.Credential)
+		if !ok {
+			return object, credentialStoreUnavailable(object.Ref, StageApply)
+		}
+		projected, projectFailure := projectChannelCredentialRevision(object, revision)
+		return projected, projectFailure
 	}
 	if current == nil {
 		return object, nil
 	}
-	if _, revision, _, known := s.storedChannelCredential(ctx, object.Ref.Name); known {
+	if _, revision, _, known, err := s.storedChannelCredential(ctx, object.Ref.Name); err != nil {
+		return object, credentialStoreUnavailable(object.Ref, StageApply)
+	} else if known {
 		if !channelRevisionConfirmed(current, revision) {
 			return object, channelRevisionUnconfirmed(object.Ref)
 		}
@@ -442,7 +484,7 @@ func (s *Server) channelProjectionLanded(ctx context.Context, object desiredObje
 	}
 	readCtx, cancel := s.projectionContext(ctx)
 	defer cancel()
-	stored, storedRevision, exists, known := s.storedChannelCredential(readCtx, object.Ref.Name)
+	stored, storedRevision, exists, known, _ := s.storedChannelCredential(readCtx, object.Ref.Name)
 	if !known {
 		return false
 	}

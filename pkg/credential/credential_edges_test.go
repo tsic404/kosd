@@ -192,8 +192,19 @@ func (c *rotatingChannels) Stored(context.Context, string) (string, int64, bool,
 
 // stubLedger answers one attempt claim without touching the cluster.
 type stubLedger struct {
-	ok  bool
-	err error
+	consumed bool
+	ok       bool
+	err      error
+}
+
+// AttemptOwner implements Ledger.
+func (s stubLedger) AttemptOwner(binding Binding) (string, bool) {
+	return binding.Install, true
+}
+
+// Consumed implements Ledger.
+func (s stubLedger) Consumed(context.Context, string, string) (bool, error) {
+	return s.consumed, s.err
 }
 
 // Claim implements Ledger.
@@ -247,10 +258,13 @@ func matchingRequest() string {
 var approvedPeerRaw = []byte("approved-peer")
 
 // approvedBindings approves the peer certificate for one installation.
+const approvedActivationUID = "123e4567-e89b-42d3-a456-426614174000"
+
 func approvedBindings() stubBindings {
 	fingerprint := sha256.Sum256(approvedPeerRaw)
 	return stubBindings{bindings: []Binding{{
 		Install:           "install-1",
+		ActivationUID:     approvedActivationUID,
 		Controller:        ControllerDelivery,
 		CertificateSHA256: hex.EncodeToString(fingerprint[:]),
 		Enabled:           true,

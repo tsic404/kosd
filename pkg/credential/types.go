@@ -76,7 +76,11 @@ type ErrorBody struct {
 // client certificate the installation issued. Disabling a binding is how a
 // stop or uninstall revokes delivery.
 type Binding struct {
-	Install           string `json:"install"`
+	Install string `json:"install"`
+	// ActivationUID is the canonical lowercase UUID of this enablement in the
+	// external path; the attempt ledger is partitioned by it so a later
+	// re-enable never inherits an earlier enablement's consumed attempts.
+	ActivationUID     string `json:"activationUid,omitempty"`
 	Controller        string `json:"controller"`
 	ServiceAccount    string `json:"serviceAccount"`
 	Namespace         string `json:"namespace"`

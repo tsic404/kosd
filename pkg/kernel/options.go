@@ -75,6 +75,14 @@ type Options struct {
 	// Kubeconfig is the path to a kubeconfig; empty uses the in-cluster
 	// configuration.
 	Kubeconfig string
+	// ManagedCredentialDir is the projected volume directory holding the
+	// same-version kubeconfig and expiration pair for an external control
+	// plane (KOSD-C-14). Empty selects the formal projected path only when
+	// Kubeconfig names /etc/kos/managed/kubeconfig.
+	ManagedCredentialDir string
+	// CredentialRecordsDir is the read-only directory holding access.json for
+	// the dedicated external credential-record client.
+	CredentialRecordsDir string
 	// DatabasePath is the control-plane database.
 	DatabasePath string
 	// PackagesPath is the directory extension packages are read from.
@@ -183,6 +191,8 @@ func parseOptions(args []string, namespaceFile string) (Options, error) {
 	flags.StringVar(&options.Address, "address", defaultAddress, "HTTP listen address")
 	flags.StringVar(&options.Namespace, "namespace", "", "namespace the installation keeps its own objects in; empty reads the pod's ServiceAccount namespace, then kos-system")
 	flags.StringVar(&options.Kubeconfig, "kubeconfig", "", "path to the kubeconfig; empty uses the in-cluster configuration")
+	flags.StringVar(&options.ManagedCredentialDir, "managed-credential-dir", "", "projected managed credential directory; empty derives it from the kubeconfig")
+	flags.StringVar(&options.CredentialRecordsDir, "credential-records-dir", "", "directory holding access.json for the dedicated credential-record client")
 	flags.StringVar(&options.DatabasePath, "database", DefaultDatabasePath, "path to the control-plane database")
 	flags.StringVar(&options.PackagesPath, "packages", install.PackageDirectory, "directory extension packages are read from")
 	flags.Int64Var(&options.MemoryLimit, "memory-limit", 0, "degradation threshold in bytes; zero selects the default")

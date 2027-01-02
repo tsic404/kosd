@@ -10,6 +10,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/controllerbackend"
+	"github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/markers"
 	"github.com/tsic404/kosd/pkg/windowverification"
 	"github.com/tsic404/kosd/pkg/write"
@@ -459,16 +460,24 @@ func controlPlaneDeployment(plan Plan, labels map[string]any) *unstructured.Unst
 	if plan.Mode == ModeExternal {
 		mounts = append(mounts, map[string]any{
 			"name":      "managed-credential",
-			"mountPath": "/etc/kos/managed",
+			"mountPath": ManagedCredentialDirectory,
+			"readOnly":  true,
+		}, map[string]any{
+			"name":      "credential-record-access",
+			"mountPath": credential.AccessDirectory,
 			"readOnly":  true,
 		})
-		container["env"] = []any{map[string]any{
-			"name":  "KUBECONFIG",
-			"value": "/etc/kos/managed/" + ManagedCredentialKey,
-		}}
+		args, _ := container["args"].([]any)
+		args = append(args,
+			"-kubeconfig", ManagedCredentialDirectory+"/"+ManagedCredentialKey,
+		)
+		container["args"] = args
 		volumes = append(volumes, map[string]any{
 			"name":   "managed-credential",
 			"secret": map[string]any{"secretName": ManagedCredentialSecret},
+		}, map[string]any{
+			"name":   "credential-record-access",
+			"secret": map[string]any{"secretName": credential.AccessSecretName},
 		})
 	}
 	container["volumeMounts"] = mounts

@@ -67,7 +67,14 @@ func ClientCAs(ctx context.Context, kube kubernetes.Interface, namespace string)
 // Ledger records issued attempts so one attempt is delivered once, including
 // across a restart (KOSD-C-114).
 type Ledger interface {
+	// AttemptOwner resolves the identity an attempt is recorded under from the
+	// verified binding. ok is false when the binding carries no usable identity,
+	// so the entry can refuse before reading or writing any record.
+	AttemptOwner(binding Binding) (owner string, ok bool)
+	// Consumed reports whether the attempt already issued without writing the
+	// ledger, so a failed credential read does not consume it (KOSD-C-140).
+	Consumed(ctx context.Context, owner, attemptID string) (bool, error)
 	// Claim records one issuance. ok is false when the attempt already issued
-	// for this installation and may not be handed out again.
-	Claim(ctx context.Context, install, attemptID string, expiresAt time.Time) (ok bool, err error)
+	// for this owner and may not be handed out again.
+	Claim(ctx context.Context, owner, attemptID string, expiresAt time.Time) (ok bool, err error)
 }

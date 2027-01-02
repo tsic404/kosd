@@ -384,3 +384,23 @@ func unitEnvValue(t *testing.T, object *unstructured.Unstructured, name string) 
 	t.Fatalf("container carries no environment variable %q", name)
 	return ""
 }
+
+// unitArgValue reads the value following one flag of the control-plane
+// container arguments.
+func unitArgValue(t *testing.T, object *unstructured.Unstructured, flag string) string {
+	t.Helper()
+	entries, _ := unitContainer(t, object)["args"].([]any)
+	for index := 0; index < len(entries); index++ {
+		value, _ := entries[index].(string)
+		if value != flag {
+			continue
+		}
+		if index+1 >= len(entries) {
+			t.Fatalf("container flag %q carries no value", flag)
+		}
+		next, _ := entries[index+1].(string)
+		return next
+	}
+	t.Fatalf("container carries no argument %q", flag)
+	return ""
+}

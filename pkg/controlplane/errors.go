@@ -95,6 +95,9 @@ const (
 	// revision projection could not be confirmed; the write was rolled back
 	// and may be retried (NOTIFY-C-10).
 	CodeCredentialRevisionProjectionFailed = "credential_revision_projection_failed"
+	// CodeCredentialStoreUnavailable marks a channel credential operation whose
+	// external credential store cannot serve it right now.
+	CodeCredentialStoreUnavailable = "credential_store_unavailable"
 	// CodeDesktopEntryCutoverPending marks a DesktopEntry user write paused by
 	// the closed per-namespace admission fence (KOSD-C-128).
 	CodeDesktopEntryCutoverPending = "desktop_entry_cutover_pending"
@@ -278,6 +281,7 @@ func (e *Error) status() int {
 		CodeDesktopEntryWriteAcceptanceUnknown,
 		CodeDesktopEntryWriteResultUnavailable,
 		CodeCredentialRevisionProjectionFailed,
+		CodeCredentialStoreUnavailable,
 		CodeDesktopEntryCutoverPending,
 		CodeDesktopEntryBatchPrepareCleanupPending,
 		CodeInstancePreflightUnavailable, CodeInstanceConfirmationUnavailable:

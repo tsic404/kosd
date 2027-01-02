@@ -57,6 +57,8 @@ func TestParseOptions__reads_every_flag_the_deployment_passes(t *testing.T) {
 	options, err := ParseOptions([]string{
 		"-address=127.0.0.1:9090",
 		"-kubeconfig=/etc/kos/kubeconfig",
+		"-managed-credential-dir=/etc/kos/managed",
+		"-credential-records-dir=/var/run/kosd/credential-records",
 		"-database=/var/lib/kosd/state/kos.db",
 		"-namespace=ops-system",
 		"-packages=/var/lib/kosd/packages",
@@ -85,6 +87,8 @@ func TestParseOptions__reads_every_flag_the_deployment_passes(t *testing.T) {
 		"address":                       {options.Address, "127.0.0.1:9090"},
 		"namespace":                     {options.Namespace, "ops-system"},
 		"kubeconfig":                    {options.Kubeconfig, "/etc/kos/kubeconfig"},
+		"managed credential dir":        {options.ManagedCredentialDir, "/etc/kos/managed"},
+		"credential records dir":        {options.CredentialRecordsDir, "/var/run/kosd/credential-records"},
 		"database":                      {options.DatabasePath, "/var/lib/kosd/state/kos.db"},
 		"packages":                      {options.PackagesPath, "/var/lib/kosd/packages"},
 		"terminal executor":             {options.TerminalExecutor, "kubernetes"},

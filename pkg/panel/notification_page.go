@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/api/v1beta1"
 	"github.com/tsic404/kosd/pkg/controlplane"
+	credentialpkg "github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/pages"
@@ -289,6 +291,16 @@ func (r *notificationReadings) isCredentialSet(ctx context.Context, channel stri
 	}
 	_, isSet, err := r.secrets.Secret(ctx, channel)
 	if err != nil {
+		if errors.Is(err, credentialpkg.ErrStoreUnavailable) {
+			return false, &controlplane.Error{
+				Code:               controlplane.CodeCredentialStoreUnavailable,
+				Message:            "渠道凭据存储暂不可用",
+				Stage:              controlplane.StageRead,
+				Retryable:          true,
+				RequiresUserAction: false,
+				SideEffects:        controlplane.SideEffectsNone,
+			}
+		}
 		return false, notificationReadFailure("渠道凭据状态不可读", err)
 	}
 	return isSet, nil

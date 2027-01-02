@@ -64,17 +64,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, log, http.StatusBadRequest, CodeRequestInvalid, "the request fields are not four non-empty strings")
 		return
 	}
+	owner, ok := h.Ledger.AttemptOwner(binding)
+	if !ok {
+		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "the binding carries no attempt identity")
+		return
+	}
 	now := time.Now
 	if h.Now != nil {
 		now = h.Now
 	}
-	expiresAt := now().Add(CredentialTTL)
-	issued, err := h.Ledger.Claim(r.Context(), binding.Install, request.AttemptID, expiresAt)
+	// A failed read of the channel or credential must not consume the attempt,
+	// so the ledger is only written once the answer is ready (KOSD-C-140
+	// external credentials). A verifiably consumed attempt still answers closed
+	// before any record is read.
+	consumed, err := h.Ledger.Consumed(r.Context(), owner, request.AttemptID)
 	if err != nil {
-		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "record the attempt")
+		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "read the attempt ledger")
 		return
 	}
-	if !issued {
+	if consumed {
 		h.refuse(w, log, http.StatusConflict, CodeAttemptClosed, "the attempt was already issued")
 		return
 	}
@@ -128,6 +136,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "encode the channel credential")
 		return
 	}
+	// The expiry is the issuance window, not the request start: all reads are
+	// done before the clock is sampled, and the same instant is written to the
+	// ledger and the answer (KOSD-C-114).
+	expiresAt := now().UTC().Truncate(time.Second).Add(CredentialTTL)
 	body, err := json.Marshal(Response{
 		AttemptID:     request.AttemptID,
 		ChannelUID:    request.ChannelUID,
@@ -138,6 +150,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "encode the answer")
+		return
+	}
+	issued, err := h.Ledger.Claim(r.Context(), owner, request.AttemptID, expiresAt)
+	if err != nil {
+		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "record the attempt")
+		return
+	}
+	if !issued {
+		h.refuse(w, log, http.StatusConflict, CodeAttemptClosed, "the attempt was already issued")
+		return
+	}
+	if !now().Before(expiresAt) {
+		h.refuse(w, log, http.StatusServiceUnavailable, CodeUseUnavailable, "the credential window closed before issuance")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

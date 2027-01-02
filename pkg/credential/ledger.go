@@ -36,6 +36,12 @@ type SecretLedger struct {
 	Now func() time.Time
 }
 
+// AttemptOwner implements Ledger. A cluster installation records attempts under
+// the installation identity its binding carries.
+func (l SecretLedger) AttemptOwner(binding Binding) (string, bool) {
+	return binding.Install, true
+}
+
 // Claim implements Ledger.
 func (l SecretLedger) Claim(ctx context.Context, install, attemptID string, expiresAt time.Time) (bool, error) {
 	now := time.Now
@@ -62,6 +68,22 @@ func (l SecretLedger) Claim(ctx context.Context, install, attemptID string, expi
 		return false, err
 	}
 	return issued, nil
+}
+
+// Consumed reports whether the attempt is still retained in the ledger without
+// writing the ledger or consuming the attempt.
+func (l SecretLedger) Consumed(ctx context.Context, install, attemptID string) (bool, error) {
+	attempts, _, err := l.read(ctx)
+	if err != nil {
+		return false, err
+	}
+	now := time.Now
+	if l.Now != nil {
+		now = l.Now
+	}
+	l.prune(attempts, now())
+	_, exists := attempts[install+"/"+attemptID]
+	return exists, nil
 }
 
 // read returns the attempt map and the Secret that holds it; secret is nil when
