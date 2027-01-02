@@ -89,9 +89,18 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		return nil, fmt.Errorf("console origin configuration: %w", err)
 	}
-	restConfig, err := clusterConfig(options.Kubeconfig)
-	if err != nil {
-		return nil, err
+	var managedSource *managedProjection
+	var restConfig *rest.Config
+	if dir, external := managedProjectionDirectory(options); external {
+		managedSource = newManagedProjection(dir, time.Now, logger)
+		managedSource.refresh()
+		restConfig = managedSource.restConfig()
+	} else {
+		var err error
+		restConfig, err = clusterConfig(options.Kubeconfig)
+		if err != nil {
+			return nil, err
+		}
 	}
 	restConfig.WrapTransport = transport.Wrappers(restConfig.WrapTransport, reference.WrapTransport)
 	dynamicClient, err := dynamic.NewForConfig(restConfig)
@@ -118,7 +127,16 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 	if err != nil {
 		logger.Warn("preview key ring reads are unavailable", "error", err)
 	}
-	credentialSeams := newInstallationCredentialSeams(namespace, dynamicClient, kubeClient, logger)
+	var credentialSeams installationCredentialSeams
+	if managedSource != nil {
+		recordsDir := options.CredentialRecordsDir
+		if recordsDir == "" {
+			recordsDir = credential.AccessDirectory
+		}
+		credentialSeams = newExternalCredentialSeams(namespace, dynamicClient, kubeClient, recordsDir, logger)
+	} else {
+		credentialSeams = newInstallationCredentialSeams(namespace, dynamicClient, kubeClient, logger)
+	}
 	switch options.ControllerRuntimeMode {
 	case "", ControllerRuntimeExternal:
 	default:
@@ -292,6 +310,10 @@ func start(ctx context.Context, options Options, logger *slog.Logger) (*Process,
 		windowTokens.Close()
 		store.Close()
 		return nil, err
+	}
+	if managedSource != nil {
+		managedSource.SetOnChange(loops.credentialChanged)
+		go managedSource.Run(ctx)
 	}
 	terminalIdle := func(ctx context.Context) (int, *controlplane.Error) {
 		values, err := store.SettingValues(ctx, extension.SettingScopeCluster, "")
@@ -815,8 +837,8 @@ func previewKeyringClient() (kubernetes.Interface, error) {
 // delivery entry's approvals, channel read and attempt ledger (KOSD-C-113,
 // KOSD-C-114, KOSD-C-140).
 type installationCredentialSeams struct {
-	Store credential.ClusterCredentials
-	Page  credential.SecretSource
+	Store credential.ChannelStore
+	Page  credential.SecretReader
 	Entry *credential.Handler
 }
 
@@ -831,6 +853,25 @@ func newInstallationCredentialSeams(namespace string, dynamicClient dynamic.Inte
 			Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: namespace},
 			Channels: credential.ClusterChannels{Dynamic: dynamicClient, Kube: kubeClient, Namespace: namespace},
 			Ledger:   credential.SecretLedger{Kube: kubeClient, Namespace: namespace},
+			Log:      logger,
+		},
+	}
+}
+
+// newExternalCredentialSeams binds the control plane's credential operations
+// to the dedicated managed-side credential-record client, while channel objects
+// and the private entry's bindings stay on the general managed client.
+func newExternalCredentialSeams(namespace string, dynamicClient dynamic.Interface, kubeClient kubernetes.Interface, recordsDir string, logger *slog.Logger) installationCredentialSeams {
+	credentials := credential.NewExternalCredentials(recordsDir)
+	credentials.Prime()
+	channels := credential.ExternalChannels{Dynamic: dynamicClient, Credentials: credentials}
+	return installationCredentialSeams{
+		Store: credentials,
+		Page:  credential.ExternalSecretSource{Channels: channels},
+		Entry: &credential.Handler{
+			Bindings: credential.ConfigMapBindings{Kube: kubeClient, Namespace: namespace},
+			Channels: channels,
+			Ledger:   credentials.Ledger(),
 			Log:      logger,
 		},
 	}

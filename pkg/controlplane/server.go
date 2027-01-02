@@ -2480,7 +2480,11 @@ func (s *Server) updateAt(ctx context.Context, object desiredObject, current *un
 		if nestedText(current.Object, "spec", "configuration", "endpoint") !=
 			nestedText(object.Object.Object, "spec", "configuration", "endpoint") {
 			if s.channelCredentials != nil {
-				if stored, _, _, known := s.storedChannelCredential(ctx, object.Ref.Name); !known || stored != "" {
+				stored, _, _, known, err := s.storedChannelCredential(ctx, object.Ref.Name)
+				if err != nil {
+					return false, credentialStoreUnavailable(object.Ref, StageApply)
+				}
+				if !known || stored != "" {
 					object.HasCredential, object.Credential = true, ""
 				}
 			}

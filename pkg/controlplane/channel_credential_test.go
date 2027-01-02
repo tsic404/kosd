@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -941,6 +943,63 @@ func TestChannelCredentialWrite__plan_leaves_the_stored_revision_out_of_the_diff
 	}
 }
 
+func TestChannelCredentialPlan__refusesAnOverflowingRevisionLikeTheStore(t *testing.T) {
+	cases := []struct {
+		name     string
+		manifest func() string
+		refused  bool
+	}{
+		{
+			name:     "replace",
+			manifest: func() string { return channelManifest("hooks", channelEndpoint, "another-token", "") },
+			refused:  true,
+		},
+		{
+			name:     "clear",
+			manifest: func() string { return renderChannelManifest("hooks", "", channelSpecNullToken(channelEndpoint), nil) },
+			refused:  true,
+		},
+		{
+			name:     "same",
+			manifest: func() string { return channelManifest("hooks", channelEndpoint, channelBearerToken, "") },
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			stored := storedChannel(channelEndpoint, "7", strconv.FormatInt(math.MaxInt64, 10))
+			store := credentialStoreWith("hooks", channelCredential, math.MaxInt64)
+			writer := &fakeExtensionWriter{}
+			server := channelServer(store, writer, AllowAll{}, &fakeSource{objects: []ObservedObject{observe(stored)}}, nil, nil)
+			var manifest map[string]any
+			if err := json.Unmarshal([]byte(testCase.manifest()), &manifest); err != nil {
+				t.Fatalf("decode the manifest: %v", err)
+			}
+			recorder := routingCall(t, server, http.MethodPost, "/api/v1/plan-requests",
+				setBody(t, SetRequest{Objects: []map[string]any{manifest}}))
+			if testCase.refused {
+				if recorder.Code != http.StatusServiceUnavailable {
+					t.Fatalf("plan status = %d (%s), want %d", recorder.Code, recorder.Body.String(), http.StatusServiceUnavailable)
+				}
+				failure := routingFailure(t, recorder)
+				if failure.Code != CodeCredentialStoreUnavailable || failure.Stage != StageApply ||
+					!failure.Retryable || failure.RequiresUserAction || failure.SideEffects != SideEffectsNone {
+					t.Fatalf("plan failure = %+v, want credential_store_unavailable apply with no side effects", failure)
+				}
+			} else {
+				if recorder.Code != http.StatusOK {
+					t.Fatalf("plan status = %d (%s), want %d", recorder.Code, recorder.Body.String(), http.StatusOK)
+				}
+				if plan := decodePlan(t, recorder); len(plan.Update) != 0 {
+					t.Fatalf("plan update = %+v, want no change for the same credential", plan.Update)
+				}
+			}
+			if store.puts != 0 || len(writer.writes) != 0 {
+				t.Fatalf("puts = %d, executor writes = %d; want the plan to write nothing", store.puts, len(writer.writes))
+			}
+		})
+	}
+}
+
 func TestChannelCredentialWrite__replies_idempotent_for_an_unchanged_channel(t *testing.T) {
 	stored := storedChannel(channelEndpoint, "7", "1")
 	store := credentialStoreWith("hooks", `{"bearerToken":"previous"}`, 1)
@@ -970,6 +1029,7 @@ func TestNextCredentialRevision__counts_only_a_real_change(t *testing.T) {
 		exists     bool
 		credential string
 		want       int64
+		refused    bool
 	}{
 		{name: "absent without credential", credential: "", want: 0},
 		{name: "absent with credential", credential: channelCredential, want: 1},
@@ -977,10 +1037,22 @@ func TestNextCredentialRevision__counts_only_a_real_change(t *testing.T) {
 		{name: "existing changed credential", stored: `{"bearerToken":"old"}`, revision: 4, exists: true, credential: channelCredential, want: 5},
 		{name: "existing cleared", stored: channelCredential, revision: 4, exists: true, credential: "", want: 5},
 		{name: "existing repeat clear", stored: "", revision: 4, exists: true, credential: "", want: 4},
+		{name: "existing same at maximum", stored: channelCredential, revision: math.MaxInt64, exists: true, credential: channelCredential, want: math.MaxInt64},
+		{name: "existing changed at maximum", stored: channelCredential, revision: math.MaxInt64, exists: true, credential: `{"bearerToken":"next"}`, refused: true},
+		{name: "existing cleared at maximum", stored: channelCredential, revision: math.MaxInt64, exists: true, credential: "", refused: true},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			got := nextCredentialRevision(testCase.stored, testCase.revision, testCase.exists, testCase.credential)
+			got, ok := nextCredentialRevision(testCase.stored, testCase.revision, testCase.exists, testCase.credential)
+			if testCase.refused {
+				if ok {
+					t.Fatalf("revision prediction = %d, %v; want an overflow refusal", got, ok)
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("revision prediction refused a representable increment")
+			}
 			if got != testCase.want {
 				t.Fatalf("revision = %d, want %d", got, testCase.want)
 			}
@@ -1119,7 +1191,7 @@ func TestRevisionedCredentialStore__adapts_a_plain_store_with_revisions(t *testi
 		t.Fatalf("pre-existing plain store record = (%q, %d, %v, %v), want an untracked credential at revision 0",
 			credential, revision, exists, err)
 	}
-	if predicted := nextCredentialRevision(credential, revision, exists, ""); predicted != 1 {
+	if predicted, ok := nextCredentialRevision(credential, revision, exists, ""); !ok || predicted != 1 {
 		t.Fatalf("predicted clear revision = %d, want 1", predicted)
 	}
 	revision, _, err = store.PutRevision(ctx, "legacy", "")

@@ -436,8 +436,8 @@ func TestExternalInstall__keepsWorkloadAndCredentialOnTheControlPlaneCluster(t *
 
 	deploymentResource := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
 	deployment := unitGet(t, control.dynamic, deploymentResource, DefaultNamespace, ControlPlaneName)
-	if got := unitEnvValue(t, deployment, "KUBECONFIG"); got != "/etc/kos/managed/"+ManagedCredentialKey {
-		t.Fatalf("KUBECONFIG = %q, want the mounted managed credential", got)
+	if got := unitArgValue(t, deployment, "-kubeconfig"); got != ManagedCredentialDirectory+"/"+ManagedCredentialKey {
+		t.Fatalf("-kubeconfig = %q, want the mounted managed credential", got)
 	}
 	if !unitMissing(t, managed.dynamic, deploymentResource, DefaultNamespace, ControlPlaneName) {
 		t.Fatal("the managed cluster received the control-plane workload")

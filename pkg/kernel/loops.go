@@ -183,6 +183,7 @@ type kernelLoops struct {
 	// guards its own snapshot and watch lifecycle.
 	eventMu      sync.Mutex
 	eventStreams map[string]*coreEventStream
+	sweepNow     chan struct{}
 }
 
 // observer is one reconciler and the object class whose appearance or change
@@ -198,9 +199,10 @@ type observer struct {
 // a subject without a writer would leave its objects unobservable forever.
 func newKernelLoops(config loopConfig) (*kernelLoops, error) {
 	loops := &kernelLoops{
-		config: config,
-		hosted: map[string]string{},
-		seen:   map[string]map[string]struct{}{},
+		config:   config,
+		hosted:   map[string]string{},
+		seen:     map[string]map[string]struct{}{},
+		sweepNow: make(chan struct{}, 1),
 	}
 
 	// The provider catalogue is the capability view the application and volume
@@ -736,9 +738,21 @@ func (l *kernelLoops) sweepLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-l.sweepNow:
+			l.sweep(ctx)
 		case <-ticker.C:
 			l.sweep(ctx)
 		}
+	}
+}
+
+// credentialChanged drops every managed watch and wakes the sweep so the next
+// round rebuilds observation streams with the new credential (KOSD-C-14).
+func (l *kernelLoops) credentialChanged() {
+	l.stopAllEventStreams()
+	select {
+	case l.sweepNow <- struct{}{}:
+	default:
 	}
 }
 

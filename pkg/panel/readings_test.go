@@ -16,6 +16,7 @@ import (
 
 	"github.com/tsic404/kosd/api"
 	"github.com/tsic404/kosd/pkg/controlplane"
+	credentialpkg "github.com/tsic404/kosd/pkg/credential"
 	"github.com/tsic404/kosd/pkg/extension"
 	"github.com/tsic404/kosd/pkg/identity"
 	"github.com/tsic404/kosd/pkg/write"
@@ -26,6 +27,22 @@ type pageSecrets struct {
 	secret string
 	isSet  bool
 	err    error
+}
+
+func TestNotificationChannels__MapExternalCredentialStoreUnavailable(t *testing.T) {
+	cluster := newPageCluster()
+	cluster.put(channelResource, "", "hooks", map[string]any{"spec": map[string]any{
+		"kind": "webhook", "endpoint": "https://hooks.example.test/notify",
+	}})
+	readings := newNotificationReadings(cluster, pageSecrets{err: credentialpkg.ErrStoreUnavailable},
+		func() time.Time { return time.Unix(0, 0) })
+	_, failure := readings.Read(context.Background(), identity.Session{Username: "owner", Role: write.RoleOwner},
+		extension.PageItem{ID: notification.ItemChannels})
+	if failure == nil || failure.Code != controlplane.CodeCredentialStoreUnavailable ||
+		failure.Stage != controlplane.StageRead || !failure.Retryable || failure.RequiresUserAction ||
+		failure.SideEffects != controlplane.SideEffectsNone {
+		t.Fatalf("unavailable external credential store = %+v, want credential_store_unavailable read failure", failure)
+	}
 }
 
 // Secret implements notification.SecretSource.
